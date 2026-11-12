@@ -89,6 +89,9 @@ from craftax_env.judge import (
 from crafter_env.capi import CrafterJudgeConfig
 from crafter_env.judge import GroupRendezvous, scale_cost, usage_cost
 from crafter_env.state_store import StateStore, open_store, retry_io
+from verifiers.v1.memory import _OP as _MEMORY_TAG
+from verifiers.v1.memory import Memory
+from verifiers.v1.memory import tokens as memory_tokens
 from crafter_env.taskset import (_read_beam, _turn_sampling, _write_beam, mask_notes_from_loss, notes_node_indexes,
                                  rebase_allocation, request_term_routing, select_children)
 
@@ -412,6 +415,28 @@ def request_node_bonuses(trace: Any, ordinals: list[int], bonus: float) -> int:
     """Ask the orchestrator to add ``bonus`` to these sampled replies' advantages:
     ``trace.info["node_bonuses"]`` (prime_rl.orchestrator.algo.routing.apply_node_bonuses)."""
     return request_node_credits(trace, "node_bonuses", ordinals, bonus)
+
+
+def strip_memory_tags(text: str) -> str:
+    """The text without the player's memory tags (player.memory): they are edits, not notes."""
+    return _MEMORY_TAG.sub("", text or "").strip()
+
+
+def memory_metrics(memory: Memory | None, before: dict[str, str]) -> dict[str, float]:
+    """The segment's memory use: entries and their size at the cut, the tags that changed
+    something, the reads, the tags that did nothing, and whether the entries differ from the start."""
+    if memory is None:
+        return {}
+    ok = sum(n for k, n in memory.stats.items() if k.endswith((" ok", " entry")) and not k.startswith("read"))
+    reads = memory.stats.get("read ok", 0)
+    return {
+        "memory_keys": float(len(memory.entries)),
+        "memory_tokens": float(sum(memory_tokens(v) for v in memory.entries.values())),
+        "memory_edits": float(ok),
+        "memory_reads": float(reads),
+        "memory_failed": float(sum(memory.stats.values()) - ok - reads),
+        "memory_changed": 1.0 if memory.entries != before else 0.0,
+    }
 
 
 def _new_game(seed: int, max_turns: int | None) -> glyph.CraftaxGame:
@@ -843,6 +868,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         deadline = started + cfg.max_episode_seconds if cfg.max_episode_seconds else None
         store = self._store() if segmented else None
         max_turns = cfg.max_episode_steps or None
+        saved = None
         if node.get("state_path"):
             saved = await asyncio.to_thread(store.get, node["state_path"], node.get("state_sha256"))
             game = await asyncio.to_thread(glyph.CraftaxGame.restore, saved["game"], max_turns)
@@ -852,6 +878,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         else:
             game = await asyncio.to_thread(_new_game, seed, max_turns)
             explored, stations, nav = None, [], None
+        # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
+        # child starts from its own copy of what its parent's segment left (edit results and reads too).
+        memory = None
+        if cfg.player.memory is not None:
+            kept = (saved or {}).get("memory") or {}
+            memory = Memory(kept.get("entries"))
+            memory.results, memory.reads = list(kept.get("results") or []), list(kept.get("reads") or [])
+        memory_before = dict(memory.entries) if memory is not None else {}
         if segmented:
             task = task.with_data(system_prompt=with_notes_protocol(task.data.system_prompt))
             if explored is None:
@@ -916,7 +950,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         turn_rows: list[dict[str, Any]] = []  # turn_log: one row per model turn
         notes_rows: list[dict[str, Any]] = []  # turn_log: the notes request(s) and reply(ies)
         start_hash = turn_log.state_hash(game) if logging_turns else None
-        async with agent.interaction(task) as interaction:
+        async with agent.interaction(task, **({"memory": memory} if memory is not None else {})) as interaction:
             segment = await interaction.turn(opening)
             while not segment.terminated:
                 if deadline is not None and time.time() >= deadline:
@@ -1157,7 +1191,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     notes_rows.append({"obs": message, "reasoning": thinking, "content": content})
                 if not reply.terminated:
                     content, thinking, _ = reply_parts(reply, interaction.trace)
-                    notes = extract_notes(content, thinking)
+                    notes = strip_memory_tags(extract_notes(content, thinking))
                     retry_reason = notes_problem(content, thinking, notes)
                     if retry_reason is not None and cfg.missing_notes_penalty > 0:
                         bad_notes_replies.append(last_sampled())
@@ -1171,7 +1205,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             if logging_turns:
                                 notes_rows.append({"obs": (PLAN_RETRY if cfg.notes_findings else PLAN_RETRY_NO_FINDINGS) if cfg.code_facts else SUMMARY_RETRY,
                                                    "reasoning": thinking, "content": content})
-                            again = extract_notes(content, thinking)
+                            again = strip_memory_tags(extract_notes(content, thinking))
                             if cfg.missing_notes_penalty > 0 and notes_problem(content, thinking, again) is not None:
                                 bad_notes_replies.append(last_sampled())
                             notes = again or notes
@@ -1198,6 +1232,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                  first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
             summary = summary_text(record, notes, facts)
             saved = {"game": game.save(), "explored": explored, "stations": stations, "seed": seed, "depth": depth, "nav": nav}
+            if memory is not None:
+                saved["memory"] = {"entries": dict(memory.entries), "results": list(memory.results), "reads": list(memory.reads)}
             state_path, state_sha, state_bytes = await asyncio.to_thread(store.put, trace_id, saved)
         sections = parse_notes(notes or "")
         events = timeline.lines()
@@ -1251,6 +1287,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "forfeit_penalized": float(forfeit_penalized),
                 "notes_penalized": float(notes_penalized),
                 "valid_action_rewarded": float(valid_action_rewarded),
+                **memory_metrics(memory, memory_before),
                 "action_retries": float(retries),
                 "action_retry_rescued": float(retry_saved),
                 "actions_from_reasoning": float(from_reasoning),
@@ -1338,6 +1375,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "max_floor": max_floor,
                 "seed": seed,
                 "trace_tokens": trace.num_total_tokens,
+                **({"memory": {"tokens": {k: memory_tokens(v) for k, v in memory.entries.items()}, "ops": dict(memory.stats),
+                               "entries": dict(memory.entries)}} if memory is not None else {}),
                 "task": "craftax",
             }
             if segmented:
