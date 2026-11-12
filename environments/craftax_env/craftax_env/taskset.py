@@ -44,6 +44,8 @@ from craftax_env.segments import (
     NOTES_OPENER,
     SUMMARY_PROMPT,
     SUMMARY_RETRY,
+    MEMORY_PROMPT,
+    MEMORY_TURN_NOTE,
     PLAN_PROMPT,
     PLAN_PROMPT_NO_FINDINGS,
     PLAN_RETRY,
@@ -61,6 +63,7 @@ from craftax_env.segments import (
     notes_problem,
     parse_notes,
     summary_text,
+    with_memory_request,
     with_notes_protocol,
 )
 from craftax_env import turn_log, world
@@ -90,6 +93,7 @@ from crafter_env.capi import CrafterJudgeConfig
 from crafter_env.judge import GroupRendezvous, scale_cost, usage_cost
 from crafter_env.state_store import StateStore, open_store, retry_io
 from verifiers.v1.memory import _OP as _MEMORY_TAG
+from verifiers.v1.configs.agent import MemoryConfig
 from verifiers.v1.memory import Memory
 from verifiers.v1.memory import tokens as memory_tokens
 from crafter_env.taskset import (_read_beam, _turn_sampling, _write_beam, mask_notes_from_loss, notes_node_indexes,
@@ -384,6 +388,22 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("tree_depth needs segments: set segment_turns and/or segment_tokens")
         if self.adherence_weight > 0 and self.adherence_mode == "judge" and self.judge is None:
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
+        return self
+
+    @model_validator(mode="after")
+    def _tree_memory_prompt(self):
+        """player.memory in segments: the tree's memory prompt (RULES and LESSONS; places and the plan
+        stay with the game and the notes) where the config leaves verifiers' default."""
+        memory = self.player.memory
+        if memory is not None and (self.segment_turns is not None or self.segment_tokens is not None):
+            default = MemoryConfig()
+            update = {}
+            if memory.prompt == default.prompt:
+                update["prompt"] = MEMORY_PROMPT
+            if memory.turn_note == default.turn_note:
+                update["turn_note"] = MEMORY_TURN_NOTE
+            if update:
+                self.player = self.player.model_copy(update={"memory": memory.model_copy(update=update)})
         return self
 
 
@@ -886,6 +906,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             memory = Memory(kept.get("entries"))
             memory.results, memory.reads = list(kept.get("results") or []), list(kept.get("reads") or [])
         memory_before = dict(memory.entries) if memory is not None else {}
+        findings = cfg.notes_findings and memory is None  # under player.memory, RULES and LESSONS take FINDINGS' place
+        plan_prompt = PLAN_PROMPT if findings else PLAN_PROMPT_NO_FINDINGS
+        plan_retry = PLAN_RETRY if findings else PLAN_RETRY_NO_FINDINGS
+        if memory is not None:
+            plan_prompt = with_memory_request(plan_prompt)
         if segmented:
             task = task.with_data(system_prompt=with_notes_protocol(task.data.system_prompt))
             if explored is None:
@@ -1169,7 +1194,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         lambda: (f"{world.known_places(game, explored)}\n\n{exploration_aid(nav, game.floor)}\n\n"
                                  f"{wasted.text(turns)}\n\n{event_log(timeline.lines())}"))
                     message = (f"{NOTES_OPENER}\n\nThe state at the end of the segment:\n\n{shown}\n\n{facts}\n\n"
-                               f"[Achievements already unlocked]\n{unlocked}\n\n{cfg.summary_prompt or (PLAN_PROMPT if cfg.notes_findings else PLAN_PROMPT_NO_FINDINGS)}")
+                               f"[Achievements already unlocked]\n{unlocked}\n\n{cfg.summary_prompt or plan_prompt}")
                 else:
                     message = (f"{NOTES_OPENER}\n\nThe state at the end of the segment:\n\n{shown}\n\n"
                                f"[Achievements already unlocked]\n{unlocked}\n\n{cfg.summary_prompt or SUMMARY_PROMPT}")
@@ -1199,11 +1224,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     if cfg.summary_retry and retry_reason is not None and (cap is None or cap >= 256):
                         notes_retried = True
                         async with _turn_sampling(interaction, cap):
-                            reply = await interaction.turn((PLAN_RETRY if cfg.notes_findings else PLAN_RETRY_NO_FINDINGS) if cfg.code_facts else SUMMARY_RETRY)
+                            reply = await interaction.turn(plan_retry if cfg.code_facts else SUMMARY_RETRY)
                         if not reply.terminated:
                             content, thinking, _ = reply_parts(reply, interaction.trace)
                             if logging_turns:
-                                notes_rows.append({"obs": (PLAN_RETRY if cfg.notes_findings else PLAN_RETRY_NO_FINDINGS) if cfg.code_facts else SUMMARY_RETRY,
+                                notes_rows.append({"obs": plan_retry if cfg.code_facts else SUMMARY_RETRY,
                                                    "reasoning": thinking, "content": content})
                             again = strip_memory_tags(extract_notes(content, thinking))
                             if cfg.missing_notes_penalty > 0 and notes_problem(content, thinking, again) is not None:

@@ -97,3 +97,22 @@ def test_no_memory_without_the_config(tmp_path):
 def test_strip_memory_tags():
     text = 'PLAN: go <write key="a">x</write> on <read key="a"/> <delete key="b"/>'
     assert strip_memory_tags(text) == "PLAN: go  on"
+
+
+def test_tree_memory_prompt_and_notes_request(tmp_path):
+    from craftax_env.segments import MEMORY_NOTES_REQUEST, MEMORY_PROMPT, MEMORY_TURN_NOTE
+
+    task, env = make(tmp_path, segment_turns=4, code_facts=True, player=MEMORY_PLAYER)
+    memory = env.config.player.memory  # the tree's prompt replaces verifiers' default
+    assert memory.prompt == MEMORY_PROMPT and memory.turn_note == MEMORY_TURN_NOTE and memory.max_key_tokens == 64
+    assert "RULES" in MEMORY_PROMPT and "LESSONS" in MEMORY_PROMPT and "{max_key_tokens}" in MEMORY_PROMPT
+    player = MemoryPlayer()
+    asyncio.run(env.play_segment(task, player))
+    request = player.received[-1]
+    assert "END OF SEGMENT" in request and request.endswith(f"{MEMORY_NOTES_REQUEST}\n\nNOTE")  # the memory update is asked last
+    assert "FINDINGS" not in request and "Reply with <notes>...</notes> only" not in request  # RULES/LESSONS replace FINDINGS
+
+    _, kept = make(tmp_path, segment_turns=4, player={**MEMORY_PLAYER, "memory": {"prompt": "mine"}})
+    assert kept.config.player.memory.prompt == "mine"  # a prompt the config sets is kept
+    _, plain = make(tmp_path, player=MEMORY_PLAYER)  # no segments: verifiers' default stays
+    assert plain.config.player.memory.prompt != MEMORY_PROMPT

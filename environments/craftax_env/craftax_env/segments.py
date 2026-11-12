@@ -143,6 +143,48 @@ asked above, with places as KNOWN PLACES writes them. Do not output an <action> 
 
 PLAN_RETRY_NO_FINDINGS = PLAN_RETRY.replace("the headers FINDINGS, PLAN and SURVIVAL", "the headers PLAN and SURVIVAL")
 
+
+# --- the player's memory in the tree (player.memory, 2026-11-12) ------------------------
+# The split: memory holds what only the model can write and what should outlive one segment
+# (RULES, LESSONS); the notes hold the next segment's PLAN and SURVIVAL; the game writes places
+# and state. The tag syntax lines are verifiers' MemoryConfig.prompt, unchanged.
+
+MEMORY_PROMPT = """\
+MEMORY
+You have a memory that is kept for the whole game, across context resets: named entries (keys) of text. Edit it with tags in your reply, after your reasoning and before your action tags (tags inside your reasoning are ignored):
+  <write key="NAME">text</write> adds text to the end of an entry (creates it if new)
+  <rewrite key="NAME">text</rewrite> replaces the whole entry
+  <replace key="NAME"><old>exact text</old><new>new text</new></replace> replaces every occurrence of the exact text
+  <delete key="NAME">exact text</delete> removes that text; <delete key="NAME"/> removes the entry
+  <read key="NAME"/> shows the entry's full text at the top of your next observation
+Memory tags do not use up a turn. Every observation starts with a [Memory] line listing your keys and their sizes, then the results of your last edits. An entry holds at most {max_key_tokens} tokens: once it is full, an edit that makes it longer is not saved; free space with rewrite or delete.
+Memory is optional: most turns need no edit.
+WHY YOUR MEMORY MATTERS
+The game is played in segments, and at the end of each one your whole context is reset. After a reset you keep three things: the game's own record (your state, the KNOWN PLACES, the last segment's event log), the short notes you write at the end of the segment (a plan for the next segment only), and your memory. Your memory is the only thing you write that lasts longer than one segment.
+WHAT GOES IN YOUR MEMORY: two entries, one short line per fact.
+  RULES: mechanics and recipes you confirmed by doing them in this game (what an action needs, what it gives).
+  LESSONS: what failed and why, what hurt or killed you and where, mistakes you should not repeat.
+NOT in your memory: places and positions (the game writes KNOWN PLACES for you), your plan (it goes in the notes), your vitals or inventory (the HUD shows them), step-by-step logs of your moves.
+Write only what you saw happen in this game (the action feedback and the event log tell you), never a guess. Fix a wrong or outdated line with <replace> or <rewrite> instead of adding a new one.
+After a context reset, read RULES and LESSONS before you act if they are not already shown."""
+"""player.memory.prompt in the tree (replaces verifiers' default when the config leaves it unset)."""
+
+MEMORY_TURN_NOTE = "You may also edit your memory in this reply if you learned a rule or a lesson worth keeping."
+
+MEMORY_NOTES_REQUEST = """\
+Before the notes, update your memory: what you learned in this segment and did not save is lost after this reply, and memory tags here cost no turn. Use the EVENT LOG and TURNS LOST above: add mechanics and recipes you confirmed to RULES, add what failed, hurt or killed you (and why) to LESSONS, and fix or delete lines that turned out wrong. A lasting danger goes to LESSONS; SURVIVAL in the notes is for the situation right now. Then add <read key="NAME"/> for each entry the next segment should start with.
+
+Reply with your memory tags first, then <notes>...</notes>. No <action> tag."""
+"""The notes request's last paragraph under player.memory (it replaces the "Reply with <notes>... only" line)."""
+
+_NOTES_ONLY = "Be specific. Reply with <notes>...</notes> only, no <action> tag."
+
+
+def with_memory_request(prompt: str) -> str:
+    """The notes request with the memory update asked first (player.memory)."""
+    head = prompt.removesuffix(_NOTES_ONLY).rstrip()
+    return f"{head}\n\nBe specific.\n\n{MEMORY_NOTES_REQUEST}"
+
 EVENT_LOG_LINES = 15
 EVENT_LOG_HEADER = "EVENT LOG of the previous segment (written by the game{tail})"
 
