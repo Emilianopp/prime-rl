@@ -259,15 +259,23 @@ class TurnsLost:
     a placement that does something); a move on, or another turn, means it was not. A move back to a
     cell already visited since the last useful action is lost too (pacing back and forth); a useful
     action, a floor change or a respawn starts the count of visited cells again. Eating, drinking and
-    sleeping (food, drink or energy up) are useful."""
+    sleeping (food, drink or energy up) are useful.
+
+    `observe(..., owner=)` names the reply an action came from: `lost_by[owner]` counts that reply's
+    actions that did nothing (bump, unused turn, do, build, idle; a revisit is a real move and is not
+    counted), for ``env.valid_action_bonus_effective``."""
 
     def __init__(self) -> None:
         self.counts: dict[tuple[str, str], int] = {}
+        self.lost_by: dict[Any, int] = {}  # owner (a reply) -> its actions that did nothing
+        self._turned_owner: Any = None
         self._turned: str | None = None  # the pending turn in place
         self._visited: set | None = None  # cells walked through since the last useful action
 
-    def add(self, kind: str, detail: str, n: int = 1) -> None:
+    def add(self, kind: str, detail: str, n: int = 1, owner: Any = None) -> None:
         self.counts[(kind, detail)] = self.counts.get((kind, detail), 0) + n
+        if owner is not None:
+            self.lost_by[owner] = self.lost_by.get(owner, 0) + n
 
     def forfeit(self, why: str) -> None:
         self._flush()
@@ -275,10 +283,10 @@ class TurnsLost:
 
     def _flush(self) -> None:
         if self._turned is not None:
-            self.add("turn", self._turned)
+            self.add("turn", self._turned, owner=self._turned_owner)
             self._turned = None
 
-    def observe(self, name: str, text: str, before: dict, after: dict) -> None:
+    def observe(self, name: str, text: str, before: dict, after: dict, owner: Any = None) -> None:
         """One played action; `text` is `CraftaxGame.feedback`'s sentence for it."""
         what = text.split(": ", 1)[1] if ": " in text else text
         what = what.rstrip(".").split("; ")[0]  # drop the vitals' changes
@@ -290,9 +298,9 @@ class TurnsLost:
             pos, start = tuple(after["pos"]), tuple(before["pos"])
             if pos == start:
                 if after["facing"] == before["facing"]:
-                    self.add("bump", what)
+                    self.add("bump", what, owner=owner)
                 else:
-                    self._turned = what
+                    self._turned, self._turned_owner = what, owner
                 return
             if self._visited is None or (abs(pos[0] - start[0]) + abs(pos[1] - start[1]) > 1):  # a respawn jump
                 self._visited = {start}
@@ -315,7 +323,7 @@ class TurnsLost:
             self._turned = self._visited = None  # this action used the turn, and the walk to it
         else:
             self._flush()
-            self.add(*lost)
+            self.add(*lost, owner=owner)
 
     @property
     def total(self) -> int:

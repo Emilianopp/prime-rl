@@ -125,3 +125,33 @@ def test_group_judge_retries_a_bad_verdict(monkeypatch):
     monkeypatch.setattr(judge, "_group_verdicts_once", never)
     verdicts, _, error = asyncio.run(judge.group_verdicts(None, [{}, {}]))
     assert verdicts is None and error == "bad" and len(calls) == judge.GROUP_JUDGE_RETRIES + 1
+
+
+def test_effective_bonus_skips_replies_that_did_nothing(tmp_path):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    flat, line = run(tmp_path / "a", valid_action_bonus=0.25)
+    interaction, _ = run(tmp_path / "b", valid_action_bonus=0.25, valid_action_bonus_effective=True)
+    metrics = interaction.trace.metrics
+    played = line["turns"] - sum(line["forfeits"].values())
+    assert flat.trace.metrics["valid_action_rewarded"] == played and flat.trace.metrics["valid_action_unrewarded"] == 0
+    assert metrics["valid_action_rewarded"] + metrics["valid_action_unrewarded"] == played
+    assert metrics["valid_action_unrewarded"] >= 1  # a DO on grass, a move into a wall
+    assert len(interaction.trace.info.get("node_bonuses") or []) == metrics["valid_action_rewarded"]
+
+
+def test_turns_lost_names_the_reply():
+    from craftax_env.segments import TurnsLost
+
+    def snap(pos=(5, 5), facing=1):
+        return {"pos": pos, "facing": facing, "floor": 0}
+
+    t = TurnsLost()
+    t.observe("MOVE_LEFT", "MOVE_LEFT: blocked by water; now facing left.", snap(), snap(), owner=0)  # bump
+    t.observe("MOVE_UP", "MOVE_UP: blocked by tree; now facing up.", snap(), snap(facing=3), owner=1)  # a turn...
+    t.observe("DO", "DO: used on tree: wood +1 (now 1).", snap(facing=3), snap(facing=3), owner=2)  # ...used
+    t.observe("MOVE_DOWN", "MOVE_DOWN: blocked by stone; now facing down.", snap(), snap(facing=4), owner=3)  # a turn...
+    t.observe("MOVE_RIGHT", "MOVE_RIGHT: moved.", snap(facing=4), snap(pos=(5, 6), facing=2), owner=4)  # ...not used
+    t.observe("MOVE_LEFT", "MOVE_LEFT: moved.", snap(pos=(5, 6)), snap(pos=(5, 5)), owner=5)  # a revisit: still a move
+    t.observe("DO", "DO: no effect on grass.", snap(), snap(), owner=6)
+    t.observe("NOOP", "NOOP: no visible effect.", snap(), snap(), owner=6)
+    assert t.lost_by == {0: 1, 3: 1, 6: 2}

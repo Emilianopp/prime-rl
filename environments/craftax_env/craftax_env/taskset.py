@@ -272,6 +272,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     ``valid_action``, 0.25 in its format run). With ``forfeit_penalty`` alone the format is only
     pushed away from the failures seen; this pulls every game turn toward a reply that plays.
     Not normalized within the group. Logged as ``valid_action_rewarded``. 0: off."""
+    valid_action_bonus_effective: bool = False
+    """Pay ``valid_action_bonus`` only to a reply with at least one action that did something: a
+    reply whose every action was a blocked move, a turn in place the next action did not use, a DO
+    with no effect, a failed craft or placement, or a NOOP gets no bonus (the game's own feedback,
+    segments.TurnsLost; a move back to a visited cell still counts as a move). Without it the flat
+    bonus is the largest signal on the action turns whenever a sibling group ties, and it pays for
+    turns that change nothing (run 687764, steps 76-83). Logged as ``valid_action_unrewarded``."""
     missing_notes_penalty: float = Field(0.0, ge=0.0)
     """Segments: per-reply credit for a notes reply that the notes check refuses (an action tag, no
     <notes> tag, under 80 characters), the retry's reply too: ``min(advantage, 0) -
@@ -1111,6 +1118,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         notes, retry_reason, notes_retried, continues = None, None, False, False
         facts: str | None = None  # code_facts: the known places + event log the notes turn showed
         wasted = TurnsLost() if segmented and cfg.code_facts else None  # code_facts: turns that changed nothing
+        effective_bonus = cfg.valid_action_bonus > 0 and cfg.valid_action_bonus_effective
+        lost_turns = wasted if wasted is not None else (TurnsLost() if effective_bonus else None)
+        played_counts: dict[int, int] = {}  # valid_action_bonus_effective: reply ordinal -> actions played
         sampled_before_notes = None  # sampled nodes before the notes request (train_on_notes = False)
         failed_replies: list[int] = []  # forfeit_penalty: ordinals (1-based, among sampled nodes) of replies with no valid action
         played_replies: list[int] = []  # valid_action_bonus: ordinals of the replies whose action(s) were played
@@ -1189,8 +1199,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     tracker.update(classify(*reply_parts(segment, interaction.trace), failure))
                 else:
                     tracker.update(None)
-                if not indices and wasted is not None:
-                    wasted.forfeit("no <action> tag" if failure == "no_action_tag" else "an unknown action name")
+                if not indices and lost_turns is not None:
+                    lost_turns.forfeit("no <action> tag" if failure == "no_action_tag" else "an unknown action name")
                 if not indices and cfg.forfeit_mode == "freeze":
                     done = game.forfeit()
                     per_turn[0] += 1
@@ -1203,8 +1213,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             game.message += f" End your reply with one line such as <action>{glyph.EXAMPLE_ACTION}</action>."
                 else:
                     counted = bool(indices)  # a forfeit's NOOP is already counted as a forfeit
-                    if counted and cfg.valid_action_bonus > 0:
-                        played_replies.append(last_sampled())
+                    bonus_reply = last_sampled() if counted and cfg.valid_action_bonus > 0 else None
+                    if bonus_reply is not None:
+                        played_replies.append(bonus_reply)
                     indices = indices or [glyph.NOOP]
                     lines, reward_sum, unlocked, played = [], 0.0, [], 0
                     for index in indices:
@@ -1215,7 +1226,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         logged = segmented and _logs_feedback(index)
                         why_failed = recipes and not feedback and glyph.ACTION_NAMES[index] in _BUILDS
                         ruled = rules is not None and counted and (index == _DO or glyph.ACTION_NAMES[index] in _BUILDS)
-                        before = (game.snapshot() if feedback or logged or why_failed or wasted is not None
+                        before = (game.snapshot() if feedback or logged or why_failed or lost_turns is not None
                                   or traj_rows is not None or ruled else None)
                         floor_before = game.floor
                         ahead = game.block_ahead() if segmented and index in _PLACE_STATIONS else None
@@ -1237,9 +1248,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         max_floor = max(max_floor, game.floor)
                         if ruled:  # a failure's reason counts only when the player was shown it
                             rules.observe(glyph.ACTION_NAMES[index], before, game.snapshot(), game.turn, told=feedback or why_failed, dark=cfg.dark_info)
-                        if wasted is not None and counted:
+                        if lost_turns is not None and counted:
                             after = game.snapshot()
-                            wasted.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after)
+                            lost_turns.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after,
+                                               owner=bonus_reply)
                         if traj_rows is not None and counted:
                             traj_what.append(game.feedback(index, before, game.snapshot()).rstrip("."))
                         if segmented:
@@ -1278,6 +1290,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if done:
                             break
                     per_turn[played] += 1
+                    if bonus_reply is not None:
+                        played_counts[bonus_reply] = played
                     if unlocked:
                         traj_what.append("UNLOCKED " + ", ".join(unlocked))
                     if len(indices) > 1 or feedback or dropped:
@@ -1427,6 +1441,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         memory_checked = check_memory(memory.entries, memory_before) if memory is not None else None  # this segment's lines
         forfeit_penalized = request_node_penalties(trace, failed_replies, cfg.forfeit_penalty) if failed_replies else 0
         notes_penalized = request_node_penalties(trace, bad_notes_replies, cfg.missing_notes_penalty) if bad_notes_replies else 0
+        valid_action_unrewarded = 0
+        if effective_bonus:  # a reply whose every action did nothing gets no bonus
+            paid = [r for r in played_replies if played_counts.get(r, 0) > lost_turns.lost_by.get(r, 0)]
+            valid_action_unrewarded, played_replies = len(played_replies) - len(paid), paid
         valid_action_rewarded = request_node_bonuses(trace, played_replies, cfg.valid_action_bonus) if played_replies else 0
         trace_id = getattr(trace, "id", None) or uuid.uuid4().hex
         depth = int(node.get("depth", 0)) + 1 if segmented else 0
@@ -1501,6 +1519,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "forfeit_penalized": float(forfeit_penalized),
                 "notes_penalized": float(notes_penalized),
                 "valid_action_rewarded": float(valid_action_rewarded),
+                "valid_action_unrewarded": float(valid_action_unrewarded),
                 **memory_metrics(memory, memory_before),
                 **({"rules_lines": float(len(rules.lines())), "rules_new": float(len(rules.lines()) - rules_before),
                     "rules_done": float(len(rules.done))} if rules is not None else {}),
