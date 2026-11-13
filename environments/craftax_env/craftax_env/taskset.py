@@ -70,6 +70,7 @@ from craftax_env import turn_log, world
 from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan
+from craftax_env.memory_check import check_memory
 from craftax_env.judge import (
     CraftaxAdherenceJudge,
     CraftaxGroupAdherenceJudge,
@@ -369,6 +370,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
     unlocked: the fraction of world.requirement_units removed in the segment (1.0 when the target unlocks, 0 when
     the plan names no new achievement); judge.target_adherence_verdict, no LLM call."""
     notes_findings: bool = True
+    memory_weight: float = Field(0.0, ge=0.0)
+    """Segments with player.memory: weight of the `memory` reward term, the code check of the lines this
+    segment added to the memory (memory_check: (right - wrong) / checked recipe and mining claims, 0 when
+    none could be checked), routed to the notes turn like the notes term. 0: no term (the check is still logged)."""
     """`code_facts`: ask for FINDINGS in the notes (segments.PLAN_PROMPT). False (2026-11-09): PLAN and SURVIVAL
     only (PLAN_PROMPT_NO_FINDINGS); the game already writes the event log and the turns lost."""
     adherence_gated: bool = False
@@ -1242,9 +1247,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             notes_masked = mask_notes_from_loss(trace, sampled_before_notes if sampled_before_notes is not None else 10**9)
             if not cfg.notes_reward_on_actions and isinstance(getattr(trace, "info", None), dict):
                 # route the notes term to no node: per-term GRPO then gives the action tokens the other terms only
-                trace.info["term_routing"] = {**(trace.info.get("term_routing") or {}), "notes": []}
+                trace.info["term_routing"] = {**(trace.info.get("term_routing") or {}), "notes": [],
+                                              **({"memory": []} if memory is not None and cfg.memory_weight > 0 else {})}
         elif segmented:  # per-term routing: the notes term trains the notes turn, the others the action turns
-            request_term_routing(trace, {"notes": notes_node_indexes(trace, sampled_before_notes if sampled_before_notes is not None else 10**9)})
+            notes_nodes = notes_node_indexes(trace, sampled_before_notes if sampled_before_notes is not None else 10**9)
+            request_term_routing(trace, {"notes": notes_nodes, **({"memory": notes_nodes} if memory is not None and cfg.memory_weight > 0 else {})})
+        memory_checked = check_memory(memory.entries, memory_before) if memory is not None else None  # this segment's lines
         forfeit_penalized = request_node_penalties(trace, failed_replies, cfg.forfeit_penalty) if failed_replies else 0
         notes_penalized = request_node_penalties(trace, bad_notes_replies, cfg.missing_notes_penalty) if bad_notes_replies else 0
         valid_action_rewarded = request_node_bonuses(trace, played_replies, cfg.valid_action_bonus) if played_replies else 0
@@ -1298,6 +1306,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 trace.record_reward("state", state_points, cfg.state_weight)
             if cfg.death_weight > 0:
                 trace.record_reward("deaths", -float(len(deaths)), cfg.death_weight)
+            if cfg.memory_weight > 0 and memory_checked is not None:
+                trace.record_reward("memory", memory_checked.score, cfg.memory_weight)
         else:
             reward = score / glyph.MAX_RETURN - cfg.death_penalty * len(deaths)
             trace.record_reward(f"craftax_{cfg.reward}", reward, 1.0)
@@ -1313,6 +1323,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "notes_penalized": float(notes_penalized),
                 "valid_action_rewarded": float(valid_action_rewarded),
                 **memory_metrics(memory, memory_before),
+                **({"memory_claims_ok": float(memory_checked.ok), "memory_claims_wrong": float(memory_checked.wrong),
+                    "memory_check": memory_checked.score, "memory_place_lines": float(memory_checked.place_lines),
+                    "memory_repeated_lines": float(memory_checked.repeated_lines)} if memory_checked is not None else {}),
                 "action_retries": float(retries),
                 "action_retry_rescued": float(retry_saved),
                 "actions_from_reasoning": float(from_reasoning),
@@ -1401,7 +1414,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "seed": seed,
                 "trace_tokens": trace.num_total_tokens,
                 **({"memory": {"tokens": {k: memory_tokens(v) for k, v in memory.entries.items()}, "ops": dict(memory.stats),
-                               "entries": dict(memory.entries)}} if memory is not None else {}),
+                               "entries": dict(memory.entries), "check": memory_checked.log()}} if memory is not None else {}),
                 "task": "craftax",
             }
             if segmented:

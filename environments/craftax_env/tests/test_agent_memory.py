@@ -116,3 +116,41 @@ def test_tree_memory_prompt_and_notes_request(tmp_path):
     assert kept.config.player.memory.prompt == "mine"  # a prompt the config sets is kept
     _, plain = make(tmp_path, player=MEMORY_PLAYER)  # no segments: verifiers' default stays
     assert plain.config.player.memory.prompt != MEMORY_PROMPT
+
+
+def test_memory_check_claims():
+    from craftax_env.memory_check import check_memory, check_mining, check_recipe
+
+    right = ["Place table requires: 2 wood.", "MAKE_WOOD_PICKAXE requires 1 wood and adjacency to a crafting table",
+             "Iron pickaxe requires 1 wood, 1 iron ore, 1 coal, and a crafting table and furnace within 1 step",
+             "Stone pickaxe crafted at table using wood pickaxe and stone (confirmed at turn 78)"]
+    wrong = ["Make stone pickaxe requires: 1 stone, 1 iron ore, 1 furnace, 1 crafting table.", "PLACE_TABLE requires 3 wood and an empty cell",
+             "Furnace likely needs wood, coal, and stone.", "Stone Pickaxe Recipe: 4 Stone, 1 Wood."]
+    skipped = ["Stone pickaxe is required to mine iron ore.", "Crafting table can be destroyed by DO", "Table needs to be within 1 step to craft",
+               "Stone pickaxe can damage skeletons"]
+    assert all(check_recipe(t).ok for t in right) and not any(check_recipe(t).ok for t in wrong)
+    assert all(check_recipe(t) is None for t in skipped)
+    mining_right = ["Wood pickaxe can mine stone", "Stone pickaxe is required to mine iron ore.", "Iron ore cannot be mined with a wood pickaxe; requires stone pickaxe.",
+                    "Stone cannot be mined with bare hands; a wood pickaxe is required to collect stone", "But I can't mine stone without a wood pickaxe."]
+    mining_wrong = ["DO on iron ore with wood pickaxe collects iron", "Diamond can be mined with a stone pickaxe", "Stone pickaxe needed to mine stone."]
+    assert all(check_mining(t).ok for t in mining_right) and not any(check_mining(t).ok for t in mining_wrong)
+    assert check_mining("Tried to mine stone without a pickaxe: failed") is None
+
+    before = {"RULES": "- Place table requires: 2 wood."}
+    now = {"RULES": "- Place table requires: 2 wood.\n- PLACE_TABLE requires 3 wood\n- Coal is at F0 (40,8)\n- Coal is at F0 (40,8)\n- is it 4 wood? Wood pickaxe requires 4 wood"}
+    check = check_memory(now, before)  # only the lines this segment added; a doubt is not a claim
+    assert (check.ok, check.wrong, check.score, check.place_lines, check.repeated_lines) == (0, 1, -1.0, 1, 1)
+    assert check_memory(now).ok == 1 and check_memory({}).score == 0.0
+
+
+def test_memory_term_goes_to_the_notes_turn(tmp_path):
+    task, env = make(tmp_path, segment_turns=4, code_facts=True, player=MEMORY_PLAYER, memory_weight=0.5)
+    player = MemoryPlayer(notes_edit='<write key="RULES">Place table requires: 2 wood.\nWood pickaxe requires 3 wood.\nIron needs a stone pickaxe to mine.</write>')
+    first = asyncio.run(env.play_segment(task, player))
+    trace = first["trace"]
+    assert abs(trace.rewards["memory"] - 1 / 3) < 1e-9 and trace.metrics["memory_claims_wrong"] == 1.0
+    line = json.loads(open(tmp_path / "episodes.jsonl").readline())
+    assert line["memory"]["check"]["ok"] == 2 and line["memory"]["check"]["claims"][1]["why"] == "wood x3"
+    _, off = make(tmp_path, segment_turns=4, code_facts=True, player=MEMORY_PLAYER)
+    second = asyncio.run(off.play_segment(task, MemoryPlayer()))
+    assert "memory" not in second["trace"].rewards and second["trace"].metrics["memory_check"] == 0.0

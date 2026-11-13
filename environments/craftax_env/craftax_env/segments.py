@@ -174,7 +174,16 @@ MEMORY_TURN_NOTE = "You may also edit your memory in this reply if you learned a
 MEMORY_NOTES_REQUEST = """\
 Before the notes, update your memory: what you learned in this segment and did not save is lost after this reply, and memory tags here cost no turn. Use the EVENT LOG and TURNS LOST above: add mechanics and recipes you confirmed to RULES, add what failed, hurt or killed you (and why) to LESSONS, and fix or delete lines that turned out wrong. A lasting danger goes to LESSONS; SURVIVAL in the notes is for the situation right now. Then add <read key="NAME"/> for each entry the next segment should start with.
 
-Reply with your memory tags first, then <notes>...</notes>. No <action> tag."""
+Your reply has two parts, and it is not finished until the second one is written. No <action> tag.
+<rewrite key="RULES">...</rewrite> (or write, replace, delete; then the same for LESSONS)
+<read key="RULES"/>
+<read key="LESSONS"/>
+<notes>
+PLAN:
+...
+SURVIVAL:
+...
+</notes>"""
 """The notes request's last paragraph under player.memory (it replaces the "Reply with <notes>... only" line)."""
 
 _NOTES_ONLY = "Be specific. Reply with <notes>...</notes> only, no <action> tag."
