@@ -1,0 +1,287 @@
+"""The trajectory judge: one comparative LLM call per sibling group grades what each branch did with
+its turns, read from the game's own account of every action (not from the model's replies or notes).
+
+Why: inside a sibling group the code terms tie or say only who died. In tamia 687764 `progress` was
+tied in 31% -> 72% of groups, `state` followed deaths (-0.7 within a group) and code adherence was 0 in
+48-72% of segments. The judge reads the turn log and gives three anchored grades per branch, 0-3 each,
+ties allowed:
+
+- ``advance``: lasting work toward an achievement the lineage lacks;
+- ``choice``: whether what it worked on was the right thing, given the start state and the plan;
+- ``waste``: avoidable turns that changed nothing (3 = almost none).
+
+``trajectory = (advance + choice + waste) / 9``, recorded with ``trajectory_weight`` and trained on the
+action turns. A branch the call does not cover (it met no sibling, or the call failed after its
+retries) gets no ``trajectory`` term: per-term GRPO then leaves it out of that term's group statistics.
+
+Offline check on the 48 sibling groups of 675671 (gemini-3.8-flash, 3 repeats, agent-rl/trajjudge):
+repeat agreement inside a group 0.90, no group all tied, 84% of the sibling pairs tied on progress,
+state and deaths separated; on those pairs the higher-graded sibling's children did better 0.63 of the
+time (two children predicting the other two: 0.59).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from crafter_env.judge import GroupRendezvous, _CrafterJudge, _null, usage_cost
+from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
+
+logger = logging.getLogger(__name__)
+
+GRADES = ("advance", "choice", "waste")
+LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+TRAJECTORY_PROMPT = """\
+You are comparing how {n} branches of one Craftax game played one segment. A language-model agent plays \
+the game in segments of about 100 turns. All branches below started from the same saved world, with the \
+same plan and the same known places in their context, and each then played its own segment. Your grades \
+train the agent by comparing the branches, so grade what each branch did with its turns, read from its \
+turn log. Use the whole scale when the branches differ, and give branches that played alike the same grade.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== The plan every branch was given (the agent wrote it at the end of the previous segment) ==
+PLAN:
+{plan}
+SURVIVAL:
+{survival}
+
+== Places the game gave every branch ==
+{places}
+
+== The tech tree's next step at the start, from the game's recipes ==
+{next_step}
+
+{branches}
+
+For every branch give:
+- worked_on: one line, written first: what it spent its turns on, in order.
+- advance (0-3): the work it did toward an achievement this lineage has not unlocked.
+  0 = nothing that lasts, or it lost ground (died and lost tools or materials) and did not rebuild;
+  1 = it reached the right place or found the resource the next achievement needs, or rebuilt what a death took, \
+but holds nothing more toward a new achievement than at the start;
+  2 = it holds part of what a new achievement needs that it did not hold at the start (materials, a tool, a \
+station standing next to it);
+  3 = it holds everything a new achievement needs, or it unlocked one.
+- choice (0-3): whether what it worked on was the right thing, given the start state and the plan.
+  0 = nothing identifiable, or something impossible in its state that it kept trying (mining stone with no pickaxe);
+  1 = possible but useless (redoing achievements already unlocked while it still holds what they gave);
+  2 = useful but out of order, or a detour with no reason the log shows;
+  3 = the plan's first open subgoal, a prerequisite of it, the tech tree's next step, or a survival action the \
+state called for (drinking at 1/9, fleeing at low health).
+- waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
+again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
+not waste.
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.
+
+Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", "advance": 0, "choice": 0, "waste": 0}, ...]}, \
+one verdict per branch."""
+
+TRAJECTORY_BRANCH_BLOCK = """\
+== Branch {label} ==
+-- turn log ({turns} turns; turn, where it stood, health | each action and what it did) --
+{turn_log}
+-- other events --
+{events}
+-- turns that changed nothing, counted by the game: {lost} of {turns} --
+{lost_kinds}
+-- code check of the plan's subgoals --
+{status}
+-- the game record at the end --
+{record_end}"""
+
+DEATH_NOTE = {"drop_all": "inventory lost", "drop_materials": "materials lost (tools and armour kept)",
+              "keep": "inventory kept"}
+"""What a respawned death took, as the turn log says it (env.death_inventory)."""
+_EVENT_WORDS = ("slept", "floor", "destroyed")  # what the turn log does not already say
+
+
+class BranchTrajectoryVerdict(BaseModel):
+    branch: str
+    worked_on: str = ""
+    advance: int = Field(ge=0, le=3)
+    choice: int = Field(ge=0, le=3)
+    waste: int = Field(ge=0, le=3)
+
+
+class GroupTrajectoryVerdict(BaseModel):
+    verdicts: list[BranchTrajectoryVerdict]
+
+
+def turn_log_text(rows: list[tuple[int, str, int, str]]) -> str:
+    """The judge's turn log from one (turn, place, health, what happened) row per model turn; a run
+    of turns at the same place with the same outcome becomes one line with the turn span."""
+    runs: list[list[Any]] = []
+    for turn, at, health, what in rows:
+        if runs and runs[-1][2] == at and runs[-1][4] == what:
+            runs[-1][1], runs[-1][5] = turn, runs[-1][5] + 1
+        else:
+            runs.append([turn, turn, at, health, what, 1])
+    return "\n".join(f"t{a} {at} HP{hp} | {what}" if n == 1 else f"t{a}-{b} {at} HP{hp} | {what} (x{n})"
+                     for a, b, at, hp, what, n in runs)
+
+
+def _lost_kinds(lost: dict[str, dict[str, int]]) -> str:
+    return "\n".join(f"{kind}: " + ", ".join(f"{what} x{n}" for what, n in sorted(items.items(), key=lambda kv: -kv[1])[:4])
+                     for kind, items in lost.items()) or "(none)"
+
+
+def trajectory_score(advance: int, choice: int, waste: int) -> float:
+    return (advance + choice + waste) / 9.0
+
+
+class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
+    prompt = TRAJECTORY_PROMPT
+
+    def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
+        blocks = []
+        for label, info in zip(LABELS, infos):
+            t = info["trajectory"]
+            events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
+            blocks.append(TRAJECTORY_BRANCH_BLOCK.format(
+                label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
+                events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
+                lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
+                status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
+                record_end=t["record_end"]))
+        shared = infos[0]["trajectory"]
+        return super().build_messages(
+            n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
+            plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
+            branches="\n\n".join(blocks))
+
+    def parse(self, response: Any) -> GroupTrajectoryVerdict:
+        found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
+        return GroupTrajectoryVerdict.model_validate_json(found.group(0) if found else response.text)
+
+
+async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict[str, Any]], *,
+                                 gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None,
+                                 costs: list | None) -> list[dict[str, Any]]:
+    async with gate or _null():
+        response = await judge.complete(judge.build_messages(infos=infos), parse=judge.parse)
+    if costs is not None:
+        costs.append(usage_cost(getattr(response, "usage", None), judge.config.model, price,
+                                backend=getattr(judge.config, "backend", "openai")))
+    by_label = {v.branch.strip().upper()[-1:]: v for v in response.parsed.verdicts}
+    labels = list(LABELS[:len(infos)])
+    if sorted(by_label) != labels:
+        raise RuntimeError(f"trajectory verdict covers branches {sorted(by_label)}, expected {labels}")
+    return [{"score": trajectory_score(v.advance, v.choice, v.waste), "advance": v.advance, "choice": v.choice,
+             "waste": v.waste, "worked_on": v.worked_on, "branch": label, "failed": False}
+            for label, v in ((label, by_label[label]) for label in labels)]
+
+
+async def group_trajectory_verdicts(
+    judge: CraftaxTrajectoryJudge,
+    infos: list[dict[str, Any]],
+    *,
+    gate: asyncio.Semaphore | None = None,
+    price: tuple[float, float, float] | None = None,
+    costs: list | None = None,
+) -> tuple[list[dict[str, Any]] | None, float, str | None]:
+    """One comparative call over the branches of one node: a verdict per branch in order (None when
+    the call still fails after GROUP_JUDGE_RETRIES more tries), the latency and the error."""
+    t0 = time.time()
+    error = ""
+    for attempt in range(GROUP_JUDGE_RETRIES + 1):
+        if attempt:
+            await asyncio.sleep(2.0 * attempt)
+        try:
+            return await _group_trajectory_once(judge, infos, gate=gate, price=price, costs=costs), time.time() - t0, None
+        except Exception as exc:  # a segment is minutes of sampling: never fail it on the judge
+            error = str(exc)
+            logger.warning("trajectory judge failed (%s), attempt %d of %d", exc, attempt + 1, GROUP_JUDGE_RETRIES + 1)
+    return None, time.time() - t0, error
+
+
+async def judge_trajectory_group(
+    rendezvous: GroupRendezvous,
+    judge: CraftaxTrajectoryJudge,
+    trace: Any,
+    *,
+    weight: float,
+    gate: asyncio.Semaphore | None,
+    episode_log: str | None,
+    price: tuple[float, float, float] | None = None,
+) -> float | None:
+    """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
+    one comparative call; no term when no sibling arrived or the call failed."""
+    info = trace.info.get("craftax") or {}
+    key, member = str(info.get("parent")), str(info.get("node_id"))
+
+    async def call(infos):
+        costs: list = []
+        out, call_s, err = await group_trajectory_verdicts(judge, infos, gate=gate, price=price, costs=costs)
+        return out, call_s, err, (costs[0] if costs else None)
+
+    payload = {k: info.get(k) for k in ("node_id", "trajectory", "record_before", "turns", "events", "turns_lost",
+                                        "turns_lost_total", "adherence_digest")}
+    verdict, timing = await rendezvous.meet(key, member, payload, call)
+    cost = timing.pop("_cost", None) or usage_cost(None, judge.config.model)
+    if verdict is None:
+        skip_trajectory(trace, reason="no verdict from the group call", timing=timing, episode_log=episode_log, cost=cost)
+        return None
+    return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost)
+
+
+def apply_trajectory(
+    trace: Any,
+    verdict: dict[str, Any],
+    *,
+    weight: float,
+    timing: dict[str, float],
+    episode_log: str | None = None,
+    cost: dict[str, float] | None = None,
+) -> float:
+    """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
+    ``craftax-trajectory`` line in the episode log."""
+    info = trace.info.get("craftax") or {}
+    score = float(verdict["score"])
+    trace.record_reward("trajectory", score, weight)
+    trace.record_metrics({
+        "trajectory_score": score, "trajectory_failed": 0.0,
+        **{f"trajectory_{g}": float(verdict[g]) for g in GRADES},
+        **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
+        **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
+    })
+    info["trajectory_judge"] = {**verdict, **timing, **(cost or {})}
+    trace.info["craftax"] = info
+    if episode_log:
+        _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
+                           "depth": info.get("depth"), "seed": info.get("seed"), "trajectory_score": score,
+                           **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, "judge_failed": False,
+                           "at": time.time(), **timing, **(cost or {})})
+    return score
+
+
+def skip_trajectory(
+    trace: Any,
+    *,
+    reason: str,
+    timing: dict[str, float] | None = None,
+    episode_log: str | None = None,
+    cost: dict[str, float] | None = None,
+) -> None:
+    """No verdict for this branch: no ``trajectory`` reward term (not a neutral score), logged as failed."""
+    info = trace.info.get("craftax") or {}
+    timing = timing or {}
+    trace.record_metrics({"trajectory_failed": 1.0,
+                          **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
+                          **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()}})
+    info["trajectory_judge"] = {"failed": True, "skipped": reason, **timing, **(cost or {})}
+    trace.info["craftax"] = info
+    if episode_log:
+        _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
+                           "depth": info.get("depth"), "seed": info.get("seed"), "judge_failed": True, "skipped": reason,
+                           "at": time.time(), **timing, **(cost or {})})

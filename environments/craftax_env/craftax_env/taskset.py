@@ -88,6 +88,16 @@ from craftax_env.judge import (
     judge_notes_group,
     skip_adherence,
     skip_verdict,
+    code_only_verdict,
+)
+from craftax_env.trajectory import (
+    CraftaxTrajectoryJudge,
+    apply_trajectory,
+    group_trajectory_verdicts,
+    judge_trajectory_group,
+    DEATH_NOTE,
+    skip_trajectory,
+    turn_log_text,
 )
 # Shared with crafter-env (Crafter jobs are retired; these move to a shared module later).
 from crafter_env.capi import CrafterJudgeConfig
@@ -276,13 +286,14 @@ class CraftaxEnvConfig(vf.EnvConfig):
     """code_facts, notes_judge = "verdict": the notes reward is (1 - w) x plan + w x findings, where plan = the
     code check (plan_check: feasible, first subgoal on the critical path) raised by the judge's verdict on a
     departure from that path, and findings = the judge's lesson score (dropped when the judge fails)."""
-    notes_judge: Literal["verdict", "rank"] = "rank"
+    notes_judge: Literal["verdict", "rank", "code"] = "rank"
     """code_facts: how the LLM grades the notes. `rank` (2026-11-04): one comparative call per parent ranks
     the siblings' notes (judge.CF_RANK_PROMPT) and marks false findings; notes = (1 - judge_weight) x
     plan + judge_weight x rank score - false_finding_penalty x (false findings / findings), where plan =
     mean(feasible, on_track) by code (plan_check). A branch with no siblings in one call gets the code
     half alone. `verdict`: the 2026-11-03 per-finding verdict (truth / lesson / applied, waste, deviation)
-    with plan = mean(feasible, on_path raised by deviation); see docs/craftax-reward-code-facts.md."""
+    with plan = mean(feasible, on_path raised by deviation); see docs/craftax-reward-code-facts.md.
+    `code`: no LLM call for the notes: notes = plan = mean(feasible, on_track) by code alone."""
     judge_weight: float = Field(0.5, ge=0.0, le=1.0)
     """notes_judge = "rank": the rank score's weight in the notes reward."""
     false_finding_penalty: float = Field(0.2, ge=0.0, le=1.0)
@@ -379,6 +390,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
     adherence_gated: bool = False
     """`code` mode: gate the adherence reward by the parent's plan score as `judge` mode does (reward = plan score x
     adherence score; 0.5 when the parent has no plan score), so following a plan pays in proportion to its quality."""
+    trajectory_weight: float = Field(0.0, ge=0.0)
+    """Weight of the `trajectory` reward (trajectory.py): one comparative judge call per sibling group grades
+    what each branch did with its turns, from the game's account of every action (advance, choice, waste,
+    0-3 each; the term is their sum / 9), trained on the action turns. Needs `judge`; the branches of a node
+    meet in one call (`<state_dir>/judge_groups_trajectory` in the RL pipeline, whatever `judge_mode`; the in-env
+    beam needs `judge_mode = "group"`). A branch without a verdict gets no term. 0: off."""
 
     @field_validator("judge", mode="before")
     @classmethod
@@ -393,6 +410,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("tree_depth needs segments: set segment_turns and/or segment_tokens")
         if self.adherence_weight > 0 and self.adherence_mode == "judge" and self.judge is None:
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
+        if self.trajectory_weight > 0 and self.judge is None:
+            raise ValueError("trajectory_weight > 0 needs a judge")
         return self
 
     @model_validator(mode="after")
@@ -550,6 +569,19 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 self.config.judge_group_timeout_s)
         return rv
 
+    def trajectory_on(self) -> bool:
+        return self.config.trajectory_weight > 0 and self.config.judge is not None
+
+    def _trajectory_rendezvous(self) -> GroupRendezvous:
+        rv = self.__dict__.get("_trajectory_rendezvous_obj")
+        if rv is None:
+            if not self.config.state_dir:
+                raise ValueError("trajectory_weight > 0 in the RL pipeline needs state_dir (the branches meet on disk)")
+            rv = self.__dict__["_trajectory_rendezvous_obj"] = GroupRendezvous(
+                os.path.join(self.config.state_dir, "judge_groups_trajectory"), self.config.judge_group_size,
+                self.config.judge_group_timeout_s)
+        return rv
+
     def _plan_score_path(self, node_id: str | None) -> str | None:
         if not self.config.state_dir or not node_id:
             return None
@@ -595,6 +627,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         info = trace.info.get("craftax") or {}
         if not info.get("notes"):
             skip_verdict(trace, weight=cfg.notes_weight, reason="no notes", episode_log=cfg.episode_log)
+        elif cfg.code_facts and cfg.notes_judge == "code":
+            apply_verdict(trace, code_only_verdict(info, "notes_judge = code"), weight=cfg.notes_weight,
+                          timing={"call_s": 0.0, "wait_s": 0.0}, episode_log=cfg.episode_log, mode="code",
+                          cost=usage_cost(None, cfg.judge.model))
         elif rendezvous and cfg.judge_mode == "group" and info.get("parent"):
             await judge_notes_group(self._rendezvous(), CraftaxNotesJudge(cfg.judge), CraftaxGroupNotesJudge(cfg.judge), trace,
                                     weight=cfg.notes_weight, gate=self._judge_gate(), episode_log=cfg.episode_log, price=cfg.judge_price)
@@ -623,6 +659,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             await judge_adherence(CraftaxAdherenceJudge(cfg.judge), trace, weight=cfg.adherence_weight, gate=self._judge_gate(),
                                   episode_log=cfg.episode_log, price=cfg.judge_price)
 
+    async def _grade_trajectory(self, trace: Any) -> None:
+        """The RL pipeline: this branch's trajectory grades from its node's one comparative call."""
+        cfg = self.config
+        info = trace.info.get("craftax") or {}
+        if not self.trajectory_on() or info.get("trajectory") is None or "trajectory_judge" in info:
+            return
+        await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
+                                     weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
+                                     price=cfg.judge_price)
+
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
         result["reward"], result["plan_score"] = float(trace.reward), self._plan_score(trace)
@@ -642,16 +688,18 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
     def _mark_gone(self, task, member: str) -> None:
         """A branch that brings no judge inputs (it failed, or its episode was cancelled): tell the
         node's other branches so they are judged without it instead of waiting out the timeout."""
-        if not self._group_meets():
-            return
+        cfg = self.config
         node = (task.data.info or {}).get("node") or {}
         key = str(node.get("id") or "")
         if not key:
             return
         try:
-            self._rendezvous().mark_gone(key, member)
-            if self.adhering() and self.config.adherence_mode == "judge":
-                self._adherence_rendezvous().mark_gone(key, member)
+            if self._group_meets():
+                self._rendezvous().mark_gone(key, member)
+                if self.adhering() and cfg.adherence_mode == "judge":
+                    self._adherence_rendezvous().mark_gone(key, member)
+            if self.trajectory_on() and cfg.state_dir and cfg.tree_depth == 0:
+                self._trajectory_rendezvous().mark_gone(key, member)
         except OSError as exc:
             logger.warning("could not mark branch %s of node %s gone: %s", member, key, exc)
 
@@ -667,7 +715,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if not info or not getattr(trace, "ok", True) or "node_id" not in info:
                 self._mark_gone(task, str(info.get("node_id") or getattr(trace, "id", None) or uuid.uuid4().hex))
                 continue
-            jobs = [self._grade_adherence(trace, rendezvous=True)]
+            jobs = [self._grade_adherence(trace, rendezvous=True), self._grade_trajectory(trace)]
             if cfg.judge is not None and "judge" not in info:
                 jobs.append(self._grade_notes(trace, rendezvous=True))
             await asyncio.gather(*jobs)
@@ -691,7 +739,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if self.config.judge is None and not self.adhering():
             return
         done = [r for r in results if r.get("trace") is not None]
-        await asyncio.gather(self._notes_group(done), self._adherence_group(done))
+        await asyncio.gather(self._notes_group(done), self._adherence_group(done), self._trajectory_group(done))
         for r in done:
             self._judged(r)
 
@@ -703,7 +751,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         for r in done:
             if r not in with_notes:
                 skip_verdict(r["trace"], weight=cfg.notes_weight, reason="no notes", episode_log=cfg.episode_log)
-        if len(with_notes) <= 1:
+        if len(with_notes) <= 1 or (cfg.code_facts and cfg.notes_judge == "code"):
             for r in with_notes:
                 await self._grade_notes(r["trace"], rendezvous=False)
             return
@@ -744,6 +792,28 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             timing = {"call_s": call_s, "group_size": float(len(with_plan)), "group_fallback": 0.0}
             apply_adherence(r["trace"], verdicts[i], weight=cfg.adherence_weight, timing=timing, episode_log=cfg.episode_log,
                             mode="group", cost=share)
+
+    async def _trajectory_group(self, done: list[dict[str, Any]]) -> None:
+        """The in-env beam: the branches of one node in one trajectory call."""
+        cfg = self.config
+        graded = [r for r in done if (r["trace"].info.get("craftax") or {}).get("trajectory") is not None]
+        if not self.trajectory_on() or not graded:
+            return
+        if len(graded) < 2:
+            skip_trajectory(graded[0]["trace"], reason="no sibling to compare with", episode_log=cfg.episode_log)
+            return
+        costs: list = []
+        verdicts, call_s, error = await group_trajectory_verdicts(
+            CraftaxTrajectoryJudge(cfg.judge), [r["trace"].info["craftax"] for r in graded], gate=self._judge_gate(),
+            price=cfg.judge_price, costs=costs)
+        share = scale_cost(costs[0], 1.0 / len(graded)) if costs else usage_cost(None, cfg.judge.model)
+        timing = {"call_s": call_s, "group_size": float(len(graded))}
+        for i, r in enumerate(graded):
+            if verdicts is None:
+                skip_trajectory(r["trace"], reason=f"judge failed: {error}", timing=timing, episode_log=cfg.episode_log, cost=share)
+            else:
+                apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
+                                 episode_log=cfg.episode_log, cost=share)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):
@@ -951,6 +1021,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if plan_check.target:
                     target_start = {"target": plan_check.target, "on_track": plan_check.on_track,
                                     "units": world.requirement_units(game, explored, plan_check.target)}
+        # The trajectory judge: what every sibling starts from, and one (turn, place, health, what happened) row per reply.
+        traj_rows: list[tuple[int, str, int, str]] | None = None
+        traj_start: dict[str, str] = {}
+        if segmented and self.trajectory_on():
+            traj_rows = []
+            parent_notes = parse_notes(notes_of_summary(node.get("summary")))
+            traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
+                          "survival": "\n".join(parent_notes["SURVIVAL"]) or "(none)",
+                          "places": world.known_places(game, explored), "next_step": world.next_step(game, stations)}
         opening = await asyncio.to_thread(glyph.user_turn, game, reasoning, max_actions, True, example, aid(), show_visible)
         total, done, end = 0.0, False, "terminated"  # terminated: the run stopped answering
         forfeits: Counter[str] = Counter()
@@ -990,6 +1069,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     end = "deadline"
                     break
                 turns += 1
+                traj_at = (game.turn, glyph.place(game.floor, game.position), int(game.health))
+                traj_what: list[str] = []
                 indices, failure, dropped = glyph.parse_actions(segment.last_reply, max_actions)
                 if not indices and cfg.action_from_reasoning:
                     tail = glyph.trailing_actions(reply_parts(segment, interaction.trace)[1])
@@ -1037,6 +1118,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                            "acts": [], "forfeit": None if indices else failure, "_before": set(game.achievements),
                            **({"retry": retry_rows} if retry_rows else {})}
                 if not indices:
+                    traj_what.append(f"no action played ({failure})")
                     forfeits[failure] += 1
                     tracker.update(classify(*reply_parts(segment, interaction.trace), failure))
                 else:
@@ -1066,7 +1148,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             row["acts"].append(int(index))
                         logged = segmented and _logs_feedback(index)
                         why_failed = recipes and not feedback and glyph.ACTION_NAMES[index] in _BUILDS
-                        before = game.snapshot() if feedback or logged or why_failed or wasted is not None else None
+                        before = (game.snapshot() if feedback or logged or why_failed or wasted is not None
+                                  or traj_rows is not None else None)
                         floor_before = game.floor
                         ahead = game.block_ahead() if segmented and index in _PLACE_STATIONS else None
                         # The cell a DO hits, to tell the agent's own DO from an arrow when a station goes.
@@ -1088,6 +1171,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if wasted is not None and counted:
                             after = game.snapshot()
                             wasted.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after)
+                        if traj_rows is not None and counted:
+                            traj_what.append(game.feedback(index, before, game.snapshot()).rstrip("."))
                         if segmented:
                             for name in step.unlocked:
                                 timeline.add(game.turn, f"unlocked {name}")
@@ -1124,6 +1209,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if done:
                             break
                     per_turn[played] += 1
+                    if unlocked:
+                        traj_what.append("UNLOCKED " + ", ".join(unlocked))
                     if len(indices) > 1 or feedback or dropped:
                         head = (f"Played {played} of {len(indices)} actions" if played < len(indices) else
                                 f"Played {played} action{'s' if played != 1 else ''}") + f", reward {reward_sum:+.3f}."
@@ -1146,6 +1233,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         timeline.add(where["turn"], f"died at {glyph.place(where['floor'], where['pos'])}; respawned at {glyph.place(0, at)}")
                     if adherence is not None:
                         adherence.died(where["turn"], glyph.place(where["floor"], where["pos"]))
+                    traj_what.append(f"DIED at {glyph.place(where['floor'], where['pos'])}, respawned at "
+                                     f"{glyph.place(0, at)}, {DEATH_NOTE[cfg.death_inventory]}")
                     lost = {
                         "drop_all": "lost your inventory",
                         "drop_materials": "lost your materials (tools and armour kept)",
@@ -1159,6 +1248,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     done = False
                     if row is not None:
                         row["death"] = deaths[-1]
+                elif done and died:
+                    traj_what.append("DIED (the game ended)")
+                if traj_rows is not None:
+                    traj_rows.append((*traj_at, "; ".join(traj_what)))
                 if row is not None:
                     new = sorted(game.achievements - row.pop("_before"))
                     row.update({"pos": turn_log.where(game), "timestep": game.timestep, "health": game.health,
@@ -1388,6 +1481,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "parent_plan_score": parent_plan_score,
                 "target_progress": _target_progress(target_start, game, explored, achievements_before),
             })
+            if traj_rows is not None:
+                record_end = record or game_record(game, stations=stations, record_stations=cfg.record_stations, depth=depth,
+                                                   first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
+                info["trajectory"] = {**traj_start, "turn_log": turn_log_text(traj_rows), "record_end": record_end}
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {
