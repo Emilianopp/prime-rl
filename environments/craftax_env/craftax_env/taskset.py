@@ -397,6 +397,14 @@ class CraftaxEnvConfig(vf.EnvConfig):
     0-3 each; the term is their sum / 9), trained on the action turns. Needs `judge`; the branches of a node
     meet in one call (`<state_dir>/judge_groups_trajectory` in the RL pipeline, whatever `judge_mode`; the in-env
     beam needs `judge_mode = "group"`). A branch without a verdict gets no term. 0: off."""
+    trajectory_depth: bool = False
+    """The trajectory judge also grades the way down: it is given the down-ladder's state on each branch's floor at
+    the start and the end (kills toward opening it, where it is, from the game's state), the deepest floor reached
+    and the new cells seen, and its anchors credit work toward the next floor that unlocks nothing
+    (trajectory.DEPTH_RULES). The agent is shown none of it."""
+    state_any_floor: bool = False
+    """`state` (and the search value) count a table / furnace seen on any floor, not only on the player's: going
+    down a ladder then keeps the stations' points."""
 
     @field_validator("judge", mode="before")
     @classmethod
@@ -1030,6 +1038,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
                           "survival": "\n".join(parent_notes["SURVIVAL"]) or "(none)",
                           "places": world.known_places(game, explored), "next_step": world.next_step(game, stations)}
+            if cfg.trajectory_depth:
+                traj_start["depth"] = world.depth_status(game, explored)
+            traj_cells = int(explored.sum())
         opening = await asyncio.to_thread(glyph.user_turn, game, reasoning, max_actions, True, example, aid(), show_visible)
         total, done, end = 0.0, False, "terminated"  # terminated: the run stopped answering
         forfeits: Counter[str] = Counter()
@@ -1391,7 +1402,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         achievements = sorted(game.achievements)
         delta = game.achievement_score - score_before  # Craftax's 1/3/5/8 reward of this segment's unlocks
         score = total if cfg.reward == "return" else game.achievement_score
-        state_points, state_parts = (world.state_value(game, explored) if segmented else (0.0, {}))
+        state_points, state_parts = (world.state_value(game, explored, cfg.state_any_floor) if segmented else (0.0, {}))
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
@@ -1473,7 +1484,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "first_turn": first_turn, "achievements_before": achievements_before,
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
-                "search_value": world.search_value(game, explored, game.achievement_score),
+                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor),
                 "events": events[:80], "stations": stations,
                 "floor": game.floor, "position": list(game.position), "actions_hist": dict(actions),
                 "forfeit_kinds": dict(tracker.kinds), "ended_at": time.time(), **judge_inputs,
@@ -1485,6 +1496,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 record_end = record or game_record(game, stations=stations, record_stations=cfg.record_stations, depth=depth,
                                                    first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
                 info["trajectory"] = {**traj_start, "turn_log": turn_log_text(traj_rows), "record_end": record_end}
+                if cfg.trajectory_depth:
+                    info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
+                                                       f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {

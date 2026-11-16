@@ -39,9 +39,9 @@ def _stub(monkeypatch, fail=False):
     return seen
 
 
-def _beam(tmp_path):
+def _beam(tmp_path, **kw):
     return make(tmp_path, segment_turns=3, tree_depth=1, branches=3, keep=1, root_branches=3, code_facts=True,
-                notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", trajectory_weight=0.5)
+                notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", trajectory_weight=0.5, **kw)
 
 
 def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
@@ -52,6 +52,7 @@ def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
     prompt = seen[0]
     assert "comparing how 3 branches" in prompt and "== Branch C ==" in prompt and "KNOWN PLACES" in prompt
     assert "-- turn log (3 turns;" in prompt and "t0 F0 " in prompt and "{" not in prompt.split("Answer with JSON only")[0]
+    assert "Going deeper" not in prompt and "depth at the" not in prompt.lower()
     lines = [json.loads(l) for l in open(tmp_path / "episodes.jsonl")]
     graded = sorted((l for l in lines if l["task"] == "craftax-trajectory"), key=lambda l: l["branch"])
     assert [g["advance"] for g in graded] == [0, 1, 2] and all(not g["judge_failed"] for g in graded)
@@ -62,10 +63,14 @@ def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
 
 def test_failed_trajectory_call_leaves_no_term(tmp_path, monkeypatch):
     seen = _stub(monkeypatch, fail=True)
-    task, env = _beam(tmp_path)
+    task, env = _beam(tmp_path, trajectory_depth=True, state_any_floor=True)
     played = []
     judged = env._judged
     env._judged = lambda result: (played.append(result["trace"]), judged(result))[1]
     asyncio.run(env.run(task, SimpleNamespace(player=SegmentPlayer(first_notes=PLAN_NOTES))))
     assert len(seen) == 3 and len(played) == 3  # the call and its two retries
+    prompt = seen[0]  # trajectory_depth: the ladder's state at the start and per branch, and the depth anchors
+    assert "F0 (Overworld); down-ladder open, at F0 (" in prompt.split("== Branch A ==")[0] and "Going deeper" in prompt
+    assert prompt.count("deepest floor reached this segment: F0; new cells seen this segment:") == 3
+    assert "{" not in prompt.split("Answer with JSON only")[0]
     assert all("trajectory" not in t.rewards and t.metrics["trajectory_failed"] == 1.0 for t in played)

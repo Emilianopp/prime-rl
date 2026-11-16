@@ -232,6 +232,25 @@ def next_step(game: Any, stations: list[dict[str, Any]] | None = None) -> str:
     return f"on floor {floor}: the down-ladder is open; find it and DESCEND (diamond tools and armour once diamonds allow)"
 
 
+def depth_status(game: Any, explored: np.ndarray) -> str:
+    """Where the player stands on the way down, from the game's state: the floor, whether its down-ladder
+    is open (the kills still owed below the Overworld), where the ladder is and whether the agent saw it."""
+    import craftax.craftax.constants as C
+    from craftax_env.glyph import FLOOR_NAMES
+
+    floor = game.floor
+    need = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
+    killed = int(np.asarray(game.state.monsters_killed[floor]))
+    cells = np.argwhere(_feature_mask(game, floor, "ladder down"))
+    if not len(cells):
+        ladder = "no down-ladder on this floor"
+    else:
+        seen = any(bool(explored[floor][r, c]) for r, c in cells)
+        ladder = ("down-ladder open" if floor == 0 or killed >= need else f"down-ladder closed, {killed}/{need} kills on this floor") + \
+                 f", at {place(floor, cells[0])} ({'seen by the agent' if seen else 'not seen by the agent yet'})"
+    return f"F{floor} ({FLOOR_NAMES[floor] if floor < len(FLOOR_NAMES) else floor}); {ladder}"
+
+
 # --- the MAP claims -------------------------------------------------------------------
 
 
@@ -469,11 +488,13 @@ _SWORD_POINTS = (0.0, 1.0, 2.0, 3.0, 6.0)
 _STATION_POINTS = {"table": 1.0, "furnace": 1.0}
 
 
-def state_value(game: Any, explored: np.ndarray) -> tuple[float, dict[str, float]]:
+def state_value(game: Any, explored: np.ndarray, any_floor: bool = False) -> tuple[float, dict[str, float]]:
     """(points, parts): the pickaxe and sword held, and a table / furnace standing on a seen cell of
-    this floor (`capabilities`)."""
+    this floor (`capabilities`), or of any floor with `any_floor`: a descent then keeps the stations' points."""
     items = game.snapshot()["items"]
     caps = capabilities(game, explored)
+    if any_floor:
+        caps = caps | {k for k in _STATION_POINTS if any((_feature_mask(game, f, k) & explored[f]).any() for f in range(len(explored)))}
     parts = {
         "pickaxe": _PICKAXE_POINTS[min(int(items.get("pickaxe", 0)), len(_PICKAXE_POINTS) - 1)],
         "sword": _SWORD_POINTS[min(int(items.get("sword", 0)), len(_SWORD_POINTS) - 1)],
@@ -482,11 +503,11 @@ def state_value(game: Any, explored: np.ndarray) -> tuple[float, dict[str, float
     return float(sum(parts.values())), parts
 
 
-def search_value(game: Any, explored: np.ndarray, achievement_score: float) -> float:
+def search_value(game: Any, explored: np.ndarray, achievement_score: float, any_floor: bool = False) -> float:
     """What a tree search ranks saved games by (the sampler's `value_key`): the lineage's achievement
     points, plus `state_value` (tools and stations: a death under drop_all loses them), plus under one
     point for how close the next ladder step is (1 / (1 + requirement_units)) and a health tie-break."""
-    points, _ = state_value(game, explored)
+    points, _ = state_value(game, explored, any_floor)
     heads = critical_path(game, explored, 1)[0]
     near = 1.0 / (1 + requirement_units(game, explored, heads[-1])) if heads else 1.0
     return float(achievement_score) + points + 0.9 * near + 0.01 * max(0, int(game.health))

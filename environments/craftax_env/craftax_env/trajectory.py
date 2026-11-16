@@ -60,7 +60,7 @@ SURVIVAL:
 {places}
 
 == The tech tree's next step at the start, from the game's recipes ==
-{next_step}
+{next_step}{depth_start}
 
 {branches}
 
@@ -82,7 +82,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", "advance": 0, "choice": 0, "waste": 0}, ...]}, \
 one verdict per branch."""
@@ -98,7 +98,32 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}"""
+{record_end}{depth_end}"""
+
+DEPTH_START = """
+
+== Depth at the start, from the game's state (the agent knows only what its record and known places say) ==
+{depth}"""
+DEPTH_END = """
+-- depth at the end, from the game's state --
+{depth}"""
+DEPTH_RULES = """
+
+Going deeper (env.trajectory_depth). The game goes on below the Overworld: every floor has achievements of its \
+own, sapphires and rubies exist only below it, and diamonds are several times more common from floor 2 down than \
+on the surface. The agent is not told this and its plan may name only surface work, so also grade the way down, \
+from the turn log and the depth lines:
+- advance: work toward the next floor lasts even when it unlocks nothing. Finding or reaching the down-ladder, or \
+seeing a lot of new ground on a floor where the thing needed was never seen, is at least 1. Kills that raise the \
+floor's count toward opening its ladder are at least 2. Opening the ladder (8 of 8), or arriving on a floor \
+deeper than where the segment started and still standing there at the end, is 3. A branch that went down, died \
+and ended on the surface without its tools is 0.
+- choice: for a branch that holds a pickaxe and a sword and whose vitals are not low, heading for the down-ladder, \
+fighting toward the 8 kills or exploring unseen ground below is a 3, whatever the plan or the tech tree's next \
+step names. Going down with no weapon or with low vitals is at most 2. Climbing back up with the ladder still \
+closed and no need the log shows (low vitals, a missing tool or station) is 1, and so is staying on a floor to \
+repeat work that can unlock nothing new while the way down is known.
+- waste: fights, and searches of ground the agent had not seen, are not waste."""
 
 DEATH_NOTE = {"drop_all": "inventory lost", "drop_materials": "materials lost (tools and armour kept)",
               "keep": "inventory kept"}
@@ -153,11 +178,13 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
                 events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
-                record_end=t["record_end"]))
+                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else ""))
         shared = infos[0]["trajectory"]
+        depth = shared.get("depth")
         return super().build_messages(
             n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
+            depth_start=DEPTH_START.format(depth=depth) if depth else "", depth_rules=DEPTH_RULES if depth else "",
             branches="\n\n".join(blocks))
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
