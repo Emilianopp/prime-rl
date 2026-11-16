@@ -188,11 +188,44 @@ SURVIVAL:
 
 _NOTES_ONLY = "Be specific. Reply with <notes>...</notes> only, no <action> tag."
 
+# env.code_rules: the game writes CONFIRMED RULES, so the memory holds LESSONS only.
+MEMORY_PROMPT_LESSONS = MEMORY_PROMPT.replace(
+    "(your state, the KNOWN PLACES, the last segment's event log)",
+    "(your state, the KNOWN PLACES, the CONFIRMED RULES, the last segment's event log)",
+).replace(
+    """WHAT GOES IN YOUR MEMORY: two entries, one short line per fact.
+  RULES: mechanics and recipes you confirmed by doing them in this game (what an action needs, what it gives).
+  LESSONS: what failed and why, what hurt or killed you and where, mistakes you should not repeat.
+NOT in your memory: places and positions (the game writes KNOWN PLACES for you),""",
+    """WHAT GOES IN YOUR MEMORY: one entry, one short line per lesson.
+  LESSONS: what failed and why, what hurt or killed you and where, mistakes you should not repeat, what worked better.
+NOT in your memory: recipes and what an action needs or gives (the game writes CONFIRMED RULES for you from what you did), places and positions (the game writes KNOWN PLACES for you),""",
+).replace("read RULES and LESSONS before you act if they are not already shown", "read LESSONS before you act if it is not already shown")
+assert "RULES:" not in MEMORY_PROMPT_LESSONS and "one entry" in MEMORY_PROMPT_LESSONS and "read LESSONS before" in MEMORY_PROMPT_LESSONS
+"""player.memory.prompt under env.code_rules."""
 
-def with_memory_request(prompt: str) -> str:
-    """The notes request with the memory update asked first (player.memory)."""
+MEMORY_TURN_NOTE_LESSONS = "You may also edit your memory in this reply if you learned a lesson worth keeping."
+
+MEMORY_NOTES_REQUEST_LESSONS = """\
+Before the notes, update your memory: what you learned in this segment and did not save is lost after this reply, and memory tags here cost no turn. Use the EVENT LOG and TURNS LOST above: add what failed, hurt or killed you (and why) to LESSONS, and fix or delete lines that turned out wrong. Do not write recipes or what an action needs: the game keeps those in CONFIRMED RULES. A lasting danger goes to LESSONS; SURVIVAL in the notes is for the situation right now. Then add <read key="LESSONS"/> so the next segment starts with it.
+
+Your reply has two parts, and it is not finished until the second one is written. No <action> tag.
+<rewrite key="LESSONS">...</rewrite> (or write, replace, delete)
+<read key="LESSONS"/>
+<notes>
+PLAN:
+...
+SURVIVAL:
+...
+</notes>"""
+"""MEMORY_NOTES_REQUEST under env.code_rules."""
+
+
+def with_memory_request(prompt: str, lessons_only: bool = False) -> str:
+    """The notes request with the memory update asked first (player.memory); `lessons_only`:
+    the game writes the rules (env.code_rules)."""
     head = prompt.removesuffix(_NOTES_ONLY).rstrip()
-    return f"{head}\n\nBe specific.\n\n{MEMORY_NOTES_REQUEST}"
+    return f"{head}\n\nBe specific.\n\n{MEMORY_NOTES_REQUEST_LESSONS if lessons_only else MEMORY_NOTES_REQUEST}"
 
 EVENT_LOG_LINES = 15
 EVENT_LOG_HEADER = "EVENT LOG of the previous segment (written by the game{tail})"

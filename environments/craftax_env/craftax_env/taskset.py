@@ -46,7 +46,9 @@ from craftax_env.segments import (
     SUMMARY_PROMPT,
     SUMMARY_RETRY,
     MEMORY_PROMPT,
+    MEMORY_PROMPT_LESSONS,
     MEMORY_TURN_NOTE,
+    MEMORY_TURN_NOTE_LESSONS,
     PLAN_PROMPT,
     PLAN_PROMPT_NO_FINDINGS,
     PLAN_RETRY,
@@ -72,6 +74,7 @@ from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan
 from craftax_env.memory_check import check_memory
+from craftax_env.rules import ConfirmedRules
 from craftax_env.judge import (
     CraftaxAdherenceJudge,
     CraftaxGroupAdherenceJudge,
@@ -388,6 +391,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     """Segments with player.memory: weight of the `memory` reward term, the code check of the lines this
     segment added to the memory (memory_check: (right - wrong) / checked recipe and mining claims, 0 when
     none could be checked), routed to the notes turn like the notes term. 0: no term (the check is still logged)."""
+    code_rules: bool = False
+    """`code_facts`: the game writes CONFIRMED RULES (craftax_env.rules) into the facts block: the crafts,
+    placements and mining rules this lineage did or was told, saved with the game and inherited by every
+    child. With player.memory the memory then holds LESSONS only (MEMORY_PROMPT_LESSONS): facts by code,
+    lessons by the model."""
     """`code_facts`: ask for FINDINGS in the notes (segments.PLAN_PROMPT). False (2026-11-09): PLAN and SURVIVAL
     only (PLAN_PROMPT_NO_FINDINGS); the game already writes the event log and the turns lost."""
     adherence_gated: bool = False
@@ -443,6 +451,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
         if self.trajectory_weight > 0 and self.judge is None:
             raise ValueError("trajectory_weight > 0 needs a judge")
+        if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
+            raise ValueError("code_rules needs segments with code_facts (the rules are part of the facts block)")
         return self
 
     @model_validator(mode="after")
@@ -454,9 +464,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
             default = MemoryConfig()
             update = {}
             if memory.prompt == default.prompt:
-                update["prompt"] = MEMORY_PROMPT
+                update["prompt"] = MEMORY_PROMPT_LESSONS if self.code_rules else MEMORY_PROMPT
             if memory.turn_note == default.turn_note:
-                update["turn_note"] = MEMORY_TURN_NOTE
+                update["turn_note"] = MEMORY_TURN_NOTE_LESSONS if self.code_rules else MEMORY_TURN_NOTE
             if update:
                 self.player = self.player.model_copy(update={"memory": memory.model_copy(update=update)})
         return self
@@ -1021,7 +1031,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             plan_prompt = plan_prompt.replace(marked, "Subgoal 1 is one of the OPEN GOALS, whichever you can reach best, unless")
         plan_retry = PLAN_RETRY if findings else PLAN_RETRY_NO_FINDINGS
         if memory is not None:
-            plan_prompt = with_memory_request(plan_prompt)
+            plan_prompt = with_memory_request(plan_prompt, lessons_only=cfg.code_rules)
+        # code_rules: what this lineage confirmed so far, inherited from the parent's save
+        rules = ConfirmedRules((saved or {}).get("rules")) if segmented and cfg.code_rules else None
+        rules_before = len(rules.lines()) if rules is not None else 0
         if segmented:
             task = task.with_data(system_prompt=with_notes_protocol(task.data.system_prompt))
             if explored is None:
@@ -1187,8 +1200,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             row["acts"].append(int(index))
                         logged = segmented and _logs_feedback(index)
                         why_failed = recipes and not feedback and glyph.ACTION_NAMES[index] in _BUILDS
+                        ruled = rules is not None and counted and (index == _DO or glyph.ACTION_NAMES[index] in _BUILDS)
                         before = (game.snapshot() if feedback or logged or why_failed or wasted is not None
-                                  or traj_rows is not None else None)
+                                  or traj_rows is not None or ruled else None)
                         floor_before = game.floor
                         ahead = game.block_ahead() if segmented and index in _PLACE_STATIONS else None
                         # The cell a DO hits, to tell the agent's own DO from an arrow when a station goes.
@@ -1207,6 +1221,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         for name in step.unlocked:
                             unlocked_at.setdefault(name, game.turn)
                         max_floor = max(max_floor, game.floor)
+                        if ruled:  # a failure's reason counts only when the player was shown it
+                            rules.observe(glyph.ACTION_NAMES[index], before, game.snapshot(), game.turn, told=feedback or why_failed)
                         if wasted is not None and counted:
                             after = game.snapshot()
                             wasted.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after)
@@ -1334,7 +1350,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 unlocked = ", ".join(sorted(game.achievements)) or "none"
                 if cfg.code_facts:  # the game's facts sit between the observation and the request
                     facts = await asyncio.to_thread(
-                        lambda: (f"{world.known_places(game, explored)}\n\n{exploration_aid(nav, game.floor)}\n\n"
+                        lambda: (f"{world.known_places(game, explored)}\n\n"
+                                 + (f"{rules.text()}\n\n" if rules is not None else "")
+                                 + f"{exploration_aid(nav, game.floor)}\n\n"
                                  f"{wasted.text(turns)}\n\n{event_log(timeline.lines())}"))
                     message = (f"{NOTES_OPENER}\n\nThe state at the end of the segment:\n\n{shown}\n\n{facts}\n\n"
                                f"[Achievements already unlocked]\n{unlocked}\n\n{cfg.summary_prompt or plan_prompt}")
@@ -1407,6 +1425,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             saved = {"game": game.save(), "explored": explored, "stations": stations, "seed": seed, "depth": depth, "nav": nav}
             if memory is not None:
                 saved["memory"] = {"entries": dict(memory.entries), "results": list(memory.results), "reads": list(memory.reads)}
+            if rules is not None:
+                saved["rules"] = rules.dump()
             state_path, state_sha, state_bytes = await asyncio.to_thread(store.put, trace_id, saved)
         sections = parse_notes(notes or "")
         events = timeline.lines()
@@ -1468,6 +1488,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "notes_penalized": float(notes_penalized),
                 "valid_action_rewarded": float(valid_action_rewarded),
                 **memory_metrics(memory, memory_before),
+                **({"rules_lines": float(len(rules.lines())), "rules_new": float(len(rules.lines()) - rules_before),
+                    "rules_done": float(len(rules.done))} if rules is not None else {}),
                 **({"memory_claims_ok": float(memory_checked.ok), "memory_claims_wrong": float(memory_checked.wrong),
                     "memory_check": memory_checked.score, "memory_place_lines": float(memory_checked.place_lines),
                     "memory_repeated_lines": float(memory_checked.repeated_lines)} if memory_checked is not None else {}),
@@ -1576,6 +1598,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "trace_tokens": trace.num_total_tokens,
                 **({"memory": {"tokens": {k: memory_tokens(v) for k, v in memory.entries.items()}, "ops": dict(memory.stats),
                                "entries": dict(memory.entries), "check": memory_checked.log()}} if memory is not None else {}),
+                **({"rules": rules.lines()} if rules is not None else {}),
                 "task": "craftax",
             }
             if segmented:
