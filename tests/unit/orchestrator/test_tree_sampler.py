@@ -436,6 +436,15 @@ def test_puct_world_scope_retires_a_stalled_world_and_admits_a_new_one(tmp_path)
     assert task.data.info["node"]["depth"] == 0
     sampler.observe([valued(task, tmp_path, value=v) for v in (2.0, 1.0)])
     assert list(sampler.worlds) == [task.data.info["node"]["root"]]
+    # depth_key: an expansion that gets further down than its world has is progress, whatever its value
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, depth_key="depth_progress")
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=5.0)])
+    for depth in (1.0, 1.25, 1.5, 1.75):
+        episode = valued(next(sampler), tmp_path, value=1.0)
+        episode.traces[0].info["crafter"]["depth_progress"] = depth
+        sampler.observe([episode])
+    assert sampler.worlds_retired == 0 and len(sampler.worlds) == 1
 
 
 def test_puct_world_scope_full_archive_plays_new_worlds_without_keeping_them(tmp_path):

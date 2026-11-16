@@ -187,12 +187,15 @@ def _nearest_station(game: Any, kind: str, stations: list[dict[str, Any]]) -> st
     return f"nearest {kind} {place(floor, cells[i])}, dist {int(d[i])}"
 
 
-def next_step(game: Any, stations: list[dict[str, Any]] | None = None) -> str:
+def next_step(game: Any, stations: list[dict[str, Any]] | None = None, explored: np.ndarray | None = None) -> str:
     """The first unmet step of the ladder (wood -> ... -> diamond -> the Dungeon -> deeper) and
-    what it still needs, from the game's own recipes and the inventory."""
+    what it still needs, from the game's own recipes and the inventory. With `game.goal_lanes` (and
+    `explored`): the open goals, one line each."""
     import craftax.craftax.constants as C
 
     stations = stations or []
+    if game.goal_lanes and explored is not None:
+        return "\n".join(goal_lines(game, explored, stations))
     have = set(game.achievements)
     snap = game.snapshot()
     items = snap["items"]
@@ -249,6 +252,87 @@ def depth_status(game: Any, explored: np.ndarray) -> str:
         ladder = ("down-ladder open" if floor == 0 or killed >= need else f"down-ladder closed, {killed}/{need} kills on this floor") + \
                  f", at {place(floor, cells[0])} ({'seen by the agent' if seen else 'not seen by the agent yet'})"
     return f"F{floor} ({FLOOR_NAMES[floor] if floor < len(FLOOR_NAMES) else floor}); {ladder}"
+
+
+# --- open goals -----------------------------------------------------------------------
+# env.open_goals (2026-11-16). The ladder above is one line through a game that has none: it put the
+# Dungeon after the diamond, the rarest find on the surface (ore chance 0.001 there, 0.005 in the
+# Gnomish Mines, and chests drop gems), and in fir 4103011 / 4142736 no segment reached floor 2. With
+# `game.goal_lanes` the game names up to three goals at once and no order between them.
+
+ENTER = ("enter_dungeon", "enter_gnomish_mines", "enter_sewers", "enter_vault", "enter_troll_mines",
+         "enter_fire_realm", "enter_ice_realm", "enter_graveyard")
+"""The achievement of arriving on floor 1, 2, ..."""
+_OTHER_GOALS = ("make_wood_sword", "make_stone_sword", "make_torch", "make_arrow", "place_stone", "make_iron_armour",
+                "make_diamond_pickaxe", "make_diamond_sword", "collect_sapphire", "collect_ruby")
+
+
+def open_goals(game: Any, explored: np.ndarray) -> list[str]:
+    """Up to three goals open now, one per lane: the next unmet step of the tool ladder (a pickaxe lost
+    at a death counts as unmet), the next floor this lineage has not entered, and the nearest other
+    craft or gem it lacks (`requirement_units`)."""
+    caps, have = capabilities(game, explored), set(game.achievements)
+    goals = []
+    for name, _ in LADDER[:-1]:
+        if name not in have or (name in PROVIDES and PROVIDES[name].startswith("pick") and PROVIDES[name] not in caps):
+            goals.append(name)
+            break
+    goals += [a for a in ENTER if a not in have][:1]
+    other = [a for a in _OTHER_GOALS if a not in have and a not in goals]
+    if other:
+        goals.append(min(other, key=lambda a: requirement_units(game, explored, a)))
+    return goals
+
+
+def _goal_line(game: Any, explored: np.ndarray, name: str, stations: list[dict[str, Any]]) -> str:
+    import craftax.craftax.constants as C
+
+    snap = game.snapshot()
+    items, floor = snap["items"], game.floor
+    if name in ENTER:
+        need = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
+        killed = int(np.asarray(game.state.monsters_killed[floor]))
+        cells = np.argwhere(_feature_mask(game, floor, "ladder down") & explored[floor])  # only what the agent saw
+        where = f"it is at {place(floor, cells[0])}" if len(cells) else "not seen yet: search unexplored ground"
+        if floor >= 1 and killed < need:
+            return (f"- {name} (go down): this floor's down-ladder opens after {need} kills here ({killed}/{need}, the "
+                    f"HUD's Ladder line); then stand on it and DESCEND; {where}")
+        return f"- {name} (go down): stand on this floor's down-ladder and DESCEND, it is open; {where}"
+    how = _COST.get(name)
+    needs: list[str] = []
+    if how in RECIPES:
+        cost, stations_needed, _ = RECIPES[how]
+        needs += [f"{n} {k} (has {items[k]})" for k, n in cost.items() if items[k] < n]
+        needs += [f"a {s} within one step ({_nearest_station(game, s, stations)})" for s in stations_needed if not snap[f"near_{s}"]]
+        label = f"{name} ({how})"
+    elif how in PLACEMENTS:
+        needs += [f"{n} {k} (has {items[k]})" for k, n in PLACEMENTS[how].items() if items[k] < n]
+        label = f"{name} ({how})"
+    else:  # collect a material
+        material = name.removeprefix("collect_")
+        tool = _TOOL_FOR.get(material, 0)
+        if items["pickaxe"] < tool:
+            needs.append(f"{_PICKAXE[tool]} (has pickaxe level {items['pickaxe']})")
+        label = f"{name} (DO facing {'a tree' if material == 'wood' else material})"
+    return f"- {label}: " + ("needs " + ", ".join(needs) if needs else "requirements met right now")
+
+
+def goal_lines(game: Any, explored: np.ndarray, stations: list[dict[str, Any]] | None = None) -> list[str]:
+    """OPEN GOALS as the agent reads them: a head line and one line per goal, from the inventory, the
+    recipes and the cells it has seen."""
+    return ["OPEN GOALS (written by the game; there is no order between them, any of them is progress):",
+            *(_goal_line(game, explored, name, stations or []) for name in open_goals(game, explored))]
+
+
+def depth_progress(game: Any, explored: np.ndarray) -> float:
+    """How far down this saved game is: the deepest floor it has seen, plus under one for the kills
+    toward that floor's ladder (they stay in the world after a death). The search's depth measure."""
+    import craftax.craftax.constants as C
+
+    deepest = max((f for f in range(len(explored)) if explored[f].any()), default=0)
+    need = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
+    killed = int(np.asarray(game.state.monsters_killed[deepest])) if deepest >= 1 else 0
+    return deepest + min(killed, need) / (need + 1)
 
 
 # --- the MAP claims -------------------------------------------------------------------
@@ -400,7 +484,8 @@ _COST = {"make_wood_pickaxe": "MAKE_WOOD_PICKAXE", "make_stone_pickaxe": "MAKE_S
 _MATERIAL_FEATURE = {"wood": "tree", "stone": "stone", "coal": "coal", "iron": "iron", "diamond": "diamond"}
 _COLLECT_FEATURE = {"collect_wood": "tree", "collect_stone": "stone", "collect_coal": "coal", "collect_iron": "iron",
                     "collect_diamond": "diamond", "collect_sapphire": "sapphire", "collect_ruby": "ruby",
-                    "enter_dungeon": "ladder down"}
+                    **{name: "ladder down" for name in ("enter_dungeon", "enter_gnomish_mines", "enter_sewers", "enter_vault",
+                                                        "enter_troll_mines", "enter_fire_realm", "enter_ice_realm", "enter_graveyard")}}
 KNOWN_FEATURES = ("tree", "water", "stone", "coal", "iron", "diamond", "sapphire", "ruby", "table", "furnace",
                   "ladder down", "ladder up", "chest", "fountain", "enchantment table", "lava")
 """What the known places list, in this order after the needed ones."""
@@ -466,7 +551,10 @@ def requirement_units(game: Any, explored: np.ndarray, target: str) -> int:
 
 def critical_path(game: Any, explored: np.ndarray, steps: int = 1) -> tuple[list[str], set[str], set[str]]:
     """The next `steps` unmet LADDER steps (a pickaxe lost at a death counts as unmet) with, recursively,
-    the providers of the capabilities they lack: (achievements, materials still missing, features to find)."""
+    the providers of the capabilities they lack: (achievements, materials still missing, features to find).
+    With `game.goal_lanes`: the same for the open goals, whatever `steps`."""
+    if game.goal_lanes:
+        return requirements(game, explored, open_goals(game, explored))
     caps, have = capabilities(game, explored), set(game.achievements)
     heads = []
     for name, _ in LADDER:
@@ -503,14 +591,17 @@ def state_value(game: Any, explored: np.ndarray, any_floor: bool = False) -> tup
     return float(sum(parts.values())), parts
 
 
-def search_value(game: Any, explored: np.ndarray, achievement_score: float, any_floor: bool = False) -> float:
+def search_value(game: Any, explored: np.ndarray, achievement_score: float, any_floor: bool = False,
+                 depth_weight: float = 0.0) -> float:
     """What a tree search ranks saved games by (the sampler's `value_key`): the lineage's achievement
     points, plus `state_value` (tools and stations: a death under drop_all loses them), plus under one
-    point for how close the next ladder step is (1 / (1 + requirement_units)) and a health tie-break."""
+    point for how close the next ladder step is (1 / (1 + requirement_units); the closest open goal with
+    `game.goal_lanes`) and a health tie-break; plus `depth_weight` x `depth_progress`."""
     points, _ = state_value(game, explored, any_floor)
-    heads = critical_path(game, explored, 1)[0]
-    near = 1.0 / (1 + requirement_units(game, explored, heads[-1])) if heads else 1.0
-    return float(achievement_score) + points + 0.9 * near + 0.01 * max(0, int(game.health))
+    heads = open_goals(game, explored) if game.goal_lanes else critical_path(game, explored, 1)[0][-1:]
+    near = max(1.0 / (1 + requirement_units(game, explored, h)) for h in heads) if heads else 1.0
+    return (float(achievement_score) + points + 0.9 * near + 0.01 * max(0, int(game.health))
+            + depth_weight * depth_progress(game, explored))
 
 
 _COMPASS = {(-1, 0): "north", (1, 0): "south", (0, 1): "east", (0, -1): "west",
@@ -546,7 +637,7 @@ def other_floors(game: Any, explored: np.ndarray, needed: set[str] | frozenset =
             cells = np.argwhere(_feature_mask(game, f, feature) & explored[f])
             if len(cells):
                 r, c = (int(v) for v in cells[np.argmin(np.abs(cells - ref).max(axis=1))])
-                parts.append(f"{feature} {place(f, (r, c))}" + (" <- needed next" if feature in needed else ""))
+                parts.append(f"{feature} {place(f, (r, c))}" + (f" <- {'needed for an open goal' if game.goal_lanes else 'needed next'}" if feature in needed else ""))
         name = FLOOR_NAMES[f] if f < len(FLOOR_NAMES) else str(f)
         out.append(f"- F{f} ({name}): " + ("; ".join(parts) or "no ladder or station seen"))
     return out
@@ -562,6 +653,7 @@ def known_places(game: Any, explored: np.ndarray, per_feature: int = 2) -> str:
     if game.snapshot()["vitals"]["drink"] <= 4:
         needed.add("water")
     order = [f for f in KNOWN_FEATURES if f in needed] + [f for f in KNOWN_FEATURES if f not in needed]
+    mark = "needed for an open goal" if game.goal_lanes else "needed next"
     lines, unseen = [], []
     for feature in order:
         cells = np.argwhere(_feature_mask(game, floor, feature) & explored[floor])
@@ -583,11 +675,12 @@ def known_places(game: Any, explored: np.ndarray, per_feature: int = 2) -> str:
             dist = max(abs(r - pr), abs(c - pc))
             where = "in your view" if r0 <= r < r0 + VIEW_ROWS and c0 <= c < c0 + VIEW_COLS else direction(r - pr, c - pc)
             parts.append(f"{place(floor, (r, c))} {dist} tiles {where}" if where != "in your view" else f"{place(floor, (r, c))} in your view")
-        lines.append(f"- {feature}: " + "; ".join(parts) + ("   <- needed next" if feature in needed else ""))
+        lines.append(f"- {feature}: " + "; ".join(parts) + (f"   <- {mark}" if feature in needed else ""))
     head = (f"KNOWN PLACES on F{floor} (written by the game from every cell you have seen on this floor; "
             f"you are at {place(floor, (pr, pc))}; rows grow south, cols grow east)")
-    tail = [f"- needed next but never seen on this floor: {', '.join(unseen)} (search unexplored ground)"] if unseen else []
+    tail = [f"- {mark} but never seen on this floor: {', '.join(unseen)} (search unexplored ground)"] if unseen else []
     others = other_floors(game, explored, needed)
     if others:
         tail += ["Other floors you have seen (written by the game):", *others]
-    return "\n".join([head, *(lines or ["- nothing notable seen yet"]), *tail])
+    goals = [*goal_lines(game, explored), ""] if game.goal_lanes else []
+    return "\n".join([*goals, head, *(lines or ["- nothing notable seen yet"]), *tail])

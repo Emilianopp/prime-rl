@@ -63,7 +63,7 @@ def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
 
 def test_failed_trajectory_call_leaves_no_term(tmp_path, monkeypatch):
     seen = _stub(monkeypatch, fail=True)
-    task, env = _beam(tmp_path, trajectory_depth=True, state_any_floor=True)
+    task, env = _beam(tmp_path, trajectory_depth=True, state_any_floor=True, open_goals=True, search_depth_weight=1.0)
     played = []
     judged = env._judged
     env._judged = lambda result: (played.append(result["trace"]), judged(result))[1]
@@ -73,4 +73,8 @@ def test_failed_trajectory_call_leaves_no_term(tmp_path, monkeypatch):
     assert "F0 (Overworld); down-ladder open, at F0 (" in prompt.split("== Branch A ==")[0] and "Going deeper" in prompt
     assert prompt.count("deepest floor reached this segment: F0; new cells seen this segment:") == 3
     assert "{" not in prompt.split("Answer with JSON only")[0]
+    # open_goals: the same three goals in the places the agent reads and in the judge's next step, no ladder step
+    assert prompt.count("OPEN GOALS (written by the game") == 2 and "needed next" not in prompt.split("== Branch A ==")[0]
+    assert "- collect_wood (DO facing a tree)" in prompt and "- enter_dungeon (go down): stand on this floor's down-ladder" in prompt
+    assert all(t.info["craftax"]["depth_progress"] == 0.0 for t in played)
     assert all("trajectory" not in t.rewards and t.metrics["trajectory_failed"] == 1.0 for t in played)

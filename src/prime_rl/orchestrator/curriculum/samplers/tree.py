@@ -290,6 +290,7 @@ class TreeSampler(TaskSampler):
                 break
         self._observes += 1
         values: list[float] = []
+        depths: list[float] = []
         key = _segments_info(_data_info(group[0].task.data)).get("info_key") or self.config.info_key
         if not any(isinstance(trace.info.get(key), dict) for episode in group for trace in episode.traces):
             # The env wrote nothing under `key`: every branch would be a leaf and the tree never grows.
@@ -318,6 +319,8 @@ class TreeSampler(TaskSampler):
                     "max_depth": node.get("max_depth"),
                 }
                 values.append(child["score"])
+                if self.config.depth_key and isinstance(info.get(self.config.depth_key), (int, float)):
+                    depths.append(float(info[self.config.depth_key]))
                 if info.get("final_goal_reached"):
                     self.found.append({"root": root, "depth": depth, "node": child["id"], "lineage": child["lineage"],
                                        "game_step": info.get("game_step"), "expansions": self.expansions, "segments": self.segments,
@@ -331,7 +334,7 @@ class TreeSampler(TaskSampler):
                 else:
                     self._delete_state(child)
         if puct:
-            self._archive_branches(node, level["candidates"], values)
+            self._archive_branches(node, level["candidates"], values, depths)
         else:
             self._delete_state(node)  # every branch restored it; the beam never comes back
         if puct:
@@ -349,11 +352,12 @@ class TreeSampler(TaskSampler):
         value = info.get(key) if key else None
         return float(value) if isinstance(value, (int, float)) else float(trace.reward)
 
-    def _archive_branches(self, node: dict[str, Any], branches: list[dict[str, Any]], values: list[float]) -> None:
+    def _archive_branches(self, node: dict[str, Any], branches: list[dict[str, Any]], values: list[float],
+                          depths: list[float] = ()) -> None:
         """`puct`: one expansion of `node` reported. Its best branch value is the node's Q, the node and
         its ancestors count a visit, and its best branches enter the archive."""
         self.puct_inflight.pop(node["id"], None)
-        if self.config.puct_scope == "world" and not self._world_reports(node, branches, values):
+        if self.config.puct_scope == "world" and not self._world_reports(node, branches, values, depths):
             return
         if node["depth"] > 0:  # an archive pick (a fresh root is not a state of the archive)
             self.puct_expansions += 1
@@ -387,23 +391,27 @@ class TreeSampler(TaskSampler):
                 self._delete_state(old)
                 self.archive_evicted += 1
 
-    def _world_reports(self, node: dict[str, Any], branches: list[dict[str, Any]], values: list[float]) -> bool:
+    def _world_reports(self, node: dict[str, Any], branches: list[dict[str, Any]], values: list[float],
+                       depths: list[float] = ()) -> bool:
         """`puct_scope = "world"`: admit, update or retire the world of the expansion that reported.
-        False: its branches do not enter the archive (their saved games are deleted)."""
+        False: its branches do not enter the archive (their saved games are deleted). `depths` (`depth_key`):
+        a branch further down than any of the world's so far is progress too."""
         root, world = node["root"], self.worlds.get(node["root"])
         if node["depth"] == 0 and world is None:
             if self.config.max_roots is None or len(self.worlds) < self.config.max_roots:
                 # a new world starts level with the least expanded one, so it does not take every pick to catch up
-                world = self.worlds[root] = {"n": min((w["n"] for w in self.worlds.values()), default=0), "best": max(values, default=0.0), "stale": 0}
+                world = self.worlds[root] = {"n": min((w["n"] for w in self.worlds.values()), default=0), "best": max(values, default=0.0), "stale": 0,
+                                               "deepest": max(depths, default=0.0)}
                 return True
         if world is None or node["depth"] == 0:  # no room for a new world, or the world was retired in flight
             for child in branches:
                 self._delete_state(child)
             return False
         world["n"] += 1
-        best = max(values, default=-math.inf)
-        if best > world["best"]:
-            world["best"], world["stale"] = best, 0
+        best, deepest = max(values, default=-math.inf), max(depths, default=-math.inf)
+        further = deepest > world.get("deepest", 0.0)
+        if best > world["best"] or further:
+            world["best"], world["deepest"], world["stale"] = max(best, world["best"]), max(deepest, world.get("deepest", 0.0)), 0
         else:
             world["stale"] += 1
         still_flying = any(sent.get("root") == root for sent in self.puct_inflight.values())

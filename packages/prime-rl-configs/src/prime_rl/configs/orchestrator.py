@@ -268,6 +268,11 @@ class TreeSamplerConfig(BaseConfig):
     archive_size: int = Field(256, ge=1)
     """`puct`: nodes kept, the best by value; the saved games of the others are deleted."""
 
+    depth_key: str | None = None
+    """`puct_scope = "world"`: the entry of the env's segment info that says how far down a branch's game is
+    (craftax-env: `depth_progress`). An expansion with a branch further down than any branch of its world so far
+    counts as progress for `world_patience`, like a new best value. None: only the value counts."""
+
     value_key: str | None = None
     """`puct`: the entry of the env's segment info (`trace.info[info_key]`) that values a node's state
     (craftax-env: `search_value`). None, or an episode without it: the branch's reward."""

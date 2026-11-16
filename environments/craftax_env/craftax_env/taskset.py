@@ -402,6 +402,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     the start and the end (kills toward opening it, where it is, from the game's state), the deepest floor reached
     and the new cells seen, and its anchors credit work toward the next floor that unlocks nothing
     (trajectory.DEPTH_RULES). The agent is shown none of it."""
+    open_goals: bool = False
+    """The game names up to three goals at once, with no order between them (world.open_goals: the next step of
+    the tool ladder, the next floor down, the nearest other craft or gem), where it named one next ladder step
+    (which put the Dungeon after the diamond). KNOWN PLACES opens with an OPEN GOALS block and marks the places
+    any of them needs, the notes' first subgoal may be any of them, and the plan check's path, the judges' next
+    step and the search value read the same three."""
+    search_depth_weight: float = Field(0.0, ge=0.0)
+    """Added to the search value (`puct`): this weight x world.depth_progress (the deepest floor the saved game
+    has seen, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
     state_any_floor: bool = False
     """`state` (and the search value) count a table / furnace seen on any floor, not only on the player's: going
     down a ladder then keeps the stations' points."""
@@ -981,6 +990,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         else:
             game = await asyncio.to_thread(_new_game, seed, max_turns)
             explored, stations, nav = None, [], None
+        game.goal_lanes = cfg.open_goals
         # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
         # child starts from its own copy of what its parent's segment left (edit results and reads too).
         memory = None
@@ -991,6 +1001,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         memory_before = dict(memory.entries) if memory is not None else {}
         findings = cfg.notes_findings and memory is None  # under player.memory, RULES and LESSONS take FINDINGS' place
         plan_prompt = PLAN_PROMPT if findings else PLAN_PROMPT_NO_FINDINGS
+        if cfg.open_goals:
+            marked = 'Subgoal 1 is the step that is marked "needed next" unless'
+            assert marked in plan_prompt
+            plan_prompt = plan_prompt.replace(marked, "Subgoal 1 is one of the OPEN GOALS, whichever you can reach best, unless")
         plan_retry = PLAN_RETRY if findings else PLAN_RETRY_NO_FINDINGS
         if memory is not None:
             plan_prompt = with_memory_request(plan_prompt)
@@ -1037,7 +1051,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
                           "survival": "\n".join(parent_notes["SURVIVAL"]) or "(none)",
-                          "places": world.known_places(game, explored), "next_step": world.next_step(game, stations)}
+                          "places": world.known_places(game, explored), "next_step": world.next_step(game, stations, explored)}
             if cfg.trajectory_depth:
                 traj_start["depth"] = world.depth_status(game, explored)
             traj_cells = int(explored.sum())
@@ -1382,7 +1396,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "record_before": record_before,
                 "map_ascii": world.ascii_map(game, explored),
                 "nearest": world.nearest(game, explored, cfg.judge_world_radius),
-                "next_step": world.next_step(game, stations),
+                "next_step": world.next_step(game, stations, explored),
                 "map_claims": "(MAP written by the game: not graded)" if cfg.code_facts else claims.text(),
                 "notes_view": world.view_note(view),
                 "map_check": claims.score,
@@ -1484,7 +1498,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "first_turn": first_turn, "achievements_before": achievements_before,
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
-                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor),
+                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight),
+                "depth_progress": world.depth_progress(game, explored),
                 "events": events[:80], "stations": stations,
                 "floor": game.floor, "position": list(game.position), "actions_hist": dict(actions),
                 "forfeit_kinds": dict(tracker.kinds), "ended_at": time.time(), **judge_inputs,

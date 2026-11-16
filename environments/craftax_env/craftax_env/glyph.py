@@ -481,6 +481,7 @@ def _failed_build(name: str, before: dict) -> str:
 
 
 class CraftaxGame:
+    goal_lanes = False  # env.open_goals: world.critical_path gives the three open goals, not the next ladder step
     """Full Craftax from the pinned fork, with GlyphBench's HUD, message and
     sleep/rest fast-forward. ``turn`` counts model turns (forfeits included);
     the game ends at ``max_turns`` (None: never), on death or on the boss's defeat,
