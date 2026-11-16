@@ -295,6 +295,8 @@ def test_puct_comes_back_to_the_parent_when_its_branches_lost_everything(tmp_pat
         picks.append(task.data.info["node"]["score"])
         sampler.observe([valued(task, tmp_path, value=task.data.info["node"]["score"] - 0.1)])
     assert picks[0] == 3.0 and 0.5 not in picks
+    # every expansion carries its own number, so a node picked again is a new group for the env
+    assert [t.data.info["node"]["expansion"] for t in (root, best, task)] == [1, 2, 4]
 
 
 def test_puct_exploration_bonus_spreads_the_picks(tmp_path):

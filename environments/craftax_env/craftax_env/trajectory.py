@@ -218,7 +218,7 @@ async def judge_trajectory_group(
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed."""
     info = trace.info.get("craftax") or {}
-    key, member = str(info.get("parent")), str(info.get("node_id"))
+    key, member = str(info.get("group_key") or info.get("parent")), str(info.get("node_id"))
 
     async def call(infos):
         costs: list = []

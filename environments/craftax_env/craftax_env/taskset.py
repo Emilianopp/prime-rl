@@ -81,6 +81,7 @@ from craftax_env.judge import (
     code_adherence_verdict,
     target_adherence_verdict,
     group_adherence_verdicts,
+    group_key,
     group_verdicts,
     judge_adherence,
     judge_adherence_group,
@@ -689,8 +690,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         """A branch that brings no judge inputs (it failed, or its episode was cancelled): tell the
         node's other branches so they are judged without it instead of waiting out the timeout."""
         cfg = self.config
-        node = (task.data.info or {}).get("node") or {}
-        key = str(node.get("id") or "")
+        key = group_key((task.data.info or {}).get("node") or {})
         if not key:
             return
         try:
@@ -1463,7 +1463,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             info.update({
                 # the segment's place in the search (what the tree sampler reads)
                 "node_id": trace_id, "parent": node.get("id"), "depth": depth, "branch": node.get("branch"),
-                "continues": continues, "final_goal_reached": end == "won",
+                "group_key": group_key(node), "continues": continues, "final_goal_reached": end == "won",
                 "state_path": state_path, "state_sha256": state_sha, "state_bytes": state_bytes,
                 "summary": summary, "record": record, "notes": notes, "notes_sections": sections,
                 "notes_retry_reason": retry_reason if notes_retried else None,

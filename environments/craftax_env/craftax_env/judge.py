@@ -665,6 +665,13 @@ async def _group_verdicts_once(judge: Any, infos: list[dict[str, Any]], *, trace
     return out, time.time() - t0, None
 
 
+def group_key(node: dict[str, Any]) -> str:
+    """Where the branches of one expansion of `node` meet. The tree sampler numbers its expansions
+    (`node["expansion"]`): under puct a node is picked again, and each pick's branches are their own group."""
+    key = str(node.get("id") or "")
+    return f"{key}-x{node['expansion']}" if key and node.get("expansion") is not None else key
+
+
 async def judge_notes_group(
     rendezvous: GroupRendezvous,
     judge: CraftaxNotesJudge,
@@ -679,7 +686,7 @@ async def judge_notes_group(
     """Group mode in the RL pipeline: meet the node's other branches on disk, take this
     branch's verdict from the one comparative call, or fall back to judging alone."""
     info = trace.info.get("craftax") or {}
-    key, member = str(info.get("parent")), str(info.get("node_id"))
+    key, member = str(info.get("group_key") or info.get("parent")), str(info.get("node_id"))
 
     async def call(infos):
         costs: list = []
@@ -1100,7 +1107,7 @@ async def judge_adherence_group(
 ) -> float:
     """Group mode in the RL pipeline (its own rendezvous directory), else judged alone."""
     info = trace.info.get("craftax") or {}
-    key, member = str(info.get("parent")), str(info.get("node_id"))
+    key, member = str(info.get("group_key") or info.get("parent")), str(info.get("node_id"))
 
     async def call(infos):
         costs: list = []

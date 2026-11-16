@@ -260,7 +260,9 @@ class TreeSampler(TaskSampler):
         root = self.root_tasks[node["root"]]
         info = _data_info(root.data)
         base = info.get("base_system_prompt") or root.data.system_prompt or ""
-        update: dict[str, Any] = {"info": {**info, "base_system_prompt": base, "root_name": info.get("root_name") or root.data.name, "node": dict(node)}}
+        update: dict[str, Any] = {"info": {**info, "base_system_prompt": base, "root_name": info.get("root_name") or root.data.name,
+                                           # the expansion's number: a node picked again (puct) is a new group of branches
+                                           "node": {**node, "expansion": self.expansions}}}
         if node["depth"] > 0:
             seg = _segments_info(info)
             notes = (node.get("summary") or "").strip() or seg.get("empty_summary") or "(no notes were written)"
