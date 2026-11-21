@@ -1417,13 +1417,18 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         delta = game.achievement_score - score_before  # Craftax's 1/3/5/8 reward of this segment's unlocks
         score = total if cfg.reward == "return" else game.achievement_score
         state_points, state_parts = (world.state_value(game, explored, cfg.state_any_floor) if segmented else (0.0, {}))
+        # on_death = "end": the death that ended the segment is a death like a respawned one, and the game is
+        # over, so nothing it held is worth state points (else dying would cost nothing in these two terms)
+        ended_dead = segmented and end == "died"
+        if ended_dead:
+            state_points, state_parts = 0.0, {k: 0.0 for k in state_parts}
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
             if cfg.state_weight > 0:
                 trace.record_reward("state", state_points, cfg.state_weight)
             if cfg.death_weight > 0:
-                trace.record_reward("deaths", -float(len(deaths)), cfg.death_weight)
+                trace.record_reward("deaths", -float(len(deaths) + ended_dead), cfg.death_weight)
             if cfg.memory_weight > 0 and memory_checked is not None:
                 trace.record_reward("memory", memory_checked.score, cfg.memory_weight)
         else:
