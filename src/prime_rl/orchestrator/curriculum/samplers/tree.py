@@ -103,6 +103,7 @@ class TreeSampler(TaskSampler):
         self.puct_inflight: dict[str, dict[str, Any]] = {}  # archive nodes being expanded: {"lineage", "sent_at"}
         self.puct_expansions = 0  # T: archive expansions that reported
         self.fresh_issued = 0
+        self._fresh_base = (0, 0)  # (fresh worlds, expansions) at the last resume: the share is kept from there on
         self.reexpansions = 0  # picks of a node that had been expanded before
         self.archive_evicted = 0
         # puct_scope = "world": root id -> {"n" expansions, "best" value, "stale" expansions without a new best}
@@ -133,7 +134,8 @@ class TreeSampler(TaskSampler):
         for node_id in [k for k, v in self.puct_inflight.items() if now - v["sent_at"] > self.config.sweep_after_s]:
             del self.puct_inflight[node_id]  # a stale-cancelled group never reports: the node may be picked again
         node = None
-        if self.fresh_issued >= self.config.fresh_root_share * (self.expansions + 1):
+        fresh0, expansions0 = self._fresh_base  # a share changed at a resume applies to what follows, not to the whole run
+        if self.fresh_issued - fresh0 >= self.config.fresh_root_share * (self.expansions - expansions0 + 1):
             node = self._select_puct()
         if node is None:
             node = self._new_root()
@@ -541,6 +543,7 @@ class TreeSampler(TaskSampler):
         self.reexpansions, self.archive_evicted = int(puct.get("reexpansions", 0)), int(puct.get("evicted", 0))
         self.worlds, self.worlds_retired = dict(puct.get("worlds", {})), int(puct.get("worlds_retired", 0))
         self.puct_picks, self.backtracks, self.backtrack_layers = (int(x) for x in puct.get("picks", (0, 0, 0)))
+        self._fresh_base = (self.fresh_issued, self.expansions)
 
     def metrics(self) -> dict[str, float]:
         puct = {}

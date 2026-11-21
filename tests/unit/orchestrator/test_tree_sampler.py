@@ -481,3 +481,16 @@ def test_puct_counts_picks_that_go_back_above_the_deepest_node(tmp_path):
     restored = puct_sampler(tmp_path, puct_c=0.0)
     restored.load_state_dict(sampler.state_dict())
     assert (restored.puct_picks, restored.backtracks, restored.backtrack_layers) == (2, 1, 1)
+
+
+def test_fresh_root_share_changed_at_a_resume_applies_from_there(tmp_path):
+    first = world_sampler(tmp_path, fresh_root_share=0.5, max_roots=4, world_patience=1000)
+    run_worlds(first, tmp_path, 40, lambda task: (task.data.info["node"]["depth"] + 1.0, 0.5))
+    assert 0.4 <= first.fresh_issued / first.expansions <= 0.6
+    resumed = world_sampler(tmp_path, fresh_root_share=0.25, max_roots=4, world_patience=1000, world_inflight=2)
+    resumed.load_state_dict(first.state_dict())
+    fresh0, expansions0 = resumed.fresh_issued, resumed.expansions
+    issued = run_worlds(resumed, tmp_path, 40, lambda task: (task.data.info["node"]["depth"] + 1.0, 0.5))
+    fresh = sum(task.data.info["node"]["depth"] == 0 for task in issued)
+    assert (resumed.fresh_issued - fresh0, resumed.expansions - expansions0) == (fresh, 40)
+    assert 8 <= fresh <= 12  # a quarter of what follows the resume, not zero until the whole run averages a quarter
