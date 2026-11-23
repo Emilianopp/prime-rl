@@ -597,3 +597,23 @@ def test_puct_retries_in_a_world_with_the_exploration_bonus(tmp_path):
     with_retries, without = picks(2), picks(0)
     assert with_retries[0] == with_retries[1] == with_retries[2] != with_retries[3]  # the frontier node three times, then on
     assert without[0] != without[1]  # before: the search leaves the node after its first lost expansion
+
+
+def test_puct_q_floor_keeps_a_node_at_its_own_value_and_still_counts_the_visit(tmp_path):
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    first = next(sampler)
+    sampler.observe([valued(first, tmp_path, value=v) for v in (1.0, 0.5)])  # every branch died
+    node = sampler.archive[first.data.info["node"]["id"]]
+    assert node["n"] == 1 and node["m"] == 1.0  # the visit counts (unlike puct_retries): only Q is held up
+    scores = {n["score"]: s for s, n in sampler._puct_scores()}
+    assert scores[5.0] == 5.0 and scores[3.0] == 3.0  # without the floor the 5.0 node would score 1.0
+    assert next(sampler).data.info["node"]["id"] == node["id"]  # greedy (c = 0): the game before the deaths again
+    # with a bonus the visit halves the node's bonus, so a near sibling gets its turn before the node is picked again
+    sampler = puct_sampler(tmp_path, puct_c=5.0, puct_q_floor=True)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 4.8)])
+    first = next(sampler)
+    sampler.observe([valued(first, tmp_path, value=v) for v in (1.0, 0.5)])
+    assert next(sampler).data.info["node"]["score"] == 4.8

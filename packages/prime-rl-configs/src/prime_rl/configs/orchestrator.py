@@ -273,6 +273,11 @@ class TreeSamplerConfig(BaseConfig):
     Q is the best branch, as without this setting. An expansion with a branch at or above the node's value
     is never a lost one. 0: the first lost expansion already counts (the rule before this setting)."""
 
+    puct_q_floor: bool = False
+    """`puct`: Q is the higher of the node's own value and its best branch. The node's saved game stays in the
+    archive, so branches that all ended below it (they died) do not make it worth less; they count as a visit,
+    which shrinks its exploration bonus as for any node. False: Q is the best branch once the node was expanded."""
+
     puct_keep_key: str | None = None
     """`puct`: an entry of the env's segment info (craftax-env: `floor`, the floor the branch ends on; a
     respawn is on floor 0). When no branch kept by value has it as high as the group's highest, the last

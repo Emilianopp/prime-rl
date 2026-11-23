@@ -173,6 +173,8 @@ class TreeSampler(TaskSampler):
             lost = node.get("lost", 0)
             n = node["n"] - (lost if lost <= self.config.puct_retries else 0)  # lost expansions do not count yet
             q = node["m"] if n > 0 and node["m"] is not None else node["score"]
+            if self.config.puct_q_floor:
+                q = max(q, node["score"])  # the saved game is still there: the node is worth at least its own state
             out.append((q + explore * ((size - rank) / total) / (1 + n), node))
         return out
 
