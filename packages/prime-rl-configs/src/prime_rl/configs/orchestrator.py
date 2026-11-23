@@ -265,6 +265,19 @@ class TreeSamplerConfig(BaseConfig):
     puct_keep_children: int = Field(2, ge=1)
     """`puct`: how many of a node's branches (the best by value) enter the archive."""
 
+    puct_retries: int = Field(0, ge=0)
+    """`puct`: how many times the search comes back to a node after a lost expansion (every branch ended
+    below the node's own value: they died and lost their tools). Its first `puct_retries` lost expansions
+    are not held against the node: it keeps its own value as Q and they are not counted as visits, so it
+    scores as before it was picked and is picked again. With one more lost expansion they all count and
+    Q is the best branch, as without this setting. An expansion with a branch at or above the node's value
+    is never a lost one. 0: the first lost expansion already counts (the rule before this setting)."""
+
+    puct_keep_key: str | None = None
+    """`puct`: an entry of the env's segment info (craftax-env: `floor`, the floor the branch ends on; a
+    respawn is on floor 0). When no branch kept by value has it as high as the group's highest, the last
+    kept place goes to the branch that does (the best by value among them). None: the best by value only."""
+
     archive_size: int = Field(256, ge=1)
     """`puct`: nodes kept, the best by value; the saved games of the others are deleted."""
 

@@ -494,3 +494,106 @@ def test_fresh_root_share_changed_at_a_resume_applies_from_there(tmp_path):
     fresh = sum(task.data.info["node"]["depth"] == 0 for task in issued)
     assert (resumed.fresh_issued - fresh0, resumed.expansions - expansions0) == (fresh, 40)
     assert 8 <= fresh <= 12  # a quarter of what follows the resume, not zero until the whole run averages a quarter
+
+
+def test_puct_retries_come_back_to_the_node_whose_branches_all_ended_below_it(tmp_path):
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_retries=2)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    picks = []
+    for _ in range(3):  # the first expansion and two retries: every branch dies each time
+        task = next(sampler)
+        picks.append(task.data.info["node"]["score"])
+        sampler.observe([valued(task, tmp_path, value=v) for v in (1.0, 0.5)])
+    assert picks == [5.0, 5.0, 5.0]
+    best = next(n for n in sampler.archive.values() if n["score"] == 5.0)
+    assert best["lost"] == 3 and best["n"] == 3 and best["m"] == 1.0
+    # the third lost expansion is one too many: all three count, Q is the best branch and the 3.0 node is next
+    assert next(sampler).data.info["node"]["score"] == 3.0
+    metrics = sampler.metrics()
+    assert metrics["lost_expansions"] == 3 and metrics["retry_picks"] == 2
+
+
+def test_puct_retries_stop_at_the_first_branch_that_holds_the_value(tmp_path):
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_retries=3)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    first = next(sampler)
+    sampler.observe([valued(first, tmp_path, value=v) for v in (1.0, 0.5)])  # lost
+    again = next(sampler)
+    assert again.data.info["node"]["id"] == first.data.info["node"]["id"]
+    sampler.observe([valued(again, tmp_path, value=v) for v in (7.0, 0.5)])  # a branch got through
+    node = sampler.archive[first.data.info["node"]["id"]]
+    assert node["lost"] == 1 and node["m"] == 7.0
+    assert next(sampler).data.info["node"]["score"] == 7.0  # the search goes on from the branch that lived
+    # without the setting the node is not picked again after its first lost expansion
+    sampler = puct_sampler(tmp_path, puct_c=0.0)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    task = next(sampler)
+    sampler.observe([valued(task, tmp_path, value=v) for v in (1.0, 0.5)])
+    assert next(sampler).data.info["node"]["score"] == 3.0 and sampler.metrics()["retry_picks"] == 0
+
+
+def test_puct_retries_survive_a_checkpoint(tmp_path):
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_retries=2)
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    task = next(sampler)
+    sampler.observe([valued(task, tmp_path, value=v) for v in (1.0, 0.5)])
+    resumed = puct_sampler(tmp_path, puct_c=0.0, puct_retries=2)
+    resumed.load_state_dict(sampler.state_dict())
+    assert resumed.lost_expansions == 1
+    assert next(resumed).data.info["node"]["score"] == 5.0 and resumed.retry_picks == 1
+    # a checkpoint written before the setting has no "lost" on its nodes and no counters: it loads as before
+    state = sampler.state_dict()
+    state["puct"].pop("retries")
+    for node in state["puct"]["archive"]:
+        node.pop("lost", None)
+    old = puct_sampler(tmp_path, puct_c=0.0, puct_retries=2)
+    old.load_state_dict(state)
+    assert next(old).data.info["node"]["score"] == 3.0
+
+
+def test_puct_keep_key_gives_one_place_to_the_branch_furthest_down(tmp_path):
+    def floored(task, value, floor):
+        episode = valued(task, tmp_path, value=value)
+        episode.traces[0].info["crafter"]["floor"] = floor
+        return episode
+
+    sampler = puct_sampler(tmp_path, puct_keep_key="floor")
+    root = next(sampler)
+    # the two best by value came back up (or died and respawned); the 2.0 branch is still on floor 2
+    group = [floored(root, v, f) for v, f in ((9.0, 0), (8.0, 0), (2.0, 2), (1.0, 2), (7.0, 1))]
+    sampler.observe(group)
+    assert sorted(n["score"] for n in sampler.archive.values()) == [2.0, 9.0]
+    assert [os.path.exists(state_of(e)) for e in group] == [True, False, True, False, False]
+    assert sampler.metrics()["kept_by_key"] == 1
+    # a branch kept by value is already as far down as any: nothing changes
+    task = next(sampler)
+    group = [floored(task, v, f) for v, f in ((9.5, 2), (9.4, 0), (3.0, 2))]
+    sampler.observe(group)
+    assert [os.path.exists(state_of(e)) for e in group] == [True, True, False] and sampler.kept_by_key == 1
+    # without the setting: by value only
+    plain = puct_sampler(tmp_path)
+    root = next(plain)
+    plain.observe([floored(root, v, f) for v, f in ((9.0, 0), (8.0, 0), (2.0, 2))])
+    assert sorted(n["score"] for n in plain.archive.values()) == [8.0, 9.0]
+
+
+def test_puct_retries_in_a_world_with_the_exploration_bonus(tmp_path):
+    def picks(retries: int) -> list[str]:
+        sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=100, puct_retries=retries)
+        root = next(sampler)
+        sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 4.0)])
+        out = []
+        for _ in range(4):  # every expansion loses 3 points, as a death does
+            task = next(sampler)
+            node = task.data.info["node"]
+            out.append(node["id"])
+            sampler.observe([valued(task, tmp_path, value=node["score"] - 3.0 - i) for i in range(2)])
+        return out
+
+    with_retries, without = picks(2), picks(0)
+    assert with_retries[0] == with_retries[1] == with_retries[2] != with_retries[3]  # the frontier node three times, then on
+    assert without[0] != without[1]  # before: the search leaves the node after its first lost expansion

@@ -30,6 +30,12 @@ rule, appendix A.2): the best ``puct_keep_children`` branches of every expansion
 value the env gives their state, a parent's saved game stays, and the next node is the archive's
 best by ``Q + c * scale * P * sqrt(1 + T) / (1 + n)`` unless an ancestor or descendant of it is in
 flight. ``fresh_root_share`` of the expansions start a new world instead.
+
+``puct_retries``: an expansion whose branches all ended below the node's own value (the branches died and
+lost their tools) is a lost expansion. For its first ``puct_retries`` lost expansions the node scores as if
+they had not happened (its own value as Q, no visit counted), so the search comes back to the game before
+the loss; one more and they all count. ``puct_keep_key``: one kept place goes to the branch with the
+highest ``info[puct_keep_key]`` (craftax: the floor it ends on) when no branch kept by value is as high.
 """
 
 from __future__ import annotations
@@ -111,6 +117,8 @@ class TreeSampler(TaskSampler):
         self.worlds_retired = 0
         # archive picks, and those that went back: the node is above the deepest node of its world that could be picked
         self.puct_picks, self.backtracks, self.backtrack_layers = 0, 0, 0
+        # puct_retries / puct_keep_key: lost expansions, picks of a node after a lost expansion, places given by the key
+        self.lost_expansions, self.retry_picks, self.kept_by_key = 0, 0, 0
 
     # --- tasks out ---------------------------------------------------------------
     def __next__(self) -> vf.Task | None:
@@ -143,6 +151,7 @@ class TreeSampler(TaskSampler):
         else:
             self.puct_inflight[node["id"]] = {"lineage": list(node.get("lineage", [node["id"]])), "sent_at": now, "root": node["root"]}
             self.reexpansions += node["n"] > 0
+            self.retry_picks += 0 < node.get("lost", 0) <= self.config.puct_retries
             deepest = max(n["depth"] for n in self.archive.values() if n["root"] == node["root"] and n["depth"] < self._cap(n))
             self.puct_picks += 1
             self.backtracks += node["depth"] < deepest
@@ -161,8 +170,10 @@ class TreeSampler(TaskSampler):
         explore = self.config.puct_c * scale * math.sqrt(1 + (self.puct_expansions if expansions is None else expansions))
         out = []
         for rank, node in enumerate(ranked):
-            q = node["m"] if node["n"] > 0 and node["m"] is not None else node["score"]
-            out.append((q + explore * ((size - rank) / total) / (1 + node["n"]), node))
+            lost = node.get("lost", 0)
+            n = node["n"] - (lost if lost <= self.config.puct_retries else 0)  # lost expansions do not count yet
+            q = node["m"] if n > 0 and node["m"] is not None else node["score"]
+            out.append((q + explore * ((size - rank) / total) / (1 + n), node))
         return out
 
     def _select_puct(self) -> dict[str, Any] | None:
@@ -320,6 +331,8 @@ class TreeSampler(TaskSampler):
                     "lineage": [*node.get("lineage", [node["id"]]), info.get("node_id") or trace.id],
                     "max_depth": node.get("max_depth"),
                 }
+                if self.config.puct_keep_key and isinstance(info.get(self.config.puct_keep_key), (int, float)):
+                    child["keep"] = float(info[self.config.puct_keep_key])
                 values.append(child["score"])
                 if self.config.depth_key and isinstance(info.get(self.config.depth_key), (int, float)):
                     depths.append(float(info[self.config.depth_key]))
@@ -366,10 +379,20 @@ class TreeSampler(TaskSampler):
             parent = self.archive.get(node["id"])
             if parent is not None and values:
                 parent["m"] = max(values) if parent["m"] is None else max(parent["m"], max(values))
+                if max(values) < parent["score"]:  # every branch ended below the game it started from
+                    parent["lost"] = parent.get("lost", 0) + 1
+                    self.lost_expansions += 1
             for ancestor in node.get("lineage", [node["id"]]):
                 if ancestor in self.archive:
                     self.archive[ancestor]["n"] += 1
         branches.sort(key=lambda n: -n["score"])
+        keep = self.config.puct_keep_children
+        if self.config.puct_keep_key and len(branches) > keep:
+            top = max(branches, key=lambda n: (n.get("keep", -math.inf), n["score"]))
+            if top.get("keep", -math.inf) > max(n.get("keep", -math.inf) for n in branches[:keep]):
+                branches.remove(top)
+                branches.insert(keep - 1, top)  # it takes the last kept place
+                self.kept_by_key += 1
         for child in branches[: self.config.puct_keep_children]:
             self.archive[child["id"]] = {**child, "n": 0, "m": None}
         for child in branches[self.config.puct_keep_children :]:
@@ -497,7 +520,8 @@ class TreeSampler(TaskSampler):
             "puct": {"archive": list(self.archive.values()), "expansions": self.puct_expansions, "fresh_issued": self.fresh_issued,
                      "reexpansions": self.reexpansions, "evicted": self.archive_evicted,
                      "worlds": self.worlds, "worlds_retired": self.worlds_retired,
-                     "picks": [self.puct_picks, self.backtracks, self.backtrack_layers]},
+                     "picks": [self.puct_picks, self.backtracks, self.backtrack_layers],
+                     "retries": [self.lost_expansions, self.retry_picks, self.kept_by_key]},
         }
 
     def _root_index(self, root_id: str) -> int:
@@ -543,6 +567,7 @@ class TreeSampler(TaskSampler):
         self.reexpansions, self.archive_evicted = int(puct.get("reexpansions", 0)), int(puct.get("evicted", 0))
         self.worlds, self.worlds_retired = dict(puct.get("worlds", {})), int(puct.get("worlds_retired", 0))
         self.puct_picks, self.backtracks, self.backtrack_layers = (int(x) for x in puct.get("picks", (0, 0, 0)))
+        self.lost_expansions, self.retry_picks, self.kept_by_key = (int(x) for x in puct.get("retries", (0, 0, 0)))
         self._fresh_base = (self.fresh_issued, self.expansions)
 
     def metrics(self) -> dict[str, float]:
@@ -566,6 +591,9 @@ class TreeSampler(TaskSampler):
                 "puct_expansions": float(self.puct_expansions),
                 "puct_inflight": float(len(self.puct_inflight)),
                 "reexpansions": float(self.reexpansions),
+                "lost_expansions": float(self.lost_expansions),  # every branch ended below the node's value
+                "retry_picks": float(self.retry_picks),  # picks of a node whose lost expansions do not count yet
+                "kept_by_key": float(self.kept_by_key),
                 "fresh_root_share": self.fresh_issued / self.expansions if self.expansions else 0.0,
             }
         return puct | {
