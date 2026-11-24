@@ -1328,7 +1328,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     limit = cfg.player.max_total_tokens
                     if limit is None:
                         return cfg.summary_max_tokens
-                    room = limit - interaction.trace.num_total_tokens - 1024  # the request message itself
+                    # The request message (observation, known places, event log, unlocked list) was up to
+                    # ~1,650 tokens in long games: a 1,024 reserve overflowed the context and the segment was lost.
+                    room = limit - interaction.trace.num_total_tokens - 4096  # the request message itself
                     return max(1, min(cfg.summary_max_tokens or room, room))
 
                 sampled_before_notes = sum(1 for n in (getattr(interaction.trace, "nodes", None) or []) if getattr(n, "sampled", False))
