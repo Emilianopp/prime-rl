@@ -762,7 +762,7 @@ def test_death_key_keeps_the_game_before_a_death_and_tries_it_again(tmp_path):
         return episode
 
     sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, level_key="floor",
-                            death_key="deaths", frontier_share=1.0, fill_worlds=True)
+                            death_key="deaths", drop_died=True, frontier_share=1.0, fill_worlds=True)
     dead_root = next(sampler)
     sampler.observe([played(dead_root, 9.0, 0, 1), played(dead_root, 8.0, 0, 2)])
     assert not sampler.worlds and not sampler.archive  # every first branch died: the world is not kept, its place is free
@@ -805,3 +805,39 @@ def test_lesson_of_an_expansion_is_read_by_the_next_one_from_the_same_saved_game
     resumed = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True, lesson_key="lesson")
     resumed.load_state_dict(sampler.state_dict())
     assert resumed.archive[first.data.info["node"]["id"]]["lesson"] == "DO THIS: 1. drink, then fight" and resumed.lessons_kept == 2
+
+
+def test_draw_level_factor_prefers_the_deepest_level_and_fades_with_tries(tmp_path):
+    def played(task, value, floor, deaths=0):
+        episode = floored(task, tmp_path, value, floor)
+        episode.traces[0].info["crafter"]["deaths"] = [{"turn": 5}] * deaths
+        return episode
+
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=1000, level_key="floor", death_key="deaths",
+                            draw_level_factor=10.0, puct_keep_children=4, fill_worlds=True)
+    root = next(sampler)
+    # two games on floor 2, one on floor 1, and one that died down there: back on floor 0 with the most points
+    sampler.observe([played(root, 30.0, 2), played(root, 28.0, 2), played(root, 25.0, 1), played(root, 40.0, 0, deaths=1)])
+    nodes = sorted(sampler.archive.values(), key=lambda n: -n["score"])
+    dead, best, second, upper = nodes
+    assert dead["died"] and [sampler._level(n) for n in (best, second, upper, dead)] == [2.0, 2.0, 1.0, 0.0]
+    assert sampler._draw_weights([best, second, upper, dead]) == pytest.approx([1.0, 0.5, 0.1, 0.01])
+    picks = [next(sampler).data.info["node"]["id"] for _ in range(1)]  # in flight: only one at a time in this world
+    assert picks[0] in {n["id"] for n in nodes}
+    # the picked game is busy, the draw goes on among the others; every expansion ends badly
+    counts = {n["id"]: 0 for n in nodes}
+    task = sampler._task_for(sampler.archive[picks[0]])
+    for _ in range(300):
+        counts[task.data.info["node"]["id"]] += 1
+        sampler.observe([played(task, 1.0, 0, deaths=1)])
+        for extra in [n for n in sampler.archive.values() if n["id"] not in counts]:
+            del sampler.archive[extra["id"]]  # keep the four games of the example
+        task = next(sampler)
+    assert counts[best["id"]] > counts[second["id"]] > counts[upper["id"]] > counts[dead["id"]] > 0
+    assert (counts[best["id"]] + counts[second["id"]]) / 300 > 0.7  # the deepest level keeps most of the picks ...
+    assert sampler._draw_weights([best, second, upper, dead])[0] < 0.2  # ... while each of its games fades as it is tried
+    # a dead game ranks after a living one of its level, whatever its points
+    alive = {"id": "a", "score": 5.0, "level": 0.0}
+    assert sampler._draw_weights([dead, alive]) == pytest.approx([0.5 / (1 + dead.get("x", 0)) ** 0.5, 1.0])
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(selection="puct", draw_level_factor=10.0)  # needs a level_key

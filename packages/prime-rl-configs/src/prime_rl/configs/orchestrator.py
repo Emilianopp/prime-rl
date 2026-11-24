@@ -298,9 +298,25 @@ class TreeSamplerConfig(BaseConfig):
 
     death_key: str | None = None
     """`puct`: the entry of the env's segment info that lists or counts the deaths of the segment (craftax-env:
-    `deaths`). A branch that died is not archived and is no progress for its world, whatever its value: the
-    saved game it started from stays and is the one to try again. A new world whose first branches all died
-    is not kept. None: a branch that died and respawned is a saved game like any other."""
+    `deaths`). A saved game whose segment had a death is marked: `draw_level_factor` ranks it below the others
+    of its level, and `drop_died` does not keep it at all. None: deaths are not looked at."""
+
+    drop_died: bool = False
+    """`death_key`: a branch that died is not archived and is no progress for its world, whatever its value:
+    the saved game it started from stays and is the one to try again. A new world whose first branches all
+    died is not kept. False: a branch that died and respawned is a saved game like any other."""
+
+    draw_level_factor: float = Field(0.0, ge=0)
+    """`puct_scope = "world"`: when above 0, every archive pick is a weighted draw in place of the PUCT score
+    (and of `frontier_share`). The worlds take turns as before; in the world, a saved game is drawn with weight
+    ``factor ** -(levels above the world's deepest saved game) / (1 + rank on its level) / sqrt(1 + its own
+    expansions)``. The rank is by value among the saved games of the same level, those whose segment had a death
+    (`death_key`) after the others. A saved game only needs to be free itself. So the deepest level has priority
+    (10: a level up is ten times less likely), a saved game fades as it is tried again, and a game that climbed
+    back up or died can still be continued. Go-Explore's cell selection with a level preference."""
+
+    draw_seed: int = 0
+    """`draw_level_factor`: the seed of the draws (they restart from it at a resume)."""
 
     frontier_share: float = Field(0.0, ge=0, le=1)
     """`puct_scope = "world"`: the share of archive picks that go to a world's frontier instead of the PUCT
@@ -355,6 +371,10 @@ class TreeSamplerConfig(BaseConfig):
     def validate_frontier(self):
         if self.frontier_share > 0 and (self.selection != "puct" or self.puct_scope != "world" or not self.level_key):
             raise ValueError('frontier_share needs selection = "puct", puct_scope = "world" and a level_key')
+        if self.draw_level_factor > 0 and (self.selection != "puct" or self.puct_scope != "world" or not self.level_key):
+            raise ValueError('draw_level_factor needs selection = "puct", puct_scope = "world" and a level_key')
+        if self.drop_died and not self.death_key:
+            raise ValueError("drop_died needs a death_key")
         if self.fill_worlds and (self.selection != "puct" or self.puct_scope != "world" or self.max_roots is None):
             raise ValueError('fill_worlds needs selection = "puct", puct_scope = "world" and max_roots')
         if self.level_patience_factor > 1 and not self.level_key:

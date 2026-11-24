@@ -50,6 +50,7 @@ import glob
 import itertools
 import math
 import os
+import random
 import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -131,7 +132,8 @@ class TreeSampler(TaskSampler):
         self._frontier_base = (0, 0)  # (frontier picks, archive picks) at the last resume, as for the fresh share
         self.attempt_prompts = 0  # expansions whose system prompt carried the earlier tries
         self.lesson_prompts, self.lessons_kept = 0, 0  # lesson_key: expansions that read a lesson, lessons stored
-        self.died_branches = 0  # death_key: branches not archived because they died in their segment
+        self.died_branches = 0  # drop_died: branches not archived because they died in their segment
+        self._draw = random.Random(config.draw_seed)  # draw_level_factor
         self.fresh_inflight: dict[str, float] = {}  # puct: new worlds whose first group has not reported -> sent at
 
     # --- tasks out ---------------------------------------------------------------
@@ -162,7 +164,9 @@ class TreeSampler(TaskSampler):
         due = self.fresh_issued - fresh0 < self.config.fresh_root_share * (self.expansions - expansions0 + 1)
         # fill_worlds: a place is free and no fresh root is on its way to it
         room = self.config.fill_worlds and len(self.worlds) + len(self.fresh_inflight) < self.config.max_roots
-        if not due and not room:
+        if not due and not room and self.config.draw_level_factor > 0:
+            node = self._select_draw()
+        elif not due and not room:
             frontier0, picks0 = self._frontier_base
             due = self.frontier_picks - frontier0 < self.config.frontier_share * (self.puct_picks - picks0 + 1)
             node = self._select_frontier() if due else self._select_puct()
@@ -200,6 +204,32 @@ class TreeSampler(TaskSampler):
 
     def _bucket(self, node: dict[str, Any]) -> int:
         return min(len(self.by_level) - 1, max(0, int(self._level(node))))
+
+    def _draw_weights(self, nodes: list[dict[str, Any]]) -> list[float]:
+        """`draw_level_factor`: the weight of each saved game of one world (in the order given)."""
+        top = max(self._level(n) for n in nodes)
+        rank: dict[str, int] = {}
+        for level in {self._level(n) for n in nodes}:
+            same = sorted((n for n in nodes if self._level(n) == level), key=lambda n: (bool(n.get("died")), -n["score"]))
+            rank.update({n["id"]: r for r, n in enumerate(same)})
+        factor = self.config.draw_level_factor
+        return [factor ** -(top - self._level(n)) / (1 + rank[n["id"]]) / math.sqrt(1 + n.get("x", 0)) for n in nodes]
+
+    def _select_draw(self) -> dict[str, Any] | None:
+        """`draw_level_factor`: the world with the fewest expansions draws one of its saved games by weight."""
+        flying = Counter(sent.get("root") for sent in self.puct_inflight.values())
+        by_world: dict[str, list[dict[str, Any]]] = {}
+        for node in self.archive.values():
+            by_world.setdefault(node["root"], []).append(node)
+        for root in sorted(self.worlds, key=lambda r: (self.worlds[r]["n"] + flying[r], -self.worlds[r]["best"])):
+            nodes = by_world.get(root, [])
+            if flying[root] >= self.config.world_inflight or not nodes:
+                continue
+            free = [(n, w) for n, w in zip(nodes, self._draw_weights(nodes))
+                    if n["id"] not in self.puct_inflight and n["depth"] < self._cap(n)]
+            if free:
+                return self._draw.choices([n for n, _ in free], weights=[w for _, w in free])[0]
+        return None
 
     def _select_frontier(self) -> dict[str, Any] | None:
         """`frontier_share`: the world with the fewest frontier picks gives its deepest saved game that is free
@@ -445,8 +475,10 @@ class TreeSampler(TaskSampler):
                 if self.config.puct_keep_key and isinstance(info.get(self.config.puct_keep_key), (int, float)):
                     child["keep"] = float(info[self.config.puct_keep_key])
                 deaths = info.get(self.config.death_key) if self.config.death_key else None
-                died = bool(len(deaths) if isinstance(deaths, (list, tuple)) else deaths)
-                if not died:  # a branch that died is neither the node's best branch nor progress of its world
+                if bool(len(deaths) if isinstance(deaths, (list, tuple)) else deaths):
+                    child["died"] = True
+                died = self.config.drop_died and child.get("died", False)
+                if not died:  # drop_died: a branch that died is neither the node's best branch nor progress of its world
                     values.append(child["score"])
                 if self.config.depth_key and isinstance(info.get(self.config.depth_key), (int, float)):
                     child["progress"] = float(info[self.config.depth_key])
