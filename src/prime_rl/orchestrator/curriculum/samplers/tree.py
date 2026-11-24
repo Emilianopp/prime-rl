@@ -130,6 +130,7 @@ class TreeSampler(TaskSampler):
         self.frontier_picks = 0
         self._frontier_base = (0, 0)  # (frontier picks, archive picks) at the last resume, as for the fresh share
         self.attempt_prompts = 0  # expansions whose system prompt carried the earlier tries
+        self.fresh_inflight: dict[str, float] = {}  # puct: new worlds whose first group has not reported -> sent at
 
     # --- tasks out ---------------------------------------------------------------
     def __next__(self) -> vf.Task | None:
@@ -148,13 +149,18 @@ class TreeSampler(TaskSampler):
         self.expansions += 1
         return self._task_for(node)
 
-    def _next_puct(self) -> vf.Task:
+    def _next_puct(self) -> vf.Task | None:
         now = time.time()
         for node_id in [k for k, v in self.puct_inflight.items() if now - v["sent_at"] > self.config.sweep_after_s]:
             del self.puct_inflight[node_id]  # a stale-cancelled group never reports: the node may be picked again
+        for root_id in [k for k, sent_at in self.fresh_inflight.items() if now - sent_at > self.config.sweep_after_s]:
+            del self.fresh_inflight[root_id]
         node, frontier = None, False
         fresh0, expansions0 = self._fresh_base  # a share changed at a resume applies to what follows, not to the whole run
-        if self.fresh_issued - fresh0 >= self.config.fresh_root_share * (self.expansions - expansions0 + 1):
+        due = self.fresh_issued - fresh0 < self.config.fresh_root_share * (self.expansions - expansions0 + 1)
+        # fill_worlds: a place is free and no fresh root is on its way to it
+        room = self.config.fill_worlds and len(self.worlds) + len(self.fresh_inflight) < self.config.max_roots
+        if not due and not room:
             frontier0, picks0 = self._frontier_base
             due = self.frontier_picks - frontier0 < self.config.frontier_share * (self.puct_picks - picks0 + 1)
             node = self._select_frontier() if due else self._select_puct()
@@ -163,8 +169,11 @@ class TreeSampler(TaskSampler):
                 node = self._select_frontier() if due else self._select_puct()
             frontier = due and node is not None
         if node is None:
+            if self.config.fill_worlds and not due and not room and (self.puct_inflight or self.fresh_inflight):
+                return None  # every place is taken and nothing is free: a group in flight will change that
             node = self._new_root()
             self.fresh_issued += 1
+            self.fresh_inflight[node["id"]] = now
         else:
             self.puct_inflight[node["id"]] = {"lineage": list(node.get("lineage", [node["id"]])), "sent_at": now, "root": node["root"]}
             node["x"] = node.get("x", 0) + 1  # the node's own expansions (n also counts its descendants')
@@ -386,6 +395,8 @@ class TreeSampler(TaskSampler):
             return  # not one of ours (a resumed run's stragglers, or another sampler's task)
         root, depth = node["root"], int(node["depth"]) + 1
         puct = self.config.selection == "puct"
+        if int(node["depth"]) == 0:
+            self.fresh_inflight.pop(node["id"], None)
         level = self._new_level() if puct else self.levels.setdefault((root, depth), self._new_level())
         level["observed"] += 1
         inflight = level.setdefault("inflight", [])

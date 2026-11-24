@@ -734,3 +734,22 @@ def test_frontier_share_needs_worlds_and_a_level_key():
         TreeSamplerConfig(selection="puct", frontier_share=0.5)
     with pytest.raises(ValidationError):
         TreeSamplerConfig(selection="puct", puct_scope="archive", level_key="floor", frontier_share=0.5)
+
+
+def test_fill_worlds_starts_a_world_only_when_a_place_is_free(tmp_path):
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=2, world_patience=2, fill_worlds=True)
+    roots = [next(sampler), next(sampler)]
+    assert next(sampler) is None  # both places have a world on its way: wait, do not start a third
+    for root in roots:
+        sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 4.0)])
+    seen = []
+    for _ in range(12):  # nothing improves: a world leaves after 2 expansions without a new best
+        task = next(sampler)
+        node = task.data.info["node"]
+        seen.append(node["depth"])
+        sampler.observe([valued(task, tmp_path, value=0.5 if node["depth"] else 5.0)])
+    assert sampler.worlds_retired >= 2 and len(sampler.worlds) <= 2
+    assert seen.count(0) == sampler.worlds_retired  # one new world per place that came free, none thrown away
+    assert sampler.roots_started == 2 + sampler.worlds_retired
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(selection="puct", fill_worlds=True)  # needs max_roots

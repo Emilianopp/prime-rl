@@ -262,6 +262,13 @@ class TreeSamplerConfig(BaseConfig):
     the early game); the rest are picked from the archive. A new world also starts whenever no
     archived node can be picked."""
 
+    fill_worlds: bool = False
+    """`puct_scope = "world"`: a new world starts exactly when one of the `max_roots` places is free (one fresh
+    root per free place, counted while it is in flight), so every world that is started is kept, and
+    `fresh_root_share` can be 0. While every place is taken and no archived node can be picked, the sampler
+    waits for a group in flight instead of starting a world it would have to throw away. False: new worlds
+    come by `fresh_root_share` and whenever nothing can be picked, kept or not."""
+
     puct_keep_children: int = Field(2, ge=1)
     """`puct`: how many of a node's branches (the best by value) enter the archive."""
 
@@ -329,6 +336,8 @@ class TreeSamplerConfig(BaseConfig):
     def validate_frontier(self):
         if self.frontier_share > 0 and (self.selection != "puct" or self.puct_scope != "world" or not self.level_key):
             raise ValueError('frontier_share needs selection = "puct", puct_scope = "world" and a level_key')
+        if self.fill_worlds and (self.selection != "puct" or self.puct_scope != "world" or self.max_roots is None):
+            raise ValueError('fill_worlds needs selection = "puct", puct_scope = "world" and max_roots')
         if self.level_patience_factor > 1 and not self.level_key:
             raise ValueError("level_patience_factor needs a level_key")
         return self
