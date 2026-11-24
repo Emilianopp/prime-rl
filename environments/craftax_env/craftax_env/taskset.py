@@ -39,6 +39,7 @@ from craftax_env.segments import (
     CONTINUATION_HEADER,
     NOTES_RETRY_REASONS,
     Timeline,
+    attempt_record,
     TurnsLost,
     count_findings,
     NOTES_OPENER,
@@ -411,6 +412,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
     search_depth_weight: float = Field(0.0, ge=0.0)
     """Added to the search value (`puct`): this weight x world.depth_progress (the deepest floor the saved game
     has seen, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
+    attempt_record: bool = False
+    """The segment's info says how the segment went (segments.attempt_record: died where and in what state, or
+    the floor it ended on; what it unlocked), under `attempt`. The tree sampler (`attempt_key = "attempt"`)
+    shows it to the later tries from the same saved game. The agent that played the segment sees none of it."""
     state_any_floor: bool = False
     """`state` (and the search value) count a table / furnace seen on any floor, not only on the player's: going
     down a ladder then keeps the stations' points."""
@@ -1023,7 +1028,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         def aid() -> str | None:
             return exploration_aid(nav, game.floor) if nav is not None and cfg.exploration_aid else None
 
-        first_turn = game.turn
+        first_turn, floor_start, first_death = game.turn, game.floor, None
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
                                     first_turn=first_turn, deaths=[], death_inventory=cfg.death_inventory, previous=False) if segmented else None
         score_before = game.achievement_score
@@ -1248,6 +1253,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             f"(at most {max_actions} per reply, and a run stops at an unknown name)." if dropped else "",
                         ]))
                 died = game.health <= 0
+                if done and died and first_death is None:
+                    r0, c0 = game.position
+                    first_death = {"turn": game.turn, "turns_in": game.turn - first_turn, "floor": game.floor,
+                                   "place": glyph.place(game.floor, game.position),
+                                   **{k: game.snapshot()["vitals"][k] for k in ("food", "drink", "energy")},
+                                   "hostiles": sum(max(abs(r - r0), abs(c - c0)) <= 3 for r, c in game.hostiles(game.floor))}
                 if done and died and not game.out_of_turns and cfg.on_death == "respawn":
                     where = {"turn": game.turn, "floor": game.floor, "pos": list(game.position)}
                     safe_radius = cfg.respawn_safe_radius if cfg.respawn_safe else None
@@ -1509,6 +1520,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "depth_progress": world.depth_progress(game, explored),
                 "events": events[:80], "stations": stations,
                 "floor": game.floor, "position": list(game.position), "actions_hist": dict(actions),
+                "start_floor": floor_start,
+                # the earlier tries from this saved game that the tree sampler put into the system prompt
+                "tries_shown": sum(map(len, node.get("attempts") or ())) + sum((node.get("attempt_tally") or {}).values()),
+                **({"attempt": attempt_record(
+                    floor_start=floor_start, floor_end=game.floor, turns=turns, death=first_death,
+                    deaths=len(deaths) + ended_dead, events=timeline.items,
+                    unlocked=sorted(set(achievements) - set(achievements_before)))} if cfg.attempt_record else {}),
                 "forfeit_kinds": dict(tracker.kinds), "ended_at": time.time(), **judge_inputs,
                 "adherence_digest": adherence.digest() if adherence is not None else None,
                 "parent_plan_score": parent_plan_score,
@@ -1558,7 +1576,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "map_claims", "map_check", "map_claim_counts", "actions_hist", "forfeit_kinds", "adherence_digest",
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
-                    "achievement_score_before", "state_value", "state_parts", "target_progress") if k in info}
+                    "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
+                    "tries_shown") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum())})
             with open(cfg.episode_log, "a") as f:
                 f.write(json.dumps(line) + "\n")

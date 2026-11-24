@@ -106,9 +106,10 @@ def test_save_restore_is_bit_identical():
 
 
 def test_two_segments_chain(tmp_path):
-    task, env = make(tmp_path, segment_turns=6)
+    task, env = make(tmp_path, segment_turns=6, attempt_record=True)
     player = SegmentPlayer()
     first = asyncio.run(env.play_segment(task, player))
+    assert first["attempt"]["outcome"] == "stayed alive on floor 0" and (first["start_floor"], first["tries_shown"]) == (0, 0)
     assert first["continues"] and first["ended_by"] == "segment_turns" and first["depth"] == 1
     assert os.path.exists(first["state_path"])
     assert NOTES_PROTOCOL in player.systems[0]
@@ -125,9 +126,11 @@ def test_two_segments_chain(tmp_path):
     assert trace.metrics["notes_format"] == 1.0 and trace.metrics["continues"] == 1.0
 
     node = {"id": first["node_id"], "parent": first["parent"], "depth": 1, "state_path": first["state_path"],
-            "state_sha256": first["state_sha256"], "summary": first["summary"], "branch": 0}
+            "state_sha256": first["state_sha256"], "summary": first["summary"], "branch": 0,
+            "attempts": [[first["attempt"]]], "attempt_tally": {"died on floor 0": 2}}  # as the tree sampler keeps them
     second_player = SegmentPlayer()
     second = asyncio.run(env.play_segment(child_task(task, node), second_player))
+    assert second["tries_shown"] == 3 and second["attempt"]["line"].startswith("Stayed alive on floor 0, 6 turns played")
     system = second_player.systems[0]
     assert CONTINUATION_HEADER in system and "GAME RECORD" in system and NOTES_PROTOCOL in system
     assert system.index(NOTES_PROTOCOL) < system.index(CONTINUATION_HEADER)  # the protocol stays with the rules
@@ -136,6 +139,7 @@ def test_two_segments_chain(tmp_path):
     assert set(first["achievements"]) <= set(second["achievements"])
     lines = [json.loads(l) for l in open(tmp_path / "episodes.jsonl")]
     assert [l["depth"] for l in lines] == [1, 2] and lines[0]["notes"].startswith("MAP:")
+    assert lines[1]["tries_shown"] == 3 and lines[1]["attempt"] == second["attempt"]
 
 
 def test_notes_retry(tmp_path):
@@ -480,3 +484,21 @@ def test_turn_log_replays_a_lineage(tmp_path):
     logs[1]["turns"][2]["acts"] = [glyph.ACTION_NAMES.index("MOVE_RIGHT")]
     with pytest.raises(turn_log.ReplayMismatch):
         turn_log.replay(logs)
+
+
+def test_attempt_record_says_how_the_segment_went():
+    from craftax_env.segments import attempt_record
+
+    events = [[400, 400, "moved to floor 2 (Dungeon 2), now at F2 (5,5)", 1], [405, 409, "hit a skeleton", 5],
+              [412, 412, "died at F2 (6,7); respawned at F0 (30,30)", 1], [420, 420, "unlocked eat_plant", 1]]
+    death = {"turn": 412, "turns_in": 23, "floor": 2, "place": "F2 (6,7)", "food": 5, "drink": 3, "energy": 7, "hostiles": 2}
+    died = attempt_record(floor_start=2, floor_end=0, turns=60, death=death, deaths=2, events=events, unlocked=["eat_plant"])
+    assert died["outcome"] == "died on floor 2"
+    assert died["line"] == ("Died on floor 2 at F2 (6,7), 23 turns in (food 5, drink 3, energy 7; 2 hostile within 3 tiles). "
+                            "Just before: turn 400: moved to floor 2 (Dungeon 2), now at F2 (5,5); turn 409: hit a skeleton. "
+                            "2 deaths in the segment. New: eat_plant.")
+    alive = dict(turns=80, death=None, deaths=0, events=events, unlocked=[])
+    assert attempt_record(floor_start=1, floor_end=2, **alive)["outcome"] == "went down to floor 2"
+    assert attempt_record(floor_start=2, floor_end=1, **alive)["outcome"] == "came back up to floor 1"
+    assert attempt_record(floor_start=2, floor_end=2, **alive) == {
+        "outcome": "stayed alive on floor 2", "line": "Stayed alive on floor 2, 80 turns played. Nothing new unlocked."}

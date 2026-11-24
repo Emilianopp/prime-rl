@@ -283,6 +283,56 @@ class TreeSamplerConfig(BaseConfig):
     respawn is on floor 0). When no branch kept by value has it as high as the group's highest, the last
     kept place goes to the branch that does (the best by value among them). None: the best by value only."""
 
+    level_key: str | None = None
+    """`puct`: the entry of the env's segment info that says which level a branch's game stands on when the
+    segment ends (craftax-env: `floor`; a respawn is on floor 0). The sampler counts, per level a segment
+    starts on, how many segments were played and how many ended further down or held the level, and
+    `frontier_share` and `level_patience_factor` rank saved games by it. None: every saved game is level 0."""
+
+    frontier_share: float = Field(0.0, ge=0, le=1)
+    """`puct_scope = "world"`: the share of archive picks that go to a world's frontier instead of the PUCT
+    score. The worlds take turns (the one with the fewest frontier picks first); in a world the frontier is
+    its `frontier_width` best saved games on the deepest level it holds, and the one expanded least often is
+    picked. A saved game leaves the frontier after `frontier_cap` expansions (times `level_patience_factor`
+    per level), so a level nothing survives on gives way to the level above. A frontier pick only needs the
+    saved game itself to be free: a relative in flight does not block it. 0: the PUCT score picks every node."""
+
+    frontier_width: int = Field(4, ge=1)
+    """`frontier_share`: saved games of a world's deepest level that share the frontier picks."""
+
+    frontier_cap: int = Field(16, ge=1)
+    """`frontier_share`: expansions of one level-0 saved game after which it is no frontier pick any more."""
+
+    level_patience_factor: float = Field(1.0, ge=1)
+    """How much more patience a level deserves than the one above it: `world_patience` is multiplied by this
+    for every level of the deepest saved game the world holds, and `frontier_cap` for every level of the saved
+    game (2: 16 expansions on level 0, 32 on level 1, 64 on level 2). 1: the same patience everywhere."""
+
+    attempt_key: str | None = None
+    """`puct`: the entry of the env's segment info in which the env says how a segment went, as
+    ``{"outcome": <a few words to count by>, "line": <one line>}`` (craftax-env: `attempt`). The sampler keeps
+    these on the saved game the segment started from, and a later expansion of that saved game reads them in
+    its system prompt, after the notes: the latest expansions line by line, older ones as counts per outcome.
+    None: an expansion starts from the notes alone, whatever happened to the ones before it."""
+
+    attempts_max_chars: int = Field(4096, ge=200)
+    """`attempt_key`: the size of that block of the system prompt (about 4 characters per token)."""
+
+    attempts_header: str = (
+        "EARLIER TRIES FROM THIS SAME POINT (written by the game, not by you). This game has been continued "
+        "from exactly this state before; each line is one try and how it went. Nothing they did has happened "
+        "in your game."
+    )
+    """Introduces that block. A root task's `info["segments"]["attempts_header"]` takes precedence."""
+
+    @model_validator(mode="after")
+    def validate_frontier(self):
+        if self.frontier_share > 0 and (self.selection != "puct" or self.puct_scope != "world" or not self.level_key):
+            raise ValueError('frontier_share needs selection = "puct", puct_scope = "world" and a level_key')
+        if self.level_patience_factor > 1 and not self.level_key:
+            raise ValueError("level_patience_factor needs a level_key")
+        return self
+
     archive_size: int = Field(256, ge=1)
     """`puct`: nodes kept, the best by value; the saved games of the others are deleted."""
 

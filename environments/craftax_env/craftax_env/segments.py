@@ -424,6 +424,27 @@ class Timeline:
         return [f"turn {a}: {t}" if n == 1 else f"turns {a}-{b}: {t} (x{n})" for a, b, t, n in self.items]
 
 
+def attempt_record(*, floor_start: int, floor_end: int, turns: int, death: dict | None, deaths: int,
+                   events: list[list], unlocked: list[str]) -> dict[str, str]:
+    """How one segment went, for the tries that start from the same saved game later (`attempt_record`):
+    ``outcome`` is what they are counted by, ``line`` what one of them reads. `death` is the first death
+    (``turn``, ``turns_in``, ``place``, ``floor``, the vitals and the hostiles near it), `events` the
+    timeline's items."""
+    if death:
+        outcome = f"died on floor {death['floor']}"
+        line = (f"Died on floor {death['floor']} at {death['place']}, {death['turns_in']} turns in (food {death['food']}, "
+                f"drink {death['drink']}, energy {death['energy']}; {death['hostiles']} hostile within 3 tiles)")
+        before = [f"turn {last}: {text}" for _, last, text, _ in events if last <= death["turn"] and not text.startswith("died at")][-3:]
+        line += f". Just before: {'; '.join(before)}" if before else ""
+        line += f". {deaths} deaths in the segment" if deaths > 1 else ""
+    else:
+        outcome = (f"went down to floor {floor_end}" if floor_end > floor_start else
+                   f"came back up to floor {floor_end}" if floor_end < floor_start else f"stayed alive on floor {floor_end}")
+        line = f"{outcome[0].upper()}{outcome[1:]}, {turns} turns played"
+    line += f". New: {', '.join(unlocked[:6])}" if unlocked else ". Nothing new unlocked"
+    return {"outcome": outcome, "line": line[:500] + "."}
+
+
 NOTES_HEADER = "YOUR NOTES FROM THE PREVIOUS SEGMENT:"
 NOTES_FRAME = ("(Places written (row,col) in these notes are cells of the [Grid] of your first observation "
                "in this segment, where you are the arrow at (4,5); they shift as soon as you move.)")

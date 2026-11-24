@@ -617,3 +617,120 @@ def test_puct_q_floor_keeps_a_node_at_its_own_value_and_still_counts_the_visit(t
     first = next(sampler)
     sampler.observe([valued(first, tmp_path, value=v) for v in (1.0, 0.5)])
     assert next(sampler).data.info["node"]["score"] == 4.8
+
+
+def floored(task: vf.Task, tmp_path, value: float, floor: int, attempt: dict | None = None) -> vf.Episode:
+    episode = valued(task, tmp_path, value=value)
+    episode.traces[0].info["crafter"]["floor"] = floor
+    if attempt:
+        episode.traces[0].info["crafter"]["attempt"] = attempt
+    return episode
+
+
+def test_frontier_share_picks_the_deepest_saved_game_until_its_cap(tmp_path):
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=100, level_key="floor",
+                            frontier_share=1.0, frontier_cap=2, frontier_width=1)
+    root = next(sampler)
+    sampler.observe([floored(root, tmp_path, 5.0, 0), floored(root, tmp_path, 3.0, 1)])
+    picks = []
+    for _ in range(3):  # every branch dies and is back on floor 0, worth less than the game it started from
+        task = next(sampler)
+        node = task.data.info["node"]
+        picks.append((node["score"], node["level"]))
+        sampler.observe([floored(task, tmp_path, node["score"] - 2.0 - i, 0) for i in range(2)])
+    # the floor-1 game twice although the floor-0 game is worth more, then its cap gives way to the level above
+    assert picks == [(3.0, 1.0), (3.0, 1.0), (5.0, 0.0)]
+    metrics = sampler.metrics()
+    assert metrics["frontier_picks"] == 3 and metrics["frontier_pick_share"] == 1.0
+    assert (metrics["start_level0_segments"], metrics["start_level1_segments"]) == (4, 4)  # the root's two and the 5.0 game's two
+    assert (metrics["start_level0_deeper"], metrics["start_level1_held"], metrics["start_level0_held"]) == (1, 0, 4)
+    assert metrics["deep_start_share"] == 0.5 and metrics["archive_level1"] == 1
+    # twice the patience per level: the floor-1 game gets 4 expansions
+    doubled = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=100, level_key="floor",
+                            frontier_share=1.0, frontier_cap=2, frontier_width=1, level_patience_factor=2.0)
+    root = next(doubled)
+    doubled.observe([floored(root, tmp_path, 5.0, 0), floored(root, tmp_path, 3.0, 1)])
+    levels = []
+    for _ in range(5):
+        task = next(doubled)
+        levels.append(task.data.info["node"]["level"])
+        doubled.observe([floored(task, tmp_path, 0.5, 0)])
+    assert levels == [1.0, 1.0, 1.0, 1.0, 0.0]
+
+
+def test_frontier_picks_take_turns_over_the_worlds_and_share_the_picks_with_puct(tmp_path):
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=2, world_patience=100, level_key="floor",
+                            frontier_share=0.5, puct_c=0.0)
+    roots = [next(sampler), next(sampler)]  # nothing to pick yet: two new worlds
+    for root, floor in zip(roots, (2, 0)):
+        sampler.observe([floored(root, tmp_path, 9.0, 0), floored(root, tmp_path, 1.0, floor)])
+    worlds, frontier = [], []
+    for _ in range(8):
+        before = sampler.frontier_picks
+        task = next(sampler)
+        node = task.data.info["node"]
+        if sampler.frontier_picks > before:
+            worlds.append(node["root"])
+            frontier.append(node["level"])
+        sampler.observe([floored(task, tmp_path, 0.5, 0)])
+    assert len(worlds) == 4 and worlds[0] != worlds[1] and worlds[:2] == worlds[2:]  # half the picks, a world at a time
+    assert sorted(frontier[:2]) == [0.0, 2.0]  # each world's own deepest game, not the deepest game of all worlds
+    # the state survives a checkpoint
+    resumed = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=2, world_patience=100, level_key="floor", frontier_share=0.5)
+    resumed.load_state_dict(sampler.state_dict())
+    assert resumed.frontier_picks == 4 and resumed.by_level == sampler.by_level
+    assert {w["f"] for w in resumed.worlds.values()} == {2}
+
+
+def test_level_patience_factor_keeps_a_deep_world_longer(tmp_path):
+    def stale_expansions_survived(factor: float) -> int:
+        sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=2, level_key="floor",
+                                level_patience_factor=factor)
+        root = next(sampler)
+        sampler.observe([floored(root, tmp_path, 5.0, 2), floored(root, tmp_path, 4.0, 0)])
+        for done in range(1, 20):
+            task = next(sampler)
+            sampler.observe([floored(task, tmp_path, 0.5, 0)])
+            if sampler.worlds_retired:
+                return done
+        return 20
+
+    assert stale_expansions_survived(1.0) == 2
+    assert stale_expansions_survived(2.0) == 8  # the world holds a game on level 2: 2 * 2 ** 2
+
+
+def test_attempts_of_a_saved_game_are_shown_to_its_next_expansion(tmp_path):
+    died = {"outcome": "died on floor 2", "line": "died on floor 2 after 12 turns at F2 (3,4)"}
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True, attempt_key="attempt")
+    root = next(sampler)
+    sampler.observe([valued(root, tmp_path, value=v) for v in (5.0, 3.0)])
+    first = next(sampler)
+    assert "EARLIER TRIES" not in first.data.system_prompt
+    sampler.observe([floored(first, tmp_path, 1.0, 0, died), floored(first, tmp_path, 0.5, 0, {"outcome": "stayed on floor 2", "line": "alive after 80 turns"})])
+    again = next(sampler)
+    assert again.data.info["node"]["id"] == first.data.info["node"]["id"]
+    prompt = again.data.system_prompt
+    assert prompt.index("notes 0.0") < prompt.index("EARLIER TRIES")
+    assert "2 tries so far: 1 died on floor 2; 1 stayed on floor 2." in prompt
+    assert "- died on floor 2 after 12 turns at F2 (3,4)" in prompt and "- alive after 80 turns" in prompt
+    assert sampler.metrics()["attempt_prompts"] == 1
+    # the lines of the last three expansions stay, older ones are counts; a small budget shows counts only
+    node = sampler.archive[first.data.info["node"]["id"]]
+    for _ in range(4):
+        sampler._keep_attempts(node["id"], [died] * 2)
+    assert len(node["attempts"]) == 3 and node["attempt_tally"] == {"died on floor 2": 3, "stayed on floor 2": 1}
+    text = sampler._attempts_text(node, "HEADER")
+    assert "10 tries so far: 9 died on floor 2; 1 stayed on floor 2." in text and text.count("\n- ") == 6
+    tight = puct_sampler(tmp_path, attempt_key="attempt", attempts_max_chars=200)
+    assert tight._attempts_text(node, "HEADER").count("\n- ") < 6
+    # a resumed run still has them
+    resumed = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True, attempt_key="attempt")
+    resumed.load_state_dict(sampler.state_dict())
+    assert "10 tries so far" in resumed._attempts_text(resumed.archive[node["id"]], "HEADER")
+
+
+def test_frontier_share_needs_worlds_and_a_level_key():
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(selection="puct", frontier_share=0.5)
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(selection="puct", puct_scope="archive", level_key="floor", frontier_share=0.5)
