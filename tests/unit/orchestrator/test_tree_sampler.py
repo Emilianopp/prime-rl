@@ -753,3 +753,27 @@ def test_fill_worlds_starts_a_world_only_when_a_place_is_free(tmp_path):
     assert sampler.roots_started == 2 + sampler.worlds_retired
     with pytest.raises(ValidationError):
         TreeSamplerConfig(selection="puct", fill_worlds=True)  # needs max_roots
+
+
+def test_death_key_keeps_the_game_before_a_death_and_tries_it_again(tmp_path):
+    def played(task, value, floor, deaths):
+        episode = floored(task, tmp_path, value, floor)
+        episode.traces[0].info["crafter"]["deaths"] = [{"turn": 5}] * deaths
+        return episode
+
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, level_key="floor",
+                            death_key="deaths", frontier_share=1.0, fill_worlds=True)
+    dead_root = next(sampler)
+    sampler.observe([played(dead_root, 9.0, 0, 1), played(dead_root, 8.0, 0, 2)])
+    assert not sampler.worlds and not sampler.archive  # every first branch died: the world is not kept, its place is free
+    root = next(sampler)
+    assert root.data.info["node"]["depth"] == 0
+    sampler.observe([played(root, 5.0, 1, 0), played(root, 9.0, 0, 1)])  # the 9.0 branch unlocked more, then died
+    assert [n["score"] for n in sampler.archive.values()] == [5.0] and sampler.worlds[root.data.info["node"]["root"]]["best"] == 5.0
+    first = next(sampler)
+    group = [played(first, 7.0, 0, 1), played(first, 6.5, 0, 1)]  # both died below: worth more on paper, not kept
+    sampler.observe(group)
+    assert len(sampler.archive) == 1 and not any(os.path.exists(state_of(e)) for e in group)
+    assert sampler.worlds[first.data.info["node"]["root"]]["stale"] == 1  # a death is no progress
+    assert next(sampler).data.info["node"]["id"] == first.data.info["node"]["id"]  # the game before the deaths again
+    assert sampler.metrics()["died_branches"] == 5

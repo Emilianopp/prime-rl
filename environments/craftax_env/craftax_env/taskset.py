@@ -410,8 +410,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
     any of them needs, the notes' first subgoal may be any of them, and the plan check's path, the judges' next
     step and the search value read the same three."""
     search_depth_weight: float = Field(0.0, ge=0.0)
-    """Added to the search value (`puct`): this weight x world.depth_progress (the deepest floor the saved game
-    has seen, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
+    """Added to the search value (`puct`): this weight x world.standing_depth (the floor the saved game stands
+    on, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
     attempt_record: bool = False
     """The segment's info says how the segment went (segments.attempt_record: died where and in what state, or
     the floor it ended on; what it unlocked), under `attempt`. The tree sampler (`attempt_key = "attempt"`)

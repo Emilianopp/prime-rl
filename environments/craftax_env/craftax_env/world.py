@@ -335,6 +335,17 @@ def depth_progress(game: Any, explored: np.ndarray) -> float:
     return deepest + min(killed, need) / (need + 1)
 
 
+def standing_depth(game: Any) -> float:
+    """How far down the game stands now: the floor it is on, plus under one for the kills toward that
+    floor's ladder. A game that died and came back on floor 0 has none, whatever it had seen
+    (`depth_progress` keeps the deepest floor seen)."""
+    import craftax.craftax.constants as C
+
+    floor, need = int(game.floor), int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
+    killed = int(np.asarray(game.state.monsters_killed[floor])) if floor >= 1 else 0
+    return floor + min(killed, need) / (need + 1)
+
+
 # --- the MAP claims -------------------------------------------------------------------
 
 
@@ -596,12 +607,13 @@ def search_value(game: Any, explored: np.ndarray, achievement_score: float, any_
     """What a tree search ranks saved games by (the sampler's `value_key`): the lineage's achievement
     points, plus `state_value` (tools and stations: a death under drop_all loses them), plus under one
     point for how close the next ladder step is (1 / (1 + requirement_units); the closest open goal with
-    `game.goal_lanes`) and a health tie-break; plus `depth_weight` x `depth_progress`."""
+    `game.goal_lanes`) and a health tie-break; plus `depth_weight` x `standing_depth` (the floor the game
+    is on now: a branch that died down there and respawned on floor 0 keeps no depth points)."""
     points, _ = state_value(game, explored, any_floor)
     heads = open_goals(game, explored) if game.goal_lanes else critical_path(game, explored, 1)[0][-1:]
     near = max(1.0 / (1 + requirement_units(game, explored, h)) for h in heads) if heads else 1.0
     return (float(achievement_score) + points + 0.9 * near + 0.01 * max(0, int(game.health))
-            + depth_weight * depth_progress(game, explored))
+            + depth_weight * standing_depth(game))
 
 
 _COMPASS = {(-1, 0): "north", (1, 0): "south", (0, 1): "east", (0, -1): "west",

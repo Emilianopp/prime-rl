@@ -130,6 +130,7 @@ class TreeSampler(TaskSampler):
         self.frontier_picks = 0
         self._frontier_base = (0, 0)  # (frontier picks, archive picks) at the last resume, as for the fresh share
         self.attempt_prompts = 0  # expansions whose system prompt carried the earlier tries
+        self.died_branches = 0  # death_key: branches not archived because they died in their segment
         self.fresh_inflight: dict[str, float] = {}  # puct: new worlds whose first group has not reported -> sent at
 
     # --- tasks out ---------------------------------------------------------------
@@ -438,10 +439,14 @@ class TreeSampler(TaskSampler):
                 }
                 if self.config.puct_keep_key and isinstance(info.get(self.config.puct_keep_key), (int, float)):
                     child["keep"] = float(info[self.config.puct_keep_key])
-                values.append(child["score"])
+                deaths = info.get(self.config.death_key) if self.config.death_key else None
+                died = bool(len(deaths) if isinstance(deaths, (list, tuple)) else deaths)
+                if not died:  # a branch that died is neither the node's best branch nor progress of its world
+                    values.append(child["score"])
                 if self.config.depth_key and isinstance(info.get(self.config.depth_key), (int, float)):
-                    depths.append(float(info[self.config.depth_key]))
-                    child["progress"] = depths[-1]
+                    child["progress"] = float(info[self.config.depth_key])
+                    if not died:
+                        depths.append(child["progress"])
                 if self.config.level_key:
                     if isinstance(info.get(self.config.level_key), (int, float)):
                         child["level"] = float(info[self.config.level_key])
@@ -458,6 +463,9 @@ class TreeSampler(TaskSampler):
                     get_logger().info(f"TreeSampler: final goal reached at depth {depth} by node {child['id']} (root {root})")
                     if not puct:
                         self.finished_roots.add(root)
+                    self._delete_state(child)
+                elif died:
+                    self.died_branches += 1
                     self._delete_state(child)
                 elif episode.ok and getattr(trace, "ok", True) and info.get("continues") and info.get("state_path") and depth < self._cap(node):
                     level["candidates"].append(child)
@@ -539,7 +547,8 @@ class TreeSampler(TaskSampler):
         a branch further down than any of the world's so far is progress too."""
         root, world = node["root"], self.worlds.get(node["root"])
         if node["depth"] == 0 and world is None:
-            if self.config.max_roots is None or len(self.worlds) < self.config.max_roots:
+            # a world with no saved game (death_key: every first branch died) could never be expanded or retired
+            if branches and (self.config.max_roots is None or len(self.worlds) < self.config.max_roots):
                 # a new world starts level with the least expanded one, so it does not take every pick to catch up
                 world = self.worlds[root] = {"n": min((w["n"] for w in self.worlds.values()), default=0), "best": max(values, default=0.0), "stale": 0,
                                                "deepest": max(depths, default=0.0),
@@ -641,7 +650,7 @@ class TreeSampler(TaskSampler):
                      "worlds": self.worlds, "worlds_retired": self.worlds_retired,
                      "picks": [self.puct_picks, self.backtracks, self.backtrack_layers],
                      "retries": [self.lost_expansions, self.retry_picks, self.kept_by_key],
-                     "frontier": [self.frontier_picks, self.attempt_prompts], "by_level": self.by_level},
+                     "frontier": [self.frontier_picks, self.attempt_prompts, self.died_branches], "by_level": self.by_level},
         }
 
     def _root_index(self, root_id: str) -> int:
@@ -689,7 +698,7 @@ class TreeSampler(TaskSampler):
         self.puct_picks, self.backtracks, self.backtrack_layers = (int(x) for x in puct.get("picks", (0, 0, 0)))
         self.lost_expansions, self.retry_picks, self.kept_by_key = (int(x) for x in puct.get("retries", (0, 0, 0)))
         self._fresh_base = (self.fresh_issued, self.expansions)
-        self.frontier_picks, self.attempt_prompts = (int(x) for x in puct.get("frontier", (0, 0)))
+        self.frontier_picks, self.attempt_prompts, self.died_branches = (int(x) for x in (*puct.get("frontier", ()), 0, 0, 0)[:3])
         self.by_level = [list(row) for row in puct.get("by_level") or self.by_level]
         self._frontier_base = (self.frontier_picks, self.puct_picks)
 
@@ -722,6 +731,7 @@ class TreeSampler(TaskSampler):
                 # since the last resume, as the share is kept: a fork of a run without frontier picks starts at its own share
                 "frontier_pick_share": (self.frontier_picks - self._frontier_base[0]) / max(1, self.puct_picks - self._frontier_base[1]),
                 "attempt_prompts": float(self.attempt_prompts),
+                "died_branches": float(self.died_branches),
             }
             if self.config.level_key:
                 # where segments start (the level of the saved game they continue; a new world is level 0) and how they end

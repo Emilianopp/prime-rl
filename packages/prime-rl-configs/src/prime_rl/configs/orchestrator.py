@@ -296,6 +296,12 @@ class TreeSamplerConfig(BaseConfig):
     starts on, how many segments were played and how many ended further down or held the level, and
     `frontier_share` and `level_patience_factor` rank saved games by it. None: every saved game is level 0."""
 
+    death_key: str | None = None
+    """`puct`: the entry of the env's segment info that lists or counts the deaths of the segment (craftax-env:
+    `deaths`). A branch that died is not archived and is no progress for its world, whatever its value: the
+    saved game it started from stays and is the one to try again. A new world whose first branches all died
+    is not kept. None: a branch that died and respawned is a saved game like any other."""
+
     frontier_share: float = Field(0.0, ge=0, le=1)
     """`puct_scope = "world"`: the share of archive picks that go to a world's frontier instead of the PUCT
     score. The worlds take turns (the one with the fewest frontier picks first); in a world the frontier is
