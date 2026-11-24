@@ -125,6 +125,40 @@ closed and no need the log shows (low vitals, a missing tool or station) is 1, a
 repeat work that can unlock nothing new while the way down is known.
 - waste: fights, and searches of ground the agent had not seen, are not waste."""
 
+LESSON_PROMPT = """\
+You are coaching a language-model agent that plays Craftax in segments. {n} tries of one segment all started \
+from the same saved game: the same place, inventory and world, with the same plan in their context. That saved \
+game will be played again from exactly that state, and the next tries will read what you write before their \
+first turn. Write the lesson that gives them the best chance to do better than these tries did.
+
+{guide}
+
+== Where every try started ==
+{record_before}
+
+== The plan every try was given (the agent wrote it at the end of the previous segment) ==
+PLAN:
+{plan}
+SURVIVAL:
+{survival}
+
+== Places the game gave every try ==
+{places}
+{depth_start}
+== The lesson these tries were given (written after earlier tries from this same state) ==
+{previous}
+
+== What each try did ==
+{branches}
+
+Write the lesson now, in plain text, at most 220 words, in exactly these three parts:
+WHAT WENT WRONG: what killed or stalled the tries, as the logs show it (where, at which turn, with what health, \
+food and drink, against what). If the tries were given a lesson, say whether following it helped.
+WHAT WORKED: what the best try did that the others did not, or "nothing yet".
+DO THIS: 3 to 6 numbered steps for the first turns from the starting state, each one something the agent can do \
+from there, with places written as above. Put first what keeps the agent alive.
+Use only what the logs and the records show; do not invent game rules. Address the agent as "you"."""
+
 DEATH_NOTE = {"drop_all": "inventory lost", "drop_materials": "materials lost (tools and armour kept)",
               "keep": "inventory kept"}
 """What a respawned death took, as the turn log says it (env.death_inventory)."""
@@ -192,6 +226,52 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
         return GroupTrajectoryVerdict.model_validate_json(found.group(0) if found else response.text)
 
 
+class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
+    """Not a grader: after the grades of a sibling group, one call that writes the lesson the next tries from
+    the same saved game read (`env.lesson`). It sees what the trajectory judge sees, how each try ended
+    (`attempt`), and the lesson these tries were given."""
+
+    prompt = LESSON_PROMPT
+
+    def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
+        blocks = []
+        for label, info in zip(LABELS, infos):
+            t = info["trajectory"]
+            events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
+            block = TRAJECTORY_BRANCH_BLOCK.format(
+                label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
+                events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
+                lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
+                status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
+                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "")
+            ended = (info.get("attempt") or {}).get("line")
+            blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
+        shared = infos[0]["trajectory"]
+        depth = shared.get("depth")
+        return super().build_messages(
+            n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
+            plan=shared["plan"], survival=shared["survival"], places=shared["places"],
+            depth_start=DEPTH_START.format(depth=depth) if depth else "",
+            previous=infos[0].get("lesson_before") or "(none: these were the first tries from this state)",
+            branches="\n\n".join(blocks))
+
+
+async def write_lesson(writer: CraftaxLessonWriter, infos: list[dict[str, Any]], *, gate: asyncio.Semaphore | None,
+                       price: tuple[float, float, float] | None, costs: list | None, max_chars: int) -> str | None:
+    """The lesson for the next tries from the saved game these branches started from; None when the call fails
+    (the branches keep their grades)."""
+    try:
+        async with gate or _null():
+            response = await writer.complete(writer.build_messages(infos=infos), parse=lambda r: r.text.strip())
+    except Exception as exc:  # the grades are in: never lose them to this call
+        logger.warning("lesson call failed (%s)", exc)
+        return None
+    if costs is not None:
+        costs.append(usage_cost(getattr(response, "usage", None), writer.config.model, price,
+                                backend=getattr(writer.config, "backend", "openai")))
+    return (response.parsed or "")[:max_chars] or None
+
+
 async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict[str, Any]], *,
                                  gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None,
                                  costs: list | None) -> list[dict[str, Any]]:
@@ -241,19 +321,27 @@ async def judge_trajectory_group(
     gate: asyncio.Semaphore | None,
     episode_log: str | None,
     price: tuple[float, float, float] | None = None,
+    lesson: CraftaxLessonWriter | None = None,
+    lesson_max_chars: int = 1600,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
-    one comparative call; no term when no sibling arrived or the call failed."""
+    one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
+    an archived saved game (not of a new world) also get the lesson written from them, the same for all."""
     info = trace.info.get("craftax") or {}
     key, member = str(info.get("group_key") or info.get("parent")), str(info.get("node_id"))
 
     async def call(infos):
         costs: list = []
         out, call_s, err = await group_trajectory_verdicts(judge, infos, gate=gate, price=price, costs=costs)
-        return out, call_s, err, (costs[0] if costs else None)
+        if out is not None and lesson is not None and int(infos[0].get("depth") or 0) > 1:
+            text = await write_lesson(lesson, infos, gate=gate, price=price, costs=costs, max_chars=lesson_max_chars)
+            if text:
+                out = [{**verdict, "lesson": text} for verdict in out]
+        cost = {k: sum(c.get(k, 0.0) for c in costs) for k in costs[0]} if costs else None  # both calls
+        return out, call_s, err, cost
 
     payload = {k: info.get(k) for k in ("node_id", "trajectory", "record_before", "turns", "events", "turns_lost",
-                                        "turns_lost_total", "adherence_digest")}
+                                        "turns_lost_total", "adherence_digest", "depth", "attempt", "lesson_before")}
     verdict, timing = await rendezvous.meet(key, member, payload, call)
     cost = timing.pop("_cost", None) or usage_cost(None, judge.config.model)
     if verdict is None:
@@ -283,11 +371,14 @@ def apply_trajectory(
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
     })
     info["trajectory_judge"] = {**verdict, **timing, **(cost or {})}
+    if verdict.get("lesson"):
+        info["lesson"] = verdict["lesson"]  # what the tree sampler keeps on the saved game this branch started from
     trace.info["craftax"] = info
     if episode_log:
         _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
                            "depth": info.get("depth"), "seed": info.get("seed"), "trajectory_score": score,
                            **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, "judge_failed": False,
+                           **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            "at": time.time(), **timing, **(cost or {})})
     return score
 

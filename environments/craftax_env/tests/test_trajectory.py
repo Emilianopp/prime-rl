@@ -78,3 +78,55 @@ def test_failed_trajectory_call_leaves_no_term(tmp_path, monkeypatch):
     assert "- collect_wood (DO facing a tree)" in prompt and "- enter_dungeon (go down): stand on this floor's down-ladder" in prompt
     assert all(t.info["craftax"]["depth_progress"] == 0.0 for t in played)
     assert all("trajectory" not in t.rewards and t.metrics["trajectory_failed"] == 1.0 for t in played)
+
+
+def test_lesson_is_written_once_per_group_of_a_saved_game_and_reaches_every_branch(tmp_path, monkeypatch):
+    from crafter_env.judge import GroupRendezvous
+
+    from craftax_env.trajectory import CraftaxLessonWriter, judge_trajectory_group
+
+    _stub(monkeypatch)
+    asked = []
+
+    async def write(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        asked.append(messages)
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=" WHAT WENT WRONG: thirst.\nDO THIS: 1. drink at F0 (3,4) ")), usage=None)
+
+    monkeypatch.setattr(CraftaxLessonWriter, "complete", write)
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards = {"craftax": info}, {}
+
+        def record_reward(self, name, score, weight):
+            self.rewards[name] = score
+
+        def record_metrics(self, metrics):
+            pass
+
+    def group(parent, depth):
+        shared = {"turn_log": "t0 F0 (1,1) h9 | MOVE_LEFT: moved", "record_end": "GAME RECORD end", "plan": "1. goal: collect_wood",
+                  "survival": "1. drink", "places": "KNOWN PLACES", "next_step": "collect_wood"}
+        return [Trace({"node_id": f"{parent}-{i}", "parent": parent, "group_key": parent, "depth": depth, "trajectory": dict(shared),
+                       "record_before": "GAME RECORD start", "turns": 3, "lesson_before": "DO THIS: 1. sleep",
+                       "attempt": {"outcome": "died on floor 1", "line": f"Died on floor 1, try {i}."}}) for i in range(3)]
+
+    config = CrafterJudgeConfig(model="stub")
+    rendezvous = GroupRendezvous(str(tmp_path / "groups"), size=3, timeout_s=30, poll_s=0.05)
+
+    async def judge(traces):
+        await asyncio.gather(*(judge_trajectory_group(
+            rendezvous, CraftaxTrajectoryJudge(config), t, weight=1.0, gate=None, episode_log=str(tmp_path / "log.jsonl"),
+            lesson=CraftaxLessonWriter(config)) for t in traces))
+        return traces
+
+    saved = asyncio.run(judge(group("save", 2)))
+    assert len(asked) == 1 and all(t.info["craftax"]["lesson"] == "WHAT WENT WRONG: thirst.\nDO THIS: 1. drink at F0 (3,4)" for t in saved)
+    assert all("trajectory" in t.rewards for t in saved)
+    prompt = asked[0]
+    assert "3 tries of one segment" in prompt and "== Try C ==" in prompt and "== Branch" not in prompt
+    assert "-- how it ended --\nDied on floor 1, try 2." in prompt and "DO THIS: 1. sleep" in prompt and "{" not in prompt
+    rows = [json.loads(l) for l in open(tmp_path / "log.jsonl")]
+    assert sum("lesson" in r for r in rows) == 1  # logged once per group
+    fresh = asyncio.run(judge(group("root", 1)))  # a new world's first branches: no saved game to keep a lesson on
+    assert len(asked) == 1 and not any("lesson" in t.info["craftax"] for t in fresh)

@@ -93,6 +93,7 @@ from craftax_env.judge import (
     code_only_verdict,
 )
 from craftax_env.trajectory import (
+    CraftaxLessonWriter,
     CraftaxTrajectoryJudge,
     apply_trajectory,
     group_trajectory_verdicts,
@@ -412,6 +413,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     search_depth_weight: float = Field(0.0, ge=0.0)
     """Added to the search value (`puct`): this weight x world.standing_depth (the floor the saved game stands
     on, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
+    lesson: bool = False
+    """After a sibling group's trajectory grades, one more call of the judge model writes a lesson for the next
+    tries from the same saved game (trajectory.LESSON_PROMPT: what went wrong, what worked, what to do), under
+    `lesson` in the segment info. The tree sampler (`lesson_key = "lesson"`) keeps it on that saved game and its
+    next expansion reads it after the notes. Needs `trajectory_weight` > 0. The agent that played the segment
+    sees none of it, and nothing is trained on the lesson's text."""
+    lesson_max_chars: int = Field(1600, ge=100)
     attempt_record: bool = False
     """The segment's info says how the segment went (segments.attempt_record: died where and in what state, or
     the floor it ended on; what it unlocked), under `attempt`. The tree sampler (`attempt_key = "attempt"`)
@@ -690,7 +698,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
-                                     price=cfg.judge_price)
+                                     price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
+                                     lesson_max_chars=cfg.lesson_max_chars)
 
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
@@ -1521,12 +1530,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "events": events[:80], "stations": stations,
                 "floor": game.floor, "position": list(game.position), "actions_hist": dict(actions),
                 "start_floor": floor_start,
+                "lesson_before": node.get("lesson"),  # the lesson of the earlier tries, in this branch's system prompt
                 # the earlier tries from this saved game that the tree sampler put into the system prompt
                 "tries_shown": sum(map(len, node.get("attempts") or ())) + sum((node.get("attempt_tally") or {}).values()),
                 **({"attempt": attempt_record(
                     floor_start=floor_start, floor_end=game.floor, turns=turns, death=first_death,
                     deaths=len(deaths) + ended_dead, events=timeline.items,
-                    unlocked=sorted(set(achievements) - set(achievements_before)))} if cfg.attempt_record else {}),
+                    unlocked=sorted(set(achievements) - set(achievements_before)))} if cfg.attempt_record or cfg.lesson else {}),
                 "forfeit_kinds": dict(tracker.kinds), "ended_at": time.time(), **judge_inputs,
                 "adherence_digest": adherence.digest() if adherence is not None else None,
                 "parent_plan_score": parent_plan_score,
@@ -1577,7 +1587,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
-                    "tries_shown") if k in info}
+                    "tries_shown", "lesson_before") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum())})
             with open(cfg.episode_log, "a") as f:
                 f.write(json.dumps(line) + "\n")

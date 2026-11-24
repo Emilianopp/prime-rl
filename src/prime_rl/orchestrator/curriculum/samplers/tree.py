@@ -130,6 +130,7 @@ class TreeSampler(TaskSampler):
         self.frontier_picks = 0
         self._frontier_base = (0, 0)  # (frontier picks, archive picks) at the last resume, as for the fresh share
         self.attempt_prompts = 0  # expansions whose system prompt carried the earlier tries
+        self.lesson_prompts, self.lessons_kept = 0, 0  # lesson_key: expansions that read a lesson, lessons stored
         self.died_branches = 0  # death_key: branches not archived because they died in their segment
         self.fresh_inflight: dict[str, float] = {}  # puct: new worlds whose first group has not reported -> sent at
 
@@ -344,6 +345,9 @@ class TreeSampler(TaskSampler):
             notes = (node.get("summary") or "").strip() or seg.get("empty_summary") or "(no notes were written)"
             header = seg.get("continuation_header") or self.config.summary_header
             update["system_prompt"] = f"{base}\n\n{header}\n\n{notes}"
+            if self.config.lesson_key and node.get("lesson"):
+                update["system_prompt"] += f"\n\n{seg.get('lesson_header') or self.config.lesson_header}\n{node['lesson']}"
+                self.lesson_prompts += 1
             tries = self._attempts_text(node, seg.get("attempts_header") or self.config.attempts_header)
             if tries:
                 update["system_prompt"] += f"\n\n{tries}"
@@ -409,6 +413,7 @@ class TreeSampler(TaskSampler):
         values: list[float] = []
         depths: list[float] = []
         attempts: list[dict[str, str]] = []
+        lesson = None
         start_level, by_level = self._level(node), self.by_level[self._bucket(node)]
         key = _segments_info(_data_info(group[0].task.data)).get("info_key") or self.config.info_key
         if not any(isinstance(trace.info.get(key), dict) for episode in group for trace in episode.traces):
@@ -453,6 +458,8 @@ class TreeSampler(TaskSampler):
                     by_level[1] += 1
                     by_level[2] += self._level(child) > start_level
                     by_level[3] += bool(episode.ok and getattr(trace, "ok", True) and info.get("continues")) and self._level(child) >= start_level
+                if self.config.lesson_key and isinstance(info.get(self.config.lesson_key), str):
+                    lesson = info[self.config.lesson_key].strip() or lesson
                 attempt = info.get(self.config.attempt_key) if self.config.attempt_key else None
                 if isinstance(attempt, dict) and attempt.get("line"):
                     attempts.append({"outcome": str(attempt.get("outcome") or "ended some other way"), "line": str(attempt["line"])})
@@ -474,6 +481,9 @@ class TreeSampler(TaskSampler):
         if puct:
             self._archive_branches(node, level["candidates"], values, depths)
             self._keep_attempts(node["id"], attempts)
+            if lesson and node["id"] in self.archive:  # the latest lesson replaces the one its tries were given
+                self.archive[node["id"]]["lesson"] = lesson
+                self.lessons_kept += 1
         else:
             self._delete_state(node)  # every branch restored it; the beam never comes back
         if puct:
@@ -650,7 +660,8 @@ class TreeSampler(TaskSampler):
                      "worlds": self.worlds, "worlds_retired": self.worlds_retired,
                      "picks": [self.puct_picks, self.backtracks, self.backtrack_layers],
                      "retries": [self.lost_expansions, self.retry_picks, self.kept_by_key],
-                     "frontier": [self.frontier_picks, self.attempt_prompts, self.died_branches], "by_level": self.by_level},
+                     "frontier": [self.frontier_picks, self.attempt_prompts, self.died_branches, self.lesson_prompts, self.lessons_kept],
+                     "by_level": self.by_level},
         }
 
     def _root_index(self, root_id: str) -> int:
@@ -698,7 +709,8 @@ class TreeSampler(TaskSampler):
         self.puct_picks, self.backtracks, self.backtrack_layers = (int(x) for x in puct.get("picks", (0, 0, 0)))
         self.lost_expansions, self.retry_picks, self.kept_by_key = (int(x) for x in puct.get("retries", (0, 0, 0)))
         self._fresh_base = (self.fresh_issued, self.expansions)
-        self.frontier_picks, self.attempt_prompts, self.died_branches = (int(x) for x in (*puct.get("frontier", ()), 0, 0, 0)[:3])
+        counts = (*puct.get("frontier", ()), 0, 0, 0, 0, 0)[:5]
+        self.frontier_picks, self.attempt_prompts, self.died_branches, self.lesson_prompts, self.lessons_kept = (int(x) for x in counts)
         self.by_level = [list(row) for row in puct.get("by_level") or self.by_level]
         self._frontier_base = (self.frontier_picks, self.puct_picks)
 
@@ -732,6 +744,8 @@ class TreeSampler(TaskSampler):
                 "frontier_pick_share": (self.frontier_picks - self._frontier_base[0]) / max(1, self.puct_picks - self._frontier_base[1]),
                 "attempt_prompts": float(self.attempt_prompts),
                 "died_branches": float(self.died_branches),
+                "lesson_prompts": float(self.lesson_prompts),
+                "lessons_kept": float(self.lessons_kept),
             }
             if self.config.level_key:
                 # where segments start (the level of the saved game they continue; a new world is level 0) and how they end

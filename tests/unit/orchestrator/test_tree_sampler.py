@@ -777,3 +777,31 @@ def test_death_key_keeps_the_game_before_a_death_and_tries_it_again(tmp_path):
     assert sampler.worlds[first.data.info["node"]["root"]]["stale"] == 1  # a death is no progress
     assert next(sampler).data.info["node"]["id"] == first.data.info["node"]["id"]  # the game before the deaths again
     assert sampler.metrics()["died_branches"] == 5
+
+
+def test_lesson_of_an_expansion_is_read_by_the_next_one_from_the_same_saved_game(tmp_path):
+    def taught(task, value, lesson):
+        episode = valued(task, tmp_path, value=value)
+        if lesson:
+            episode.traces[0].info["crafter"]["lesson"] = lesson
+        return episode
+
+    sampler = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True, lesson_key="lesson")
+    root = next(sampler)
+    sampler.observe([taught(root, v, "a lesson about a new world") for v in (5.0, 3.0)])  # a root is no saved game: not kept
+    first = next(sampler)
+    assert "LESSON FROM THE EARLIER TRIES" not in first.data.system_prompt and sampler.lessons_kept == 0
+    sampler.observe([taught(first, 1.0, "DO THIS: 1. drink first"), taught(first, 0.5, "DO THIS: 1. drink first")])
+    again = next(sampler)
+    assert again.data.info["node"]["id"] == first.data.info["node"]["id"]
+    prompt = again.data.system_prompt
+    assert prompt.index("notes 0.0") < prompt.index("LESSON FROM THE EARLIER TRIES") < prompt.index("DO THIS: 1. drink first")
+    assert again.data.info["node"]["lesson"] == "DO THIS: 1. drink first"
+    sampler.observe([taught(again, 0.8, "DO THIS: 1. drink, then fight"), taught(again, 0.2, None)])
+    third = next(sampler)
+    assert "drink, then fight" in third.data.system_prompt and "1. drink first" not in third.data.system_prompt
+    metrics = sampler.metrics()
+    assert (metrics["lessons_kept"], metrics["lesson_prompts"]) == (2, 2)
+    resumed = puct_sampler(tmp_path, puct_c=0.0, puct_q_floor=True, lesson_key="lesson")
+    resumed.load_state_dict(sampler.state_dict())
+    assert resumed.archive[first.data.info["node"]["id"]]["lesson"] == "DO THIS: 1. drink, then fight" and resumed.lessons_kept == 2

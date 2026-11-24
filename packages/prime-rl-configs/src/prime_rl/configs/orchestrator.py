@@ -328,6 +328,19 @@ class TreeSamplerConfig(BaseConfig):
     its system prompt, after the notes: the latest expansions line by line, older ones as counts per outcome.
     None: an expansion starts from the notes alone, whatever happened to the ones before it."""
 
+    lesson_key: str | None = None
+    """`puct`: the entry of the env's segment info that holds a lesson written from the branches of one
+    expansion for the next tries from the same saved game (craftax-env: `lesson`, one call of the judge model
+    per sibling group). The sampler keeps the latest on that saved game and its next expansion reads it in the
+    system prompt, after the notes. None: no lesson is kept or shown."""
+
+    lesson_header: str = (
+        "LESSON FROM THE EARLIER TRIES FROM THIS SAME POINT (written by a coach who watched them, not by you). "
+        "This game has been continued from exactly this state before; nothing those tries did has happened in "
+        "your game."
+    )
+    """Introduces the lesson. A root task's `info["segments"]["lesson_header"]` takes precedence."""
+
     attempts_max_chars: int = Field(4096, ge=200)
     """`attempt_key`: the size of that block of the system prompt (about 4 characters per token)."""
 
