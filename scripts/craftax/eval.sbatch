@@ -113,6 +113,7 @@ else
 fi
 sed -i "s/^data_parallel_size = .*/data_parallel_size = $GPUS/; s/^port = .*/port = $PORT/" "$OUT/inference.toml"
 [ -n "$MAMBA_SLOTS" ] && sed -i "s/^max_mamba_cache_size = .*/max_mamba_cache_size = $MAMBA_SLOTS  # MAMBA_SLOTS/" "$OUT/inference.toml"
+[ -n "${MODEL_PATH:-}" ] && sed -i "s|^model = .*|model = \"$MODEL_PATH\"  # MODEL_PATH|" "$OUT/inference.toml"
 uv run inference @ "$OUT/inference.toml" --sglang.python "$SGL_PY" "${EVICT[@]}" > "$OUT/inference.log" 2>&1 &
 INFER=$!
 for _ in $(seq 120); do
@@ -167,6 +168,12 @@ if [ -n "$TREE_DEPTH" ]; then
   fi
 fi
 [ -n "$CODE_FACTS" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.code_facts = true|" "$OUT/eval.toml"
+# DARK_INFO (1: env.dark_info, the game says where the view has no light and what a torch lit), OPEN_GOALS (1: env.open_goals),
+# SUMMARY_MAX (env.summary_max_tokens), MODEL_PATH (a model dir on disk: the policy to play, e.g. one exported from a checkpoint).
+[ -n "${DARK_INFO:-}" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.dark_info = true|" "$OUT/eval.toml"
+[ -n "${OPEN_GOALS:-}" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.open_goals = true|" "$OUT/eval.toml"
+[ -n "${SUMMARY_MAX:-}" ] && sed -i "s/^env.summary_max_tokens = .*/env.summary_max_tokens = $SUMMARY_MAX/" "$OUT/eval.toml"
+[ -n "${MODEL_PATH:-}" ] && sed -i "s|^model = .*|model = \"$MODEL_PATH\"  # MODEL_PATH|" "$OUT/eval.toml"
 [ -n "$EXPLORATION_AID" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.exploration_aid = true|" "$OUT/eval.toml"
 [ -n "$ACTION_FROM_REASONING" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.action_from_reasoning = true|" "$OUT/eval.toml"
 [ -n "$SAFE_RADIUS" ] && sed -i "s|^env.max_episode_steps = .*|&\nenv.respawn_safe = true\nenv.respawn_safe_radius = $SAFE_RADIUS|" "$OUT/eval.toml"
