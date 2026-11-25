@@ -239,6 +239,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
     segment_tokens: int | None = Field(None, ge=1)
     """Logical positions per segment (`trace.num_total_tokens`, evicted tokens included):
     the safety cut that leaves room for the notes turn under the model's limit."""
+    segment_tokens_play: bool = False
+    """`segment_tokens` counts the play only (2026-11-25): tokens after the segment's first prompt (the system
+    prompt with the record, the parent's notes and the memory, plus the first observation). False: the whole
+    trace, so a longer record, notes or memory leaves fewer play turns."""
     summary_max_tokens: int | None = Field(32768, ge=1)
     """Output cap for the notes turn only (cut to what the context still holds)."""
     summary_prompt: str | None = None
@@ -1121,6 +1125,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         start_hash = turn_log.state_hash(game) if logging_turns else None
         async with agent.interaction(task, **({"memory": memory} if memory is not None else {})) as interaction:
             segment = await interaction.turn(opening)
+            # segment_tokens_play: what the first prompt took (the first call's input) is not play
+            prompt_tokens = interaction.trace.num_input_tokens if cfg.segment_tokens_play else 0
             while not segment.terminated:
                 if deadline is not None and time.time() >= deadline:
                     end = "time_limit"
@@ -1344,7 +1350,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if segmented and cfg.segment_turns is not None and turns >= cfg.segment_turns:
                     end = "segment_turns"
                     break
-                if segmented and cfg.segment_tokens is not None and interaction.trace.num_total_tokens >= cfg.segment_tokens:
+                if segmented and cfg.segment_tokens is not None and interaction.trace.num_total_tokens - prompt_tokens >= cfg.segment_tokens:
                     end = "segment_tokens"
                     break
                 segment = await interaction.turn(observation)
@@ -1604,6 +1610,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "max_floor": max_floor,
                 "seed": seed,
                 "trace_tokens": trace.num_total_tokens,
+                "prompt_tokens": prompt_tokens,  # segment_tokens_play: the first prompt, outside the play budget (else 0)
                 **({"memory": {"tokens": {k: memory_tokens(v) for k, v in memory.entries.items()}, "ops": dict(memory.stats),
                                "entries": dict(memory.entries), "check": memory_checked.log()}} if memory is not None else {}),
                 **({"rules": rules.lines()} if rules is not None else {}),
