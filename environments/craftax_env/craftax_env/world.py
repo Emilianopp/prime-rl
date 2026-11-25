@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from craftax_env.glyph import PLACEMENTS, RECIPES, place
+from craftax_env.glyph import PLACEMENTS, RECIPES, place, unlit_line
 
 # Craftax BlockType names -> one map letter. Several blocks share a letter (realm grass
 # folds into grass, realm trees into trees); `_FEATURES` below names what the judge looks up.
@@ -691,6 +691,9 @@ def known_places(game: Any, explored: np.ndarray, per_feature: int = 2) -> str:
     head = (f"KNOWN PLACES on F{floor} (written by the game from every cell you have seen on this floor; "
             f"you are at {place(floor, (pr, pc))}; rows grow south, cols grow east)")
     tail = [f"- {mark} but never seen on this floor: {', '.join(unseen)} (search unexplored ground)"] if unseen else []
+    dark = unlit_line(game) if game.dark_info else None
+    if dark:
+        tail.append(f"- {dark}")
     others = other_floors(game, explored, needed)
     if others:
         tail += ["Other floors you have seen (written by the game):", *others]

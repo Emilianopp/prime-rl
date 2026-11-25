@@ -481,6 +481,7 @@ def _failed_build(name: str, before: dict) -> str:
 
 
 class CraftaxGame:
+    dark_info = False  # env.dark_info: the game says which cells of the view have no light and what a torch lit
     goal_lanes = False  # env.open_goals: world.critical_path gives the three open goals, not the next ladder step
     """Full Craftax from the pinned fork, with GlyphBench's HUD, message and
     sleep/rest fast-forward. ``turn`` counts model turns (forfeits included);
@@ -533,6 +534,16 @@ class CraftaxGame:
         r0, r1, c0, c1 = max(0, r - 4), min(rows, r + 5), max(0, c - 5), min(cols, c + 6)
         mask[r0:r1, c0:c1] = light[r0:r1, c0:c1] > 0.05
         return floor, mask
+
+    def unlit(self) -> list[tuple[int, int]]:
+        """The cells of the 9x11 view that are on the map but have no light (the grid shows them
+        blank whatever they hold); (row, col) offsets from the player. Empty on a lit floor."""
+        light = np.asarray(self.state.light_map[self.floor])
+        rows, cols = light.shape
+        r, c = self.position
+        r0, r1, c0, c1 = max(0, r - 4), min(rows, r + 5), max(0, c - 5), min(cols, c + 6)
+        dark = np.argwhere(light[r0:r1, c0:c1] <= 0.05)
+        return [(int(a) + r0 - r, int(b) + c0 - c) for a, b in dark]
 
     def block_ahead(self) -> tuple[tuple[int, int], int]:
         """The cell the player faces and its block type id."""
@@ -683,6 +694,7 @@ class CraftaxGame:
             "near_table": bool((near == rt["table"]).any()), "near_furnace": bool((near == rt["furnace"]).any()),
             "achievements": len(self.achievements),
             "under": int(np.asarray(st.item_map[level, r, c])), "kills": int(np.asarray(st.monsters_killed[level])),
+            "unlit": len(self.unlit()),
         }
 
     def _ladder_why(self, name: str, before: dict) -> str:
@@ -739,6 +751,9 @@ class CraftaxGame:
             what = (f"no effect (table nearby: {'yes' if before['near_table'] else 'no'}, "
                     f"furnace nearby: {'yes' if before['near_furnace'] else 'no'})"
                     if name.startswith(("MAKE_", "PLACE_", "ENCHANT_")) else "no visible effect")
+        lit = before.get("unlit", 0) - after.get("unlit", 0)
+        if self.dark_info and name == "PLACE_TORCH" and changes and lit > 0:
+            what += f"; {lit} cell{'s' if lit != 1 else ''} of your view that had no light {'are' if lit != 1 else 'is'} now lit"
         if vitals:
             what += "; " + ", ".join(vitals)
         return f"{name}: {what}."
@@ -901,6 +916,24 @@ def visible(legend: str, grid: str, floor: int, position: tuple[int, int], per_k
     return "; ".join(parts) if parts else "nothing but ground"
 
 
+UNLIT_NOTE = "what they hold is hidden"
+
+
+def unlit_line(game: CraftaxGame) -> str | None:
+    """env.dark_info: how many cells of the view have no light and on which side most of them are
+    (None on a lit view). The [Grid] itself is GlyphBench's and stays as it is: blank cells."""
+    cells = game.unlit()
+    if not cells:
+        return None
+    sides = {"north": sum(r < 0 for r, _ in cells), "south": sum(r > 0 for r, _ in cells),
+             "west": sum(c < 0 for _, c in cells), "east": sum(c > 0 for _, c in cells)}
+    top = max(sides.values())
+    most = [k for k, v in sides.items() if v >= 0.8 * top]
+    where = "on every side" if len(most) == 4 else "most to the " + " and ".join(most)
+    n = len(cells)
+    return f"unlit: {n} cell{'s' if n != 1 else ''} of your view {'have' if n != 1 else 'has'} no light ({where}); {UNLIT_NOTE}"
+
+
 def user_turn(game: CraftaxGame, reasoning: bool, max_actions: int = 1, closing: bool = True,
               action_example: bool = False, aid: str | None = None, visible_list: bool = False) -> str:
     """The per-turn message; `closing = False` leaves out the closing request for an
@@ -914,7 +947,9 @@ def user_turn(game: CraftaxGame, reasoning: bool, max_actions: int = 1, closing:
         parts.append(f"[Legend]\n{legend}")
     current = [f"[Current Observation — turn {game.turn}]", f"[Grid]\n{grid.rstrip()}"]
     if visible_list:
-        current.append("[Visible] (absolute positions, nearest first)\n" + visible(legend, grid, game.floor, game.position))
+        seen = visible(legend, grid, game.floor, game.position)
+        dark = unlit_line(game) if game.dark_info else None
+        current.append("[Visible] (absolute positions, nearest first)\n" + (f"{seen}\n{dark}" if dark else seen))
     if hud:
         current.append(f"[HUD]\n{hud.strip()}")
     if message:

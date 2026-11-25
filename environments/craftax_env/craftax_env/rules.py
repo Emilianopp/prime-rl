@@ -45,21 +45,28 @@ class ConfirmedRules:
         self.needs: dict[str, list[str]] = {k: list(v) for k, v in (saved.get("needs") or {}).items()}  # what failures named
         self.gives: dict[str, dict[str, Any]] = {k: dict(v) for k, v in (saved.get("gives") or {}).items()}  # block -> items, pickaxe
         self.blocked: dict[str, int] = dict(saved.get("blocked") or {})  # block -> the pickaxe level the game named
+        self.lit: int = int(saved.get("lit") or 0)  # env.dark_info: the most unlit cells one placed torch lit
 
     def dump(self) -> dict[str, Any]:
         return {"done": dict(self.done), "needs": {k: list(v) for k, v in self.needs.items()},
-                "gives": {k: dict(v) for k, v in self.gives.items()}, "blocked": dict(self.blocked)}
+                "gives": {k: dict(v) for k, v in self.gives.items()}, "blocked": dict(self.blocked),
+                **({"lit": self.lit} if self.lit else {})}
 
-    def observe(self, name: str, before: dict, after: dict, turn: int, told: bool = True) -> bool:
+    def observe(self, name: str, before: dict, after: dict, turn: int, told: bool = True, dark: bool = False) -> bool:
         """Record what action `name` showed, from the snapshots around it (glyph.CraftaxGame.snapshot).
-        `told`: the player was shown the reason of a failure (action feedback). True when a line changed."""
+        `told`: the player was shown the reason of a failure (action feedback). `dark`: env.dark_info,
+        a torch that lit cells is recorded. True when a line changed."""
         had, has = before["items"], after["items"]
+        lit = before.get("unlit", 0) - after.get("unlit", 0)
+        more_lit = dark and name == "PLACE_TORCH" and had["torches"] > has["torches"] and lit > self.lit
+        if more_lit:
+            self.lit = int(lit)
         if name in glyph.RECIPES or name in glyph.PLACEMENTS:
             costs = glyph.RECIPES[name][0] if name in glyph.RECIPES else glyph.PLACEMENTS[name]
             stations = glyph.RECIPES[name][1] if name in glyph.RECIPES else ()
             if all(had[k] - has[k] == n for k, n in costs.items()):
                 if name in self.done:
-                    return False
+                    return bool(more_lit)
                 self.done[name] = int(turn)
                 self.needs.pop(name, None)
                 return True
@@ -101,7 +108,8 @@ class ConfirmedRules:
             stations = glyph.RECIPES[name][1] if name in glyph.RECIPES else ()
             if name in self.done:
                 tail = "; the cell you face must be free" if name in glyph.PLACEMENTS else _stations(stations)
-                out.append(f"- {name}: worked at turn {self.done[name]}. Uses {_amount(costs)}{tail}.")
+                lit = f" It lit up to {self.lit} cells around it that had no light." if name == "PLACE_TORCH" and self.lit else ""
+                out.append(f"- {name}: worked at turn {self.done[name]}. Uses {_amount(costs)}{tail}.{lit}")
             elif name in self.needs:
                 out.append(f"- {name}: has not worked yet. The game said it needs at least: {', '.join(self.needs[name])}.")
         for block, got in self.gives.items():

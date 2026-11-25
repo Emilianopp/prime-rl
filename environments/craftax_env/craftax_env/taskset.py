@@ -279,6 +279,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     lost (the ``state`` term only sees those). 0.25 makes one death cost a quarter of a tier-1
     achievement in the trace reward, upstream main's 0.05 on its points/5 scale. 0: off
     (``death_penalty`` is not used in segments)."""
+    dark_info: bool = False
+    """The game says where the view has no light, outside GlyphBench's [Grid] (which stays as it is: an
+    unlit cell is blank, as the void between dungeon rooms is, and the legend never names the blank):
+    an "unlit: N cells of your view have no light" line in the [Visible] block (needs
+    taskset.visible_list) and in KNOWN PLACES, "N cells ... are now lit" in a placed torch's action
+    feedback, and that count in the torch's CONFIRMED RULES line (code_rules). Nothing names the torch
+    as the answer before the player places one."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -1015,6 +1022,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             game = await asyncio.to_thread(_new_game, seed, max_turns)
             explored, stations, nav = None, [], None
         game.goal_lanes = cfg.open_goals
+        game.dark_info = cfg.dark_info
         # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
         # child starts from its own copy of what its parent's segment left (edit results and reads too).
         memory = None
@@ -1222,7 +1230,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             unlocked_at.setdefault(name, game.turn)
                         max_floor = max(max_floor, game.floor)
                         if ruled:  # a failure's reason counts only when the player was shown it
-                            rules.observe(glyph.ACTION_NAMES[index], before, game.snapshot(), game.turn, told=feedback or why_failed)
+                            rules.observe(glyph.ACTION_NAMES[index], before, game.snapshot(), game.turn, told=feedback or why_failed, dark=cfg.dark_info)
                         if wasted is not None and counted:
                             after = game.snapshot()
                             wasted.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after)
