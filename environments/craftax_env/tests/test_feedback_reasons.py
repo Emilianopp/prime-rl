@@ -95,3 +95,35 @@ def test_move_blocked_by_a_creature_that_left():
     before = {**snap, "mobs_near": {1: True, 2: False, 3: False, 4: False}}
     after = {**snap, "facing": 1, "ahead": "grass", "mob_ahead": False}
     assert game.feedback(glyph.ACTION_NAMES.index("MOVE_LEFT"), before, after) == "MOVE_LEFT: blocked by a creature; now facing left."
+
+
+def test_kills_by_floor():
+    assert glyph.kills_note(0, 12, 8) == ""  # the Overworld's ladder is open from the start
+    assert glyph.kills_note(1, 5, 8) == " (kills on this floor: 5/8)"
+    assert glyph.kills_note(2, 8, 8) == " (kills on this floor: 8/8, its ladder down is open)"
+    assert glyph.kills_note(glyph.LAST_FLOOR, 9, 8) == ""  # the Graveyard has no ladder down
+    game = _game()
+    snap = game.snapshot()
+    do, move = glyph.ACTION_NAMES.index("DO"), glyph.ACTION_NAMES.index("MOVE_LEFT")
+    before = {**snap, "floor": 1, "mob_ahead": True, "kills": 4}
+    assert game.feedback(do, before, {**before, "kills": 5}) == "DO: killed the creature in front of you (kills on this floor: 5/8)."
+    before = {**snap, "floor": 3, "kills": 7}
+    text = game.feedback(move, before, {**before, "pos": (0, 0), "kills": 8})
+    assert text.endswith("; your projectile killed a monster (kills on this floor: 8/8, its ladder down is open)."), text
+    last = {**snap, "floor": glyph.LAST_FLOOR}
+    assert "this is the last floor (Graveyard): it has no ladder down" in game.feedback(glyph.ACTION_NAMES.index("DESCEND"), last, last)
+
+
+def test_goal_names_every_ladder_on_the_way_down():
+    import numpy as np
+    from craftax_env import world
+    game = _game()
+    _set(game, monsters_killed=game.state.monsters_killed.at[1].set(8))
+    explored = np.zeros((len(glyph.FLOOR_NAMES), *game.state.map.shape[1:]), dtype=bool)
+    line = world._goal_line(game, explored, "enter_gnomish_mines", [])
+    assert line.startswith("- enter_gnomish_mines (go down 2 floors, to F2): F0's down-ladder (open; not seen yet), "
+                           "then F1's down-ladder (open; not seen yet)"), line
+    _set(game, monsters_killed=game.state.monsters_killed.at[1].set(3))
+    assert "F1's down-ladder (closed, 3/8 kills there; not seen yet)" in world._goal_line(game, explored, "enter_gnomish_mines", [])
+    # one floor to go keeps the old wording
+    assert world._goal_line(game, explored, "enter_dungeon", []).startswith("- enter_dungeon (go down): stand on this floor's down-ladder")

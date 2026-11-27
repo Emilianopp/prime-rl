@@ -105,6 +105,16 @@ FLOOR_NAMES = (
     "Ice Realm",
     "Graveyard",
 )
+LAST_FLOOR = len(FLOOR_NAMES) - 1
+"""Craftax's last floor (num_levels - 1): it has no ladder down, so its kills open nothing."""
+
+
+def kills_note(floor: int, kills: int, need: int) -> str:
+    """The kills toward a floor's down-ladder, for floors where they matter (1 .. LAST_FLOOR - 1; the
+    Overworld's ladder is open from the start)."""
+    if floor < 1 or floor >= LAST_FLOOR:
+        return ""
+    return f" (kills on this floor: {kills}/{need}{', its ladder down is open' if kills >= need else ''})"
 
 _runtime: dict[str, Any] = {}
 _runtime_lock = threading.Lock()
@@ -761,6 +771,8 @@ class CraftaxGame:
         """Why DESCEND or ASCEND left the player on the same floor (upstream main 5905f25c9)."""
         rt, under = self._rt, before["under"]
         if name == "DESCEND":
+            if before["floor"] >= LAST_FLOOR:
+                return f"this is the last floor ({FLOOR_NAMES[LAST_FLOOR]}): it has no ladder down"
             if under in rt["ladder_down"]:
                 left = rt["kills_required"] - before["kills"]
                 return f"the ladder down here is closed: kill {left} more monster{'s' if left != 1 else ''} on this floor to open it"
@@ -798,10 +810,8 @@ class CraftaxGame:
             elif before["mob_ahead"]:
                 killed = after.get("kills", 0) > before.get("kills", 0) and after["floor"] == before["floor"]
                 what = "killed the creature in front of you" if killed else "hit the creature in front of you"
-                if killed and after["floor"] >= 1:
-                    need = self._rt["kills_required"]
-                    what += (f" (kills on this floor: {after['kills']}/{need}"
-                             f"{', the ladder down is open' if after['kills'] >= need else ''})")
+                if killed:
+                    what += kills_note(after["floor"], after["kills"], self._rt["kills_required"])
             else:
                 block, now = before["ahead"], after["ahead"]
                 full = before.get("max", {})
@@ -904,6 +914,10 @@ class CraftaxGame:
             what = _failed_build(name, before)
         else:
             what = "no visible effect"
+        extra = after.get("kills", 0) - before.get("kills", 0)
+        if extra > 0 and after["floor"] == before["floor"] and not what.startswith("killed"):
+            what += (f"; your projectile killed {'a monster' if extra == 1 else f'{extra} monsters'}"
+                     + kills_note(after["floor"], after["kills"], self._rt["kills_required"]))
         lit = before.get("unlit", 0) - after.get("unlit", 0)
         if self.dark_info and name == "PLACE_TORCH" and changes and lit > 0:
             what += f"; {lit} cell{'s' if lit != 1 else ''} of your view that had no light {'are' if lit != 1 else 'is'} now lit"
@@ -973,7 +987,8 @@ class CraftaxGame:
             f"Iceball: {'learned' if sd[R.S_LEARNED_ICE] > 0.5 else 'no'}",
         ]
         kills, required = int(sd[R.S_MONSTERS_KILLED]), int(sd[R.S_MONSTERS_REQUIRED])
-        ladder = "OPEN" if kills >= required else f"CLOSED {kills}/{required}"
+        ladder = ("none (last floor)" if floor >= LAST_FLOOR else "OPEN" if kills >= required
+                  else f"CLOSED {kills}/{required}")
         boss = "VULNERABLE" if sd[R.S_BOSS_VULNERABLE] > 0.5 else "no"
         inventory = " ".join(
             f"{label}:{int(sd[getattr(R, f'S_INV_{label.upper()}')])}"

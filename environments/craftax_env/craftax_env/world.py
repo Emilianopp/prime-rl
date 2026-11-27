@@ -230,6 +230,10 @@ def next_step(game: Any, stations: list[dict[str, Any]] | None = None, explored:
         return f"{label}: " + ("needs " + ", ".join(needs) if needs else "requirements met right now")
     floor = game.floor
     killed = int(np.asarray(game.state.monsters_killed[floor]))
+    from craftax_env.glyph import LAST_FLOOR
+
+    if floor >= LAST_FLOOR:
+        return f"on floor {floor}: the last floor, it has no ladder down"
     if floor >= 1 and killed < C.MONSTERS_KILLED_TO_CLEAR_LEVEL:
         return f"on floor {floor}: kill monsters until the down-ladder opens ({killed}/{C.MONSTERS_KILLED_TO_CLEAR_LEVEL}), then DESCEND"
     return f"on floor {floor}: the down-ladder is open; find it and DESCEND (diamond tools and armour once diamonds allow)"
@@ -294,6 +298,15 @@ def _goal_line(game: Any, explored: np.ndarray, name: str, stations: list[dict[s
         killed = int(np.asarray(game.state.monsters_killed[floor]))
         cells = np.argwhere(_feature_mask(game, floor, "ladder down") & explored[floor])  # only what the agent saw
         where = f"it is at {place(floor, cells[0])}" if len(cells) else "not seen yet: search unexplored ground"
+        target = ENTER.index(name) + 1
+        if target - floor > 1:  # e.g. back on the Overworld after a death: every ladder on the way, with its state
+            steps = []
+            for f in range(floor, target):
+                k = int(np.asarray(game.state.monsters_killed[f]))
+                seen = np.argwhere(_feature_mask(game, f, "ladder down") & explored[f])
+                state = "open" if f == 0 or k >= need else f"closed, {k}/{need} kills there"
+                steps.append(f"F{f}'s down-ladder ({state}; " + (f"at {place(f, seen[0])})" if len(seen) else "not seen yet)"))
+            return f"- {name} (go down {target - floor} floors, to F{target}): " + ", then ".join(steps)
         if floor >= 1 and killed < need:
             return (f"- {name} (go down): this floor's down-ladder opens after {need} kills here ({killed}/{need}, the "
                     f"HUD's Ladder line); then stand on it and DESCEND; {where}")
