@@ -728,8 +728,12 @@ class CraftaxGame:
                     else f"blocked by {'a creature' if after['mob_ahead'] else after['ahead']}; now facing {facing}")
         elif name == "DO":
             target = "a creature" if before["mob_ahead"] else before["ahead"]
+            # drinking (water, fountain) and eating (plants, cows, snails, bats) raise a vital, not an item
+            fed = [k for k in ("food", "drink") if after["vitals"][k] > before["vitals"][k]]
             if changes:
                 what = f"used on {target}: " + ", ".join(changes)
+            elif fed:
+                what = f"{'ate' if 'food' in fed else 'drank from'} {'the creature in front of you' if before['mob_ahead'] else target}"
             elif before["mob_ahead"]:
                 what = "hit the creature in front of you"
             else:
