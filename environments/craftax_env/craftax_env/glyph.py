@@ -44,8 +44,8 @@ RECIPES: dict[str, tuple[dict[str, int], tuple[str, ...], tuple[str, int] | None
     "MAKE_STONE_SWORD": ({"wood": 1, "stone": 1}, ("table",), ("sword", 2)),
     "MAKE_IRON_SWORD": ({"wood": 1, "stone": 1, "iron": 1, "coal": 1}, ("table", "furnace"), ("sword", 3)),
     "MAKE_DIAMOND_SWORD": ({"wood": 1, "diamond": 2}, ("table",), ("sword", 4)),
-    "MAKE_IRON_ARMOUR": ({"iron": 3, "coal": 3}, ("table", "furnace"), None),
-    "MAKE_DIAMOND_ARMOUR": ({"diamond": 3}, ("table",), None),
+    "MAKE_IRON_ARMOR": ({"iron": 3, "coal": 3}, ("table", "furnace"), None),
+    "MAKE_DIAMOND_ARMOR": ({"diamond": 3}, ("table",), None),
     "MAKE_ARROW": ({"wood": 1, "stone": 1}, ("table",), None),
     "MAKE_TORCH": ({"wood": 1, "coal": 1}, ("table",), None),
 }
@@ -71,6 +71,15 @@ PLACE_CELLS = {
 }
 """Which cell each placement takes, from Craftax's ``place_block`` (a creature in the cell does not stop it)."""
 TORCH_CELLS = ("grass", "sand", "path", "fire grass", "ice grass")
+MINE_LEVEL = {"stone": 1, "coal": 1, "stalagmite": 1, "iron": 2, "diamond": 3, "sapphire": 4, "ruby": 4}
+"""The pickaxe level Craftax's DO needs per block (stalagmite gives stone, like stone)."""
+PICKAXE_NAMES = {1: "a wood pickaxe", 2: "a stone pickaxe", 3: "an iron pickaxe", 4: "a diamond pickaxe"}
+POTION_COLOURS = ("red", "green", "blue", "pink", "cyan", "yellow")
+"""inventory.potions order; DRINK_POTION_<COLOUR> drinks one of that colour (effects are shuffled per game)."""
+SPELLS = ("fireball", "iceball")
+ATTRIBUTES = {"LEVEL_UP_STRENGTH": "strength", "LEVEL_UP_DEXTERITY": "dexterity", "LEVEL_UP_INTELLIGENCE": "intelligence"}
+MOVE_DIRECTIONS = {"MOVE_LEFT": 1, "MOVE_RIGHT": 2, "MOVE_UP": 3, "MOVE_DOWN": 4}
+ENCHANT_ITEMS = {"ENCHANT_SWORD": "sword", "ENCHANT_BOW": "bow", "ENCHANT_ARMOR": "armour"}
 ENDLESS_TIMESTEPS = 1_000_000_000
 """The game's own time limit when a game has no turn limit (int32, out of reach)."""
 def place(floor: int, pos) -> str:
@@ -482,12 +491,21 @@ def _failed_build(name: str, before: dict) -> str:
     items = before["items"]
     if name in RECIPES:
         cost, stations, upgrade = RECIPES[name]
+        if upgrade is not None and items[upgrade[0]] >= upgrade[1]:
+            return f"nothing made: you already have an equal or better {upgrade[0]}"
         needs = [f"{n} {k} (you have {items[k]})" for k, n in cost.items() if items[k] < n]
         needs += [f"a {s} within one step" for s in stations if not before[f"near_{s}"]]
         if needs:
             return "nothing made: needs " + ", ".join(needs)
-        if upgrade is not None and items[upgrade[0]] >= upgrade[1]:
-            return f"nothing made: you already have an equal or better {upgrade[0]}"
+        slots = before.get("armour_slots")
+        if name in ("MAKE_IRON_ARMOR", "MAKE_DIAMOND_ARMOR") and slots is not None:
+            level = 1 if name == "MAKE_IRON_ARMOR" else 2
+            if all(x >= level for x in slots):
+                return f"nothing made: all 4 armour pieces are already {'iron' if level == 1 else 'diamond'} or better"
+        if name in ("MAKE_ARROW", "MAKE_TORCH"):
+            key = "arrows" if name == "MAKE_ARROW" else "torches"
+            if items[key] >= 99:
+                return f"nothing made: you carry the most {key} you can (99)"
         return "nothing made"
     needs = [f"{n} {k} (you have {items[k]})" for k, n in PLACEMENTS[name].items() if items[k] < n]
     if needs:
@@ -723,6 +741,20 @@ class CraftaxGame:
             "achievements": len(self.achievements),
             "under": int(np.asarray(st.item_map[level, r, c])), "kills": int(np.asarray(st.monsters_killed[level])),
             "unlit": len(self.unlit()),
+            "max": {"health": int(8 + st.player_strength), "food": int(7 + 2 * st.player_dexterity),
+                    "drink": int(7 + 2 * st.player_dexterity), "energy": int(7 + 2 * st.player_dexterity),
+                    "mana": int(6 + 3 * st.player_intelligence)},
+            "xp": int(np.asarray(st.player_xp)),
+            "attributes": {"strength": int(np.asarray(st.player_strength)), "dexterity": int(np.asarray(st.player_dexterity)),
+                           "intelligence": int(np.asarray(st.player_intelligence))},
+            "spells": [bool(x) for x in np.asarray(st.learned_spells)],
+            "potion_colours": [int(x) for x in np.asarray(inv.potions)],
+            "armour_slots": [int(x) for x in np.asarray(inv.armour)],
+            "projectiles": int(np.asarray(st.player_projectiles.mask[level]).sum()),
+            "mobs_near": {d: (bool(np.asarray(st.mob_map[level, r + int(rt["directions"][d][0]), c + int(rt["directions"][d][1])]))
+                              if 0 <= r + int(rt["directions"][d][0]) < game_map.shape[0]
+                              and 0 <= c + int(rt["directions"][d][1]) < game_map.shape[1] else False)
+                          for d in (1, 2, 3, 4)},
         }
 
     def _ladder_why(self, name: str, before: dict) -> str:
@@ -752,8 +784,9 @@ class CraftaxGame:
             fl = after["floor"]
             what = f"moved to floor {fl} ({FLOOR_NAMES[fl] if fl < len(FLOOR_NAMES) else fl}), now at {place(fl, after['pos'])}"
         elif name.startswith("MOVE_"):
+            mob = after["mob_ahead"] or before.get("mobs_near", {}).get(MOVE_DIRECTIONS[name], False)
             what = (f"moved to {place(after['floor'], after['pos'])}" if after["pos"] != before["pos"]
-                    else f"blocked by {'a creature' if after['mob_ahead'] else after['ahead']}; now facing {facing}")
+                    else f"blocked by {'a creature' if mob else after['ahead']}; now facing {facing}")
         elif name == "DO":
             target = "a creature" if before["mob_ahead"] else before["ahead"]
             # drinking (water, fountain) and eating (plants, cows, snails, bats) raise a vital, not an item
@@ -763,14 +796,29 @@ class CraftaxGame:
             elif fed:
                 what = f"{'ate' if 'food' in fed else 'drank from'} {'the creature in front of you' if before['mob_ahead'] else target}"
             elif before["mob_ahead"]:
-                what = "hit the creature in front of you"
+                killed = after.get("kills", 0) > before.get("kills", 0) and after["floor"] == before["floor"]
+                what = "killed the creature in front of you" if killed else "hit the creature in front of you"
+                if killed and after["floor"] >= 1:
+                    need = self._rt["kills_required"]
+                    what += (f" (kills on this floor: {after['kills']}/{need}"
+                             f"{', the ladder down is open' if after['kills'] >= need else ''})")
             else:
-                tool = {"stone": 1, "coal": 1, "iron": 2, "diamond": 3, "sapphire": 4, "ruby": 4}
-                need = {1: "a wood pickaxe", 2: "a stone pickaxe", 3: "an iron pickaxe", 4: "a diamond pickaxe"}
-                if before["ahead"] in tool and before["items"]["pickaxe"] < tool[before["ahead"]]:
-                    what = f"nothing collected: {before['ahead']} needs {need[tool[before['ahead']]]}"
-                elif before["ahead"] == "grass":
+                block, now = before["ahead"], after["ahead"]
+                full = before.get("max", {})
+                if block in MINE_LEVEL and before["items"]["pickaxe"] < MINE_LEVEL[block]:
+                    what = f"nothing collected: {block} needs {PICKAXE_NAMES[MINE_LEVEL[block]]}"
+                elif block == "grass":
                     what = "nothing collected from grass (it drops a sapling 10% of the time)"
+                elif block in ("crafting table", "furnace") and now != block:
+                    what = f"broke the {block}: DO on a table or furnace removes it (the cell is {now} now)"
+                elif block == "chest" and now != block:
+                    what = "opened the chest; it held nothing"
+                elif block == "ripe plant" and now != block:
+                    what = "ate the ripe plant (food was already full)"
+                elif block in ("water", "fountain") and full and before["vitals"]["drink"] >= full["drink"]:
+                    what = f"no effect on {block}: drink is already full ({before['vitals']['drink']}/{full['drink']})"
+                elif block == "plant":
+                    what = "no effect on plant: it is not ripe yet (it can be eaten once it shows as a ripe plant)"
                 else:
                     what = f"no effect on {target}"
         elif name in ("DESCEND", "ASCEND"):
@@ -781,14 +829,81 @@ class CraftaxGame:
             at = f" at {place(before['floor'], cell)}" if cell else ""
             on = f" (on {before['ahead']})" if before["ahead"] not in ("grass", "path", "?") else ""
             what = f"placed {PLACED[name]} in front of you{at}{on}: " + ", ".join(changes)
+        elif name in ("SLEEP", "REST") and "max" in before:
+            key = "energy" if name == "SLEEP" else "health"
+            if before["vitals"][key] < before["max"][key]:
+                what = "slept" if name == "SLEEP" else "rested"
+            else:
+                what = (f"no effect: {key} is already full ({before['vitals'][key]}/{before['max'][key]}); "
+                        f"{name} only starts below that")
+        elif name in ATTRIBUTES and "xp" in before:
+            attr = ATTRIBUTES[name]
+            b, a = before["attributes"][attr], after["attributes"][attr]
+            if a > b:
+                what = f"{attr} {b}→{a}, XP {before['xp']}→{after['xp']}"
+            elif before["xp"] < 1:
+                what = f"no effect: needs 1 XP (you have {before['xp']}); you get 1 XP the first time you reach each new floor"
+            else:
+                what = f"no effect: {attr} is already at its maximum ({b})"
+        elif name in ("CAST_FIREBALL", "CAST_ICEBALL") and "spells" in before:
+            spell = "fireball" if name == "CAST_FIREBALL" else "iceball"
+            if after["vitals"]["mana"] < before["vitals"]["mana"]:
+                what = f"cast a {spell} in the direction you face"
+            elif not before["spells"][SPELLS.index(spell)]:
+                what = f"no effect: you have not learned {spell} (READ_BOOK with a book teaches a spell you lack)"
+            elif before["vitals"]["mana"] < 2:
+                what = f"no effect: needs 2 mana (you have {before['vitals']['mana']})"
+            else:
+                what = f"no effect: {before['projectiles']} of your projectiles are still flying (at most 3 at once)"
+        elif name.startswith("DRINK_POTION_") and "potion_colours" in before:
+            colour = name.removeprefix("DRINK_POTION_").lower()
+            i = POTION_COLOURS.index(colour)
+            b, a = before["potion_colours"][i], after["potion_colours"][i]
+            what = (f"drank a {colour} potion ({a} {colour} left)" if a < b
+                    else f"no effect: you have no {colour} potion")
+        elif name == "READ_BOOK" and "spells" in before:
+            new = [s for i, s in enumerate(SPELLS) if after["spells"][i] and not before["spells"][i]]
+            if new:
+                what = f"read a book and learned {new[0]} (CAST_{new[0].upper()}, 2 mana)" + (f": {', '.join(changes)}" if changes else "")
+            elif before["items"]["books"] < 1:
+                what = "no effect: needs a book (you have 0)"
+            elif changes:
+                what = "read a book: " + ", ".join(changes)
+            else:
+                what = "no effect: you already know both spells"
+        elif name == "SHOOT_ARROW" and "projectiles" in before:
+            if changes:
+                what = "shot an arrow in the direction you face: " + ", ".join(changes)
+            elif before["items"]["bow"] < 1:
+                what = "no effect: needs a bow"
+            elif before["items"]["arrows"] < 1:
+                what = "no effect: needs arrows (you have 0; MAKE_ARROW at a table)"
+            else:
+                what = f"no effect: {before['projectiles']} of your projectiles are still flying (at most 3 at once)"
+        elif name in ENCHANT_ITEMS:
+            item = ENCHANT_ITEMS[name]
+            if changes or after["vitals"]["mana"] < before["vitals"]["mana"]:
+                what = f"enchanted your {item}" + (f": {', '.join(changes)}" if changes else "")
+            else:
+                table = before["ahead"] if before["ahead"].startswith("enchantment table") else None
+                needs = []
+                if table is None:
+                    needs.append("to face an enchantment table (a fire one takes 1 ruby, an ice one 1 sapphire)")
+                else:
+                    gem = "ruby" if table.endswith("fire") else "sapphire"
+                    if before["items"][gem] < 1:
+                        needs.append(f"1 {gem} (you have 0)")
+                if before["vitals"]["mana"] < 9:
+                    needs.append(f"9 mana (you have {before['vitals']['mana']})")
+                if (before["items"]["armour"] if item == "armour" else before["items"][item]) < 1:
+                    needs.append(f"a {item}" if item != "armour" else "some armour")
+                what = "no effect: needs " + ", ".join(needs) if needs else "no effect"
         elif changes:
             what = ", ".join(changes)
         elif name in RECIPES or name in PLACEMENTS:
             what = _failed_build(name, before)
         else:
-            what = (f"no effect (table nearby: {'yes' if before['near_table'] else 'no'}, "
-                    f"furnace nearby: {'yes' if before['near_furnace'] else 'no'})"
-                    if name.startswith(("MAKE_", "PLACE_", "ENCHANT_")) else "no visible effect")
+            what = "no visible effect"
         lit = before.get("unlit", 0) - after.get("unlit", 0)
         if self.dark_info and name == "PLACE_TORCH" and changes and lit > 0:
             what += f"; {lit} cell{'s' if lit != 1 else ''} of your view that had no light {'are' if lit != 1 else 'is'} now lit"

@@ -22,7 +22,7 @@ from craftax_env import glyph
 
 HEADER = "CONFIRMED RULES (written by the game from what you did and were told in this game; not the full rules)"
 EMPTY = "(nothing confirmed yet)"
-MINING_LEVEL = {"stone": 1, "coal": 1, "iron": 2, "diamond": 3, "sapphire": 4, "ruby": 4}
+MINING_LEVEL = glyph.MINE_LEVEL
 """The pickaxe level a block needs, as glyph.feedback tells it."""
 PICKAXE = {0: "no pickaxe", 1: "a wood pickaxe", 2: "a stone pickaxe", 3: "an iron pickaxe", 4: "a diamond pickaxe"}
 
@@ -72,6 +72,9 @@ class ConfirmedRules:
                 return True
             if not told or name in self.done:
                 return False
+            upgrade = glyph.RECIPES[name][2] if name in glyph.RECIPES else None
+            if upgrade is not None and had.get(upgrade[0], 0) >= upgrade[1]:
+                return False  # refused as an equal or better tool: nothing was missing
             missing = [f"{n} {k}" for k, n in costs.items() if had[k] < n]
             missing += [f"a {s} within one step" for s in stations if not before[f"near_{s}"]]
             known = self.needs.setdefault(name, [])
@@ -114,7 +117,8 @@ class ConfirmedRules:
                 out.append(f"- {name}: has not worked yet. The game said it needs at least: {', '.join(self.needs[name])}.")
         for block, got in self.gives.items():
             tool = f" (collected with {PICKAXE.get(got['pickaxe'], 'a pickaxe')})" if block in MINING_LEVEL else ""
-            out.append(f"- DO on {block}: gives {', '.join(got['items'])}{tool}.")
+            chance = {"grass": " (only sometimes: about 1 DO in 10)", "chest": " (random loot, once per chest)"}.get(block, "")
+            out.append(f"- DO on {block}: gives {', '.join(got['items'])}{tool}{chance}.")
         for block, need in self.blocked.items():
             out.append(f"- DO on {block}: nothing collected yet. The game said it needs {PICKAXE[need]}.")
         return out

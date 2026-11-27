@@ -25,7 +25,7 @@ MINING_LEVEL = {"stone": 1, "coal": 1, "iron": 2, "diamond": 3}
 _TOOL = r"(wood(?:en)?|stone|iron|diamond)[ _-]+(pickaxe|sword)"
 _TARGETS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(rf"\b{_TOOL}s?\b", re.I), lambda m: f"MAKE_{'WOOD' if m.group(1).lower().startswith('wood') else m.group(1).upper()}_{m.group(2).upper()}"),
-    (re.compile(r"\b(iron|diamond)[ _-]+armou?r\b", re.I), lambda m: f"MAKE_{m.group(1).upper()}_ARMOUR"),
+    (re.compile(r"\b(iron|diamond)[ _-]+armou?r\b", re.I), lambda m: f"MAKE_{m.group(1).upper()}_ARMOR"),
     (re.compile(r"\barrows?\b", re.I), lambda m: "MAKE_ARROW"),
     (re.compile(r"\btorch(?:es)?\b", re.I), lambda m: "MAKE_TORCH"),
     (re.compile(r"\b(?:crafting[ _-]+)?table\b", re.I), lambda m: "PLACE_TABLE"),

@@ -490,7 +490,7 @@ _COST = {"make_wood_pickaxe": "MAKE_WOOD_PICKAXE", "make_stone_pickaxe": "MAKE_S
          "make_iron_pickaxe": "MAKE_IRON_PICKAXE", "make_wood_sword": "MAKE_WOOD_SWORD",
          "make_stone_sword": "MAKE_STONE_SWORD", "make_iron_sword": "MAKE_IRON_SWORD",
          "make_diamond_pickaxe": "MAKE_DIAMOND_PICKAXE", "make_diamond_sword": "MAKE_DIAMOND_SWORD",
-         "make_arrow": "MAKE_ARROW", "make_torch": "MAKE_TORCH", "make_iron_armour": "MAKE_IRON_ARMOUR",
+         "make_arrow": "MAKE_ARROW", "make_torch": "MAKE_TORCH", "make_iron_armour": "MAKE_IRON_ARMOR",
          "place_table": "PLACE_TABLE", "place_furnace": "PLACE_FURNACE", "place_stone": "PLACE_STONE"}
 _MATERIAL_FEATURE = {"wood": "tree", "stone": "stone", "coal": "coal", "iron": "iron", "diamond": "diamond"}
 _COLLECT_FEATURE = {"collect_wood": "tree", "collect_stone": "stone", "collect_coal": "coal", "collect_iron": "iron",
