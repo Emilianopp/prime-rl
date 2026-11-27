@@ -58,8 +58,19 @@ PLACEMENTS: dict[str, dict[str, int]] = {
     "PLACE_TORCH": {"torches": 1},
     "PLACE_PLANT": {"sapling": 1},
 }
-"""Craftax's ``place_block`` costs. A placement with them also needs a free cell ahead (grass
-for a sapling; water also takes stone)."""
+"""Craftax's ``place_block`` costs. A placement with them also needs the right cell ahead (PLACE_CELLS)."""
+PLACED = {"PLACE_TABLE": "a crafting table", "PLACE_FURNACE": "a furnace", "PLACE_STONE": "stone",
+          "PLACE_TORCH": "a torch", "PLACE_PLANT": "a sapling"}
+PLACE_CELLS = {
+    "PLACE_TABLE": "the cell you face must be free (no solid block and nothing on it; water and lava count as free)",
+    "PLACE_FURNACE": "the cell you face must be free (no solid block and nothing on it; water and lava count as free)",
+    "PLACE_STONE": "the cell you face must be free (no solid block and nothing on it); water and lava take it too, "
+                   "which bridges water or covers lava",
+    "PLACE_TORCH": "the cell you face must be grass, sand or path with nothing on it",
+    "PLACE_PLANT": "the cell you face must be grass with nothing on it",
+}
+"""Which cell each placement takes, from Craftax's ``place_block`` (a creature in the cell does not stop it)."""
+TORCH_CELLS = ("grass", "sand", "path", "fire grass", "ice grass")
 ENDLESS_TIMESTEPS = 1_000_000_000
 """The game's own time limit when a game has no turn limit (int32, out of reach)."""
 def place(floor: int, pos) -> str:
@@ -119,6 +130,10 @@ def _load(max_timesteps: int) -> tuple[Any, Any, Any]:
             assert (_runtime["table"], _runtime["furnace"]) == (TABLE_BLOCK, FURNACE_BLOCK)
             _runtime["ladder_down"] = {C.ItemType.LADDER_DOWN.value, C.ItemType.LADDER_DOWN_BLOCKED.value}
             _runtime["ladder_up"] = C.ItemType.LADDER_UP.value
+            _runtime["item_names"] = {C.ItemType.TORCH.value: "a torch", C.ItemType.LADDER_DOWN.value: "the ladder down",
+                                      C.ItemType.LADDER_UP.value: "the ladder up",
+                                      C.ItemType.LADDER_DOWN_BLOCKED.value: "the ladder down (closed)"}
+            _runtime["solid_names"] = {_runtime["block_names"][b] for b in C.SOLID_BLOCKS}
             _runtime["kills_required"] = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
             _runtime.update(
                 weights=np.asarray(C.ACHIEVEMENT_REWARD_MAP, dtype=float),
@@ -323,8 +338,9 @@ _CRAFTAX_EXAMPLE = (
 # children without this block and 19/120 with it.
 RECIPES_PROMPT = (
     "RECIPES (the game's exact rules)\n"
-    "- PLACE_TABLE: uses 2 wood; the cell you face must be free.\n"
-    "- PLACE_FURNACE: uses 1 stone; the cell you face must be free.\n"
+    f"- PLACE_TABLE: uses 2 wood; {PLACE_CELLS['PLACE_TABLE']}.\n"
+    f"- PLACE_FURNACE: uses 1 stone; {PLACE_CELLS['PLACE_FURNACE']}.\n"
+    f"- PLACE_STONE: uses 1 stone; {PLACE_CELLS['PLACE_STONE']}.\n"
     "- MAKE_WOOD_PICKAXE: uses 1 wood, with a table within one step of you.\n"
     "- MAKE_STONE_PICKAXE: uses 1 wood and 1 stone, with a table within one step of you.\n"
     "- MAKE_IRON_PICKAXE: uses 1 wood, 1 stone, 1 coal and 1 iron, with a table AND a furnace both "
@@ -476,8 +492,18 @@ def _failed_build(name: str, before: dict) -> str:
     needs = [f"{n} {k} (you have {items[k]})" for k, n in PLACEMENTS[name].items() if items[k] < n]
     if needs:
         return "nothing placed: needs " + ", ".join(needs)
-    target = "a creature" if before["mob_ahead"] else before["ahead"]
-    return f"nothing placed: the cell ahead ({target}) can't take it"
+    block, item = before["ahead"], before.get("item_ahead")
+    if block == "the map edge":
+        return "nothing placed: you face the map edge"
+    if item:
+        return f"nothing placed: the cell ahead ({block}) has {item} on it; {PLACE_CELLS[name]}"
+    if name == "PLACE_PLANT" and block != "grass":
+        return f"nothing placed: a sapling only goes on grass, the cell ahead is {block}"
+    if name == "PLACE_TORCH" and block not in TORCH_CELLS:
+        return f"nothing placed: a torch only goes on grass, sand or path, the cell ahead is {block}"
+    if block in _runtime.get("solid_names", ()):
+        return f"nothing placed: the cell ahead ({block}) is solid; {PLACE_CELLS[name]}"
+    return f"nothing placed: the cell ahead ({block}) can't take it; {PLACE_CELLS[name]}"
 
 
 class CraftaxGame:
@@ -691,6 +717,8 @@ class CraftaxGame:
             "pos": (r, c), "floor": level, "facing": int(np.asarray(st.player_direction)),
             "ahead": rt["block_names"].get(int(game_map[tr, tc]), "?") if inside else "the map edge",
             "mob_ahead": bool(np.asarray(st.mob_map[level, tr, tc])) if inside else False,
+            "item_ahead": rt["item_names"].get(int(np.asarray(st.item_map[level, tr, tc]))) if inside else None,
+            "cell_ahead": (tr, tc),
             "near_table": bool((near == rt["table"]).any()), "near_furnace": bool((near == rt["furnace"]).any()),
             "achievements": len(self.achievements),
             "under": int(np.asarray(st.item_map[level, r, c])), "kills": int(np.asarray(st.monsters_killed[level])),
@@ -747,6 +775,12 @@ class CraftaxGame:
                     what = f"no effect on {target}"
         elif name in ("DESCEND", "ASCEND"):
             what = f"no effect: {self._ladder_why(name, before)}"
+        elif name in PLACEMENTS and changes and all(
+                before["items"][k] - after["items"][k] == n for k, n in PLACEMENTS[name].items()):
+            cell = before.get("cell_ahead")
+            at = f" at {place(before['floor'], cell)}" if cell else ""
+            on = f" (on {before['ahead']})" if before["ahead"] not in ("grass", "path", "?") else ""
+            what = f"placed {PLACED[name]} in front of you{at}{on}: " + ", ".join(changes)
         elif changes:
             what = ", ".join(changes)
         elif name in RECIPES or name in PLACEMENTS:

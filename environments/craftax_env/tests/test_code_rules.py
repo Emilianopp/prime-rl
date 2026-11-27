@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from craftax_env import glyph
 from craftax_env.rules import EMPTY, HEADER, ConfirmedRules
 from craftax_env.segments import MEMORY_NOTES_REQUEST_LESSONS, MEMORY_PROMPT_LESSONS, MEMORY_TURN_NOTE_LESSONS
 from craftax_env.taskset import child_task
@@ -40,7 +41,7 @@ def test_builds_are_written_from_what_happened():
     assert rules.lines() == ["- MAKE_IRON_PICKAXE: worked at turn 9. Uses 1 wood, 1 stone, 1 iron, 1 coal, with a table and a furnace within one step."]
     assert not rules.observe("MAKE_IRON_PICKAXE", snap(**full), snap(**full), 10)  # a later failure changes nothing
     assert rules.observe("PLACE_TABLE", snap(wood=3), snap(wood=1), 11)
-    assert rules.lines()[0] == "- PLACE_TABLE: worked at turn 11. Uses 2 wood; the cell you face must be free."
+    assert rules.lines()[0] == f"- PLACE_TABLE: worked at turn 11. Uses 2 wood; {glyph.PLACE_CELLS['PLACE_TABLE']}."
     # an "equal or better" refusal has nothing missing: no line
     assert not rules.observe("MAKE_WOOD_PICKAXE", snap(wood=1, table=True, pickaxe=2), snap(wood=1, table=True, pickaxe=2), 12)
     assert "MAKE_WOOD_PICKAXE" not in rules.text()

@@ -107,7 +107,7 @@ class ConfirmedRules:
             costs = glyph.RECIPES[name][0] if name in glyph.RECIPES else glyph.PLACEMENTS[name]
             stations = glyph.RECIPES[name][1] if name in glyph.RECIPES else ()
             if name in self.done:
-                tail = "; the cell you face must be free" if name in glyph.PLACEMENTS else _stations(stations)
+                tail = f"; {glyph.PLACE_CELLS[name]}" if name in glyph.PLACEMENTS else _stations(stations)
                 lit = f" It lit up to {self.lit} cells around it that had no light." if name == "PLACE_TORCH" and self.lit else ""
                 out.append(f"- {name}: worked at turn {self.done[name]}. Uses {_amount(costs)}{tail}.{lit}")
             elif name in self.needs:

@@ -235,7 +235,10 @@ def test_failed_build_reasons():
     )
     snap["items"] |= {"wood": 3, "pickaxe": 1}
     assert glyph._failed_build("MAKE_WOOD_PICKAXE", snap) == "nothing made: you already have an equal or better pickaxe"
-    assert glyph._failed_build("PLACE_TABLE", snap) == "nothing placed: the cell ahead (water) can't take it"
+    glyph.CraftaxGame(seed=3)  # loads the block tables (solid blocks) the reasons use
+    snap["ahead"] = "stone"  # water takes a table in Craftax; a solid block does not
+    assert glyph._failed_build("PLACE_TABLE", snap) == (
+        "nothing placed: the cell ahead (stone) is solid; " + glyph.PLACE_CELLS["PLACE_TABLE"])
 
 
 def test_multi_actions_and_feedback_in_a_run(tmp_path, monkeypatch):
