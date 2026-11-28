@@ -254,6 +254,19 @@ class TreeSamplerConfig(BaseConfig):
     world_patience: int = Field(8, ge=1)
     """`puct_scope = "world"`: a world is dropped after this many expansions in a row without raising its best value."""
 
+    world_hope: Literal["value", "depth"] = "value"
+    """`puct_scope = "world"`: what counts as progress for `world_patience`. `value`: any rise of the world's best
+    value (or, with `depth_key`, a branch further down than the world has been). `depth`: only getting further
+    down counts: a branch further down by `depth_key` (craftax: a deeper floor seen, or a kill toward that
+    floor's ladder), on a deeper `level_key` than the world has stood on, or with a new tier of the tech tree
+    (`TIERS`: wood, table, ... diamond). A higher value alone (a side achievement, tools rebuilt after a death,
+    health) is not progress, so a world that only gathers points runs out of patience."""
+
+    world_patience_levels: list[int] | None = None
+    """`puct_scope = "world"`: the patience of a world by the level of the deepest saved game it holds
+    (`level_key`): entry i for level i, the last entry for every level below. Replaces `world_patience` x
+    `level_patience_factor` ** level when set (e.g. [48, 64]: 48 expansions on floor 0, 64 on floor 1 and below)."""
+
     puct_c: float = Field(1.0, ge=0)
     """The exploration coefficient of the `puct` rule."""
 
@@ -379,6 +392,10 @@ class TreeSamplerConfig(BaseConfig):
             raise ValueError('fill_worlds needs selection = "puct", puct_scope = "world" and max_roots')
         if self.level_patience_factor > 1 and not self.level_key:
             raise ValueError("level_patience_factor needs a level_key")
+        if self.world_patience_levels is not None and (not self.world_patience_levels or min(self.world_patience_levels) < 1):
+            raise ValueError("world_patience_levels needs at least one entry, each at least 1")
+        if self.world_patience_levels and len(self.world_patience_levels) > 1 and not self.level_key:
+            raise ValueError("world_patience_levels with more than one entry needs a level_key")
         return self
 
     archive_size: int = Field(256, ge=1)

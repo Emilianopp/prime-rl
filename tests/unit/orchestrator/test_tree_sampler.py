@@ -841,3 +841,95 @@ def test_draw_level_factor_prefers_the_deepest_level_and_fades_with_tries(tmp_pa
     assert sampler._draw_weights([dead, alive]) == pytest.approx([0.5 / (1 + dead.get("x", 0)) ** 0.5, 1.0])
     with pytest.raises(ValidationError):
         TreeSamplerConfig(selection="puct", draw_level_factor=10.0)  # needs a level_key
+
+
+def gained(task: vf.Task, tmp_path, value: float, *, floor: int = 0, depth: float | None = None,
+           achievements: tuple[str, ...] = ("collect_wood",)) -> vf.Episode:
+    episode = floored(task, tmp_path, value, floor)
+    info = episode.traces[0].info["crafter"]
+    info["achievements"] = list(achievements)
+    if depth is not None:
+        info["depth_progress"] = depth
+    return episode
+
+
+def test_world_hope_depth_ignores_value_gains_and_retires_the_world(tmp_path):
+    def retired_after(hope: str) -> int:
+        sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, level_key="floor",
+                                depth_key="depth_progress", world_hope=hope)
+        root = next(sampler)
+        sampler.observe([gained(root, tmp_path, 1.0, depth=0.0)])
+        for done in range(1, 20):
+            task = next(sampler)  # every expansion raises the value, never the depth
+            sampler.observe([gained(task, tmp_path, 1.0 + done, depth=0.0)])
+            if sampler.worlds_retired:
+                return done
+        return 20
+
+    assert retired_after("value") == 20
+    assert retired_after("depth") == 3
+
+
+def test_world_hope_depth_counts_floors_kills_and_tech_tiers(tmp_path):
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=2, level_key="floor",
+                            depth_key="depth_progress", world_hope="depth")
+    root = next(sampler)
+    sampler.observe([gained(root, tmp_path, 1.0, depth=0.0)])
+    steps = [  # each is progress; two stale expansions in a row would retire the world
+        dict(depth=0.0, achievements=("collect_wood", "place_table")),           # a new tech tier
+        dict(depth=0.0, achievements=("collect_wood", "place_table")),           # stale 1
+        dict(depth=1.0, floor=1, achievements=("collect_wood", "place_table")),  # a new floor
+        dict(depth=1.0, floor=1, achievements=("collect_wood", "place_table")),  # stale 1
+        dict(depth=1.0 + 1 / 9, floor=0, achievements=("collect_wood", "place_table")),  # a kill toward the ladder, after a death
+        dict(depth=1.0 + 1 / 9, floor=0, achievements=("collect_wood", "place_table", "eat_cow")),  # a side achievement: stale 1
+    ]
+    for step in steps:
+        task = next(sampler)
+        sampler.observe([gained(task, tmp_path, 1.0, **step)])
+    assert sampler.worlds_retired == 0
+    task = next(sampler)
+    sampler.observe([gained(task, tmp_path, 9.0, depth=1.0 + 1 / 9)])  # a higher value: still stale 2
+    assert sampler.worlds_retired == 1
+    assert sampler.metrics()["world_progress"] == 3
+
+
+def test_world_patience_levels_set_the_patience_by_floor(tmp_path):
+    def stale_expansions_survived(floor: int) -> int:
+        sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=100, level_key="floor",
+                                world_patience_levels=[2, 5], world_hope="depth")
+        root = next(sampler)
+        sampler.observe([floored(root, tmp_path, 5.0, floor)])
+        for done in range(1, 20):
+            task = next(sampler)
+            sampler.observe([floored(task, tmp_path, 0.5, 0)])
+            if sampler.worlds_retired:
+                return done
+        return 20
+
+    assert stale_expansions_survived(0) == 2
+    assert stale_expansions_survived(1) == 5
+    assert stale_expansions_survived(3) == 5  # the last entry for every floor below
+
+
+def test_world_hope_depth_survives_a_checkpoint(tmp_path):
+    sampler = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, level_key="floor",
+                            depth_key="depth_progress", world_hope="depth")
+    root = next(sampler)
+    sampler.observe([gained(root, tmp_path, 1.0, depth=0.0, achievements=("collect_wood", "place_table"))])
+    task = next(sampler)
+    sampler.observe([gained(task, tmp_path, 2.0, depth=0.0, achievements=("collect_wood", "place_table"))])
+    state = sampler.state_dict()
+    resumed = world_sampler(tmp_path, fresh_root_share=0.0, max_roots=1, world_patience=3, level_key="floor",
+                            depth_key="depth_progress", world_hope="depth")
+    resumed.load_state_dict(state)
+    world = next(iter(resumed.worlds.values()))
+    assert world["tier"] == 1 and world["stale"] == 1
+
+
+def test_world_patience_levels_validation():
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(world_patience_levels=[])
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(world_patience_levels=[0])
+    with pytest.raises(ValidationError):
+        TreeSamplerConfig(world_patience_levels=[8, 16])  # no level_key
