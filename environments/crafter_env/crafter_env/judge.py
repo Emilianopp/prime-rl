@@ -34,6 +34,7 @@ import verifiers.v1 as vf
 from pydantic import BaseModel, Field
 
 from crafter_env.capi import CrafterJudgeConfig, capi_complete
+from crafter_env.claude_cli import claude_cli_complete
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +179,13 @@ VerdictT = TypeVar("VerdictT")
 
 class _CrafterJudge(vf.Judge[VerdictT, CrafterJudgeConfig]):
     async def complete(self, messages, *, trace=None, schema=None, parse=None, **sampling):
-        if getattr(self.config, "backend", "openai") == "capi":
+        backend = getattr(self.config, "backend", "openai")
+        if backend == "capi":
             return await capi_complete(
+                self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
+            )
+        if backend == "claude_cli":
+            return await claude_cli_complete(
                 self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
             )
         return await super().complete(messages, trace=trace, schema=schema, parse=parse, **sampling)

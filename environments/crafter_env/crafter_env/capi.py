@@ -51,9 +51,10 @@ def _http_failure(stage: str, status: int) -> CAPIError:
 
 
 class CrafterJudgeConfig(vf.JudgeConfig):
-    backend: Literal["openai", "capi"] = "openai"
+    backend: Literal["openai", "capi", "claude_cli"] = "openai"
     """openai includes Gemini's compatible endpoint; capi uses
-    COPILOT_GITHUB_TOKEN or the saved CLI login directly against the Copilot API."""
+    COPILOT_GITHUB_TOKEN or the saved CLI login directly against the Copilot API;
+    claude_cli runs Claude Code headless on a Claude subscription (crafter_env.claude_cli)."""
 
 
 @lru_cache(maxsize=8)
