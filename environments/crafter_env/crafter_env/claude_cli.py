@@ -13,7 +13,8 @@ sources, so nothing from the user's own Claude Code setup reaches the judge.
 The subscription's usage limits apply (5-hour window and weekly cap); a call that hits
 them fails like any other provider failure and the judge falls back. At most
 CLAUDE_JUDGE_CONCURRENCY calls (default 4) run at once per process. Effort:
-CLAUDE_JUDGE_EFFORT (default "medium").
+CLAUDE_JUDGE_EFFORT (default "medium"). Behind a SOCKS-only judge tunnel (trillium, rorqual) the child goes
+through a local HTTP CONNECT forwarder (crafter_env.socks_connect), since Claude Code hangs on socks5h proxies.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from pydantic import BaseModel, ValidationError
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.judge import JudgeResponse
 from verifiers.v1.types import Usage
+
+from crafter_env.socks_connect import child_proxy_env
 
 SYSTEM = (
     "You grade logs of a game played by a language-model agent. Follow the grading "
@@ -62,7 +65,8 @@ def child_env() -> dict[str, str]:
     env["CLAUDE_CODE_OAUTH_TOKEN"] = _token()
     env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(os.environ.get("CLAUDE_JUDGE_CONFIG_DIR", "~/.claude-judge"))
     os.makedirs(env["CLAUDE_CONFIG_DIR"], mode=0o700, exist_ok=True)
-    return env
+    env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    return child_proxy_env(env)
 
 
 def command(model: str, effort: str, system: str = SYSTEM) -> list[str]:

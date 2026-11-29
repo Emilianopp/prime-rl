@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from crafter_env.capi import CrafterJudgeConfig, capi_complete
 from crafter_env.claude_cli import claude_cli_complete
+from crafter_env.codex_cli import codex_cli_complete
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,10 @@ class _CrafterJudge(vf.Judge[VerdictT, CrafterJudgeConfig]):
             )
         if backend == "claude_cli":
             return await claude_cli_complete(
+                self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
+            )
+        if backend == "codex_cli":
+            return await codex_cli_complete(
                 self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
             )
         return await super().complete(messages, trace=trace, schema=schema, parse=parse, **sampling)
