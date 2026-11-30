@@ -30,7 +30,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from crafter_env.judge import GroupRendezvous, _CrafterJudge, _null, usage_cost
+from crafter_env.judge import JUDGE_BACKEND_USED, GroupRendezvous, _CrafterJudge, _null, usage_cost
 from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
 
 logger = logging.getLogger(__name__)
@@ -284,8 +284,11 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
     labels = list(LABELS[:len(infos)])
     if sorted(by_label) != labels:
         raise RuntimeError(f"trajectory verdict covers branches {sorted(by_label)}, expected {labels}")
+    used = JUDGE_BACKEND_USED.get()
+    fell_back = used is not None and used != f"{getattr(judge.config, 'backend', 'openai')}:{judge.config.model}"
     return [{"score": trajectory_score(v.advance, v.choice, v.waste), "advance": v.advance, "choice": v.choice,
-             "waste": v.waste, "worked_on": v.worked_on, "branch": label, "failed": False}
+             "waste": v.waste, "worked_on": v.worked_on, "branch": label, "failed": False, "judge_backend": used,
+             "judge_fallback": fell_back}
             for label, v in ((label, by_label[label]) for label in labels)]
 
 
@@ -366,6 +369,7 @@ def apply_trajectory(
     trace.record_reward("trajectory", score, weight)
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
+        "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
         **{f"trajectory_{g}": float(verdict[g]) for g in GRADES},
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
@@ -378,6 +382,7 @@ def apply_trajectory(
         _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
                            "depth": info.get("depth"), "seed": info.get("seed"), "trajectory_score": score,
                            **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, "judge_failed": False,
+                           "judge_backend": verdict.get("judge_backend"),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            "at": time.time(), **timing, **(cost or {})})
     return score

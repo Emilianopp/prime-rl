@@ -24,6 +24,7 @@ the judge was down.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -38,6 +39,12 @@ from crafter_env.claude_cli import claude_cli_complete
 from crafter_env.codex_cli import codex_cli_complete
 
 logger = logging.getLogger(__name__)
+
+JUDGE_BACKEND_USED: contextvars.ContextVar[str | None] = contextvars.ContextVar("judge_backend_used", default=None)
+"""`backend:model` of the judge that answered the last `complete` in this task (main judge or its fallback)."""
+_LIMIT_WORDS = ("429", "rate limit", "rate_limit", "usage limit", "limit reached", "hit your limit", "quota",
+                "exceeded", "overloaded", "too many requests")
+_down_until: dict[str, float] = {}  # main judge -> time before which every call goes to the fallback
 
 # --- what the judge costs ---------------------------------------------------------
 # USD per 1M tokens (input, output incl. thinking, cached input), from
@@ -179,21 +186,47 @@ VerdictT = TypeVar("VerdictT")
 
 
 class _CrafterJudge(vf.Judge[VerdictT, CrafterJudgeConfig]):
-    async def complete(self, messages, *, trace=None, schema=None, parse=None, **sampling):
-        backend = getattr(self.config, "backend", "openai")
+    async def _complete_on(self, config, messages, *, trace=None, schema=None, parse=None, **sampling):
+        backend = getattr(config, "backend", "openai")
         if backend == "capi":
-            return await capi_complete(
-                self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
-            )
+            return await capi_complete(config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling)
         if backend == "claude_cli":
             return await claude_cli_complete(
-                self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
+                config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
             )
         if backend == "codex_cli":
             return await codex_cli_complete(
-                self.config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
+                config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
             )
         return await super().complete(messages, trace=trace, schema=schema, parse=parse, **sampling)
+
+    async def complete(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        config = self.config
+        main = f"{getattr(config, 'backend', 'openai')}:{config.model}"
+        fallback = getattr(config, "fallback_backend", None)
+        kw = dict(trace=trace, schema=schema, parse=parse, **sampling)
+        if not fallback:
+            response = await self._complete_on(config, messages, **kw)
+            JUDGE_BACKEND_USED.set(main)
+            return response
+        if time.time() >= _down_until.get(main, 0.0):
+            try:
+                response = await self._complete_on(config, messages, **kw)
+                JUDGE_BACKEND_USED.set(main)
+                return response
+            except Exception as exc:
+                text = str(exc).lower()
+                if any(w in text for w in _LIMIT_WORDS):
+                    _down_until[main] = time.time() + config.fallback_cooldown_s
+                    logger.warning("judge %s hit a limit (%s): fallback %s for %.0f s", main, exc, fallback,
+                                   config.fallback_cooldown_s)
+                else:
+                    logger.warning("judge %s failed (%s): this call goes to the fallback %s", main, exc, fallback)
+        fb_config = config.model_copy(update={"backend": fallback, "model": config.fallback_model or config.model,
+                                              "fallback_backend": None})
+        response = await self._complete_on(fb_config, messages, **kw)
+        JUDGE_BACKEND_USED.set(f"{fallback}:{fb_config.model}")
+        return response
 
 
 class CrafterJudge(_CrafterJudge[JudgeVerdict]):
