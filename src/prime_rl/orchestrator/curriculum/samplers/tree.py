@@ -122,6 +122,7 @@ class TreeSampler(TaskSampler):
         # puct_scope = "world": root id -> {"n" expansions, "best" value, "stale" expansions without a new best}
         self.worlds: dict[str, dict[str, Any]] = {}
         self.worlds_retired = 0
+        self.worlds_culled, self.last_cull_step = 0, 0  # world_cull_every
         self.world_progress = 0  # world reports that counted as progress (reset the world's patience)
         # archive picks, and those that went back: the node is above the deepest node of its world that could be picked
         self.puct_picks, self.backtracks, self.backtrack_layers = 0, 0, 0
@@ -311,6 +312,37 @@ class TreeSampler(TaskSampler):
 
     def set_step(self, step: int) -> None:
         self.step = int(step)
+        every = self.config.world_cull_every
+        if every and self.config.selection == "puct" and self.step >= self.last_cull_step + every and self._cull():
+            self.last_cull_step = self.step
+
+    def _cull_key(self, root: str) -> tuple[float, float, float, float]:
+        """How far a world got, for `world_cull_every`: the deepest level of a saved game it holds, its furthest
+        tech tier, the furthest it got by `depth_key`, its best value (higher is further)."""
+        world = self.worlds[root]
+        held = max((self._level(n) for n in self.archive.values() if n["root"] == root), default=0.0)
+        return (held, float(world.get("tier", -1)), float(world.get("deepest", 0.0)), float(world.get("best", 0.0)))
+
+    def _cull(self) -> bool:
+        """Drop the worst world that has had its grace period and has nothing in flight (True when one was dropped)."""
+        flying = {sent.get("root") for sent in self.puct_inflight.values()}
+        ready = [r for r, w in self.worlds.items()
+                 if r not in flying and w.get("e", w["n"]) >= self.config.world_cull_min_expansions]
+        if not ready:
+            return False
+        root = min(ready, key=self._cull_key)
+        self._retire_world(root)
+        self.worlds_culled += 1
+        return True
+
+    def _retire_world(self, root: str, branches: Sequence[dict[str, Any]] = ()) -> None:
+        for child in branches:
+            self._delete_state(child)
+        for old in [n for n in self.archive.values() if n["root"] == root]:
+            del self.archive[old["id"]]
+            self._delete_state(old)
+        del self.worlds[root]
+        self.worlds_retired += 1
 
     def _cap_now(self) -> int:
         """The depth cap a world started now gets (max_depth_schedule, else max_depth)."""
@@ -593,7 +625,7 @@ class TreeSampler(TaskSampler):
             # a world with no saved game (death_key: every first branch died) could never be expanded or retired
             if branches and (self.config.max_roots is None or len(self.worlds) < self.config.max_roots):
                 # a new world starts level with the least expanded one, so it does not take every pick to catch up
-                world = self.worlds[root] = {"n": min((w["n"] for w in self.worlds.values()), default=0), "best": max(values, default=0.0), "stale": 0,
+                world = self.worlds[root] = {"n": min((w["n"] for w in self.worlds.values()), default=0), "e": 0, "best": max(values, default=0.0), "stale": 0,
                                                "deepest": max(depths, default=0.0), "tier": self._tier(branches),
                                                "level": max((self._level(n) for n in branches), default=0.0),
                                                "f": min((w.get("f", 0) for w in self.worlds.values()), default=0)}
@@ -603,6 +635,7 @@ class TreeSampler(TaskSampler):
                 self._delete_state(child)
             return False
         world["n"] += 1
+        world["e"] = world.get("e", world["n"] - 1) + 1  # its own expansions ("n" starts level with the least expanded world)
         best, deepest = max(values, default=-math.inf), max(depths, default=-math.inf)
         further = deepest > world.get("deepest", 0.0)
         tier, level = self._tier(branches), max((self._level(n) for n in branches), default=0.0)
@@ -623,13 +656,7 @@ class TreeSampler(TaskSampler):
         else:
             patience = self.config.world_patience * self.config.level_patience_factor ** top
         if world["stale"] >= patience and not still_flying:
-            for child in branches:
-                self._delete_state(child)
-            for old in [n for n in self.archive.values() if n["root"] == root]:
-                del self.archive[old["id"]]
-                self._delete_state(old)
-            del self.worlds[root]
-            self.worlds_retired += 1
+            self._retire_world(root, branches)
             return False
         return True
 
@@ -707,6 +734,7 @@ class TreeSampler(TaskSampler):
             "puct": {"archive": list(self.archive.values()), "expansions": self.puct_expansions, "fresh_issued": self.fresh_issued,
                      "reexpansions": self.reexpansions, "evicted": self.archive_evicted,
                      "worlds": self.worlds, "worlds_retired": self.worlds_retired, "world_progress": self.world_progress,
+                     "cull": [self.worlds_culled, self.last_cull_step],
                      "picks": [self.puct_picks, self.backtracks, self.backtrack_layers],
                      "retries": [self.lost_expansions, self.retry_picks, self.kept_by_key],
                      "frontier": [self.frontier_picks, self.attempt_prompts, self.died_branches, self.lesson_prompts, self.lessons_kept],
@@ -756,6 +784,7 @@ class TreeSampler(TaskSampler):
         self.reexpansions, self.archive_evicted = int(puct.get("reexpansions", 0)), int(puct.get("evicted", 0))
         self.worlds, self.worlds_retired = dict(puct.get("worlds", {})), int(puct.get("worlds_retired", 0))
         self.world_progress = int(puct.get("world_progress", 0))
+        self.worlds_culled, self.last_cull_step = (int(x) for x in puct.get("cull", (0, 0)))
         self.puct_picks, self.backtracks, self.backtrack_layers = (int(x) for x in puct.get("picks", (0, 0, 0)))
         self.lost_expansions, self.retry_picks, self.kept_by_key = (int(x) for x in puct.get("retries", (0, 0, 0)))
         self._fresh_base = (self.fresh_issued, self.expansions)
@@ -781,6 +810,7 @@ class TreeSampler(TaskSampler):
                 "backtrack_mean_layers": self.backtrack_layers / max(1, self.backtracks),
                 "worlds_active": float(len(self.worlds)),
                 "worlds_retired": float(self.worlds_retired),
+                "worlds_culled": float(self.worlds_culled),
                 "world_progress": float(self.world_progress),
                 "worlds_started": float(len(self.worlds) + self.worlds_retired),
                 "world_expansions_max_share": max((w["n"] for w in self.worlds.values()), default=0) / max(1, sum(w["n"] for w in self.worlds.values())),

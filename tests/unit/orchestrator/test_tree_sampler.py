@@ -933,3 +933,64 @@ def test_world_patience_levels_validation():
         TreeSamplerConfig(world_patience_levels=[0])
     with pytest.raises(ValidationError):
         TreeSamplerConfig(world_patience_levels=[8, 16])  # no level_key
+
+
+def cull_sampler(tmp_path, **kw) -> TreeSampler:
+    return world_sampler(tmp_path, **{"fresh_root_share": 0.0, "max_roots": 3, "world_patience": 1000, "level_key": "floor",
+                                      "fill_worlds": True, "world_cull_every": 5, "world_cull_min_expansions": 2, **kw})
+
+
+def grow_worlds(sampler: TreeSampler, tmp_path, floors: dict[int, int], rounds: int) -> dict[str, int]:
+    """Start the worlds, then give each `rounds` expansions; world i (by start order) stays on floors[i]."""
+    order: dict[str, int] = {}
+    for _ in range(3):
+        task = next(sampler)
+        root = task.data.info["node"]["root"]
+        order[root] = len(order)
+        sampler.observe([floored(task, tmp_path, 1.0, floors[order[root]])])
+    for r in range(rounds * 3):
+        task = next(sampler)
+        root = task.data.info["node"]["root"]
+        sampler.observe([floored(task, tmp_path, 2.0 + r, floors[order[root]])])
+    return order
+
+
+def test_world_cull_drops_the_shallowest_world_every_n_steps(tmp_path):
+    sampler = cull_sampler(tmp_path)
+    order = grow_worlds(sampler, tmp_path, {0: 1, 1: 0, 2: 2}, rounds=2)
+    shallow = next(r for r, i in order.items() if i == 1)
+    sampler.set_step(4)
+    assert sampler.worlds_culled == 0  # not yet every 5 steps
+    sampler.set_step(5)
+    assert sampler.worlds_culled == 1 and shallow not in sampler.worlds and len(sampler.worlds) == 2
+    assert not any(n["root"] == shallow for n in sampler.archive.values())
+    assert next(sampler).data.info["node"]["depth"] == 0  # its place goes to a new world
+    sampler.set_step(6)
+    assert sampler.worlds_culled == 1  # the next cull is at step 10
+    assert sampler.metrics()["worlds_culled"] == 1
+
+
+def test_world_cull_waits_for_the_grace_period_and_skips_worlds_in_flight(tmp_path):
+    sampler = cull_sampler(tmp_path, world_cull_min_expansions=3)
+    grow_worlds(sampler, tmp_path, {0: 0, 1: 0, 2: 0}, rounds=2)
+    sampler.set_step(5)
+    assert sampler.worlds_culled == 0  # nobody has 3 expansions of its own yet: no cull, retried at the next step
+    for _ in range(3):
+        task = next(sampler)
+        sampler.observe([floored(task, tmp_path, 50.0, 0)])
+    busy = next(sampler)  # in flight: its world cannot be dropped
+    sampler.set_step(6)
+    assert sampler.worlds_culled == 1 and busy.data.info["node"]["root"] in sampler.worlds
+
+
+def test_world_cull_survives_a_checkpoint(tmp_path):
+    sampler = cull_sampler(tmp_path)
+    grow_worlds(sampler, tmp_path, {0: 1, 1: 0, 2: 2}, rounds=2)
+    sampler.set_step(5)
+    state = sampler.state_dict()
+    resumed = cull_sampler(tmp_path)
+    resumed.load_state_dict(state)
+    assert (resumed.worlds_culled, resumed.last_cull_step) == (1, 5)
+    assert all("e" in w for w in resumed.worlds.values())
+    resumed.set_step(7)
+    assert resumed.worlds_culled == 1

@@ -267,6 +267,15 @@ class TreeSamplerConfig(BaseConfig):
     (`level_key`): entry i for level i, the last entry for every level below. Replaces `world_patience` x
     `level_patience_factor` ** level when set (e.g. [48, 64]: 48 expansions on floor 0, 64 on floor 1 and below)."""
 
+    world_cull_every: int | None = Field(None, ge=1)
+    """`puct_scope = "world"`: every this many training steps the worst world is dropped, which frees its place
+    for a new world (`fill_worlds`). Worst = lowest by (the deepest `level_key` level of a saved game it holds,
+    its furthest tech tier, the furthest it got by `depth_key`, its best value), among the worlds with at least
+    `world_cull_min_expansions` expansions of their own and none in flight. On top of `world_patience`."""
+
+    world_cull_min_expansions: int = Field(24, ge=0)
+    """`world_cull_every`: a world is not dropped before this many expansions of its own (the grace period)."""
+
     puct_c: float = Field(1.0, ge=0)
     """The exploration coefficient of the `puct` rule."""
 
