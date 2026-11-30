@@ -279,6 +279,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     segments.TurnsLost; a move back to a visited cell still counts as a move). Without it the flat
     bonus is the largest signal on the action turns whenever a sibling group ties, and it pays for
     turns that change nothing (run 687764, steps 76-83). Logged as ``valid_action_unrewarded``."""
+    valid_action_bonus_per_action: bool = False
+    """Pay ``valid_action_bonus`` per action that did something: a reply gets ``valid_action_bonus *
+    useful / max_actions_per_turn``, useful = its played actions minus the ones that did nothing (as
+    ``valid_action_bonus_effective``, which this implies; a move back to a visited cell still counts as a
+    move). Four useful actions earn the same in one reply or in four, so the bonus counts useful play, not
+    replies, and extra actions that do nothing add nothing. Logged as ``valid_action_useful`` (useful actions)
+    and ``valid_action_bonus_total``."""
     missing_notes_penalty: float = Field(0.0, ge=0.0)
     """Segments: per-reply credit for a notes reply that the notes check refuses (an action tag, no
     <notes> tag, under 80 characters), the retry's reply too: ``min(advantage, 0) -
@@ -518,6 +525,19 @@ def request_node_bonuses(trace: Any, ordinals: list[int], bonus: float) -> int:
     """Ask the orchestrator to add ``bonus`` to these sampled replies' advantages:
     ``trace.info["node_bonuses"]`` (prime_rl.orchestrator.algo.routing.apply_node_bonuses)."""
     return request_node_credits(trace, "node_bonuses", ordinals, bonus)
+
+
+def valid_action_bonuses(replies: list[int], played: dict[int, int], lost_by: dict[int, int], bonus: float,
+                         max_actions: int, per_action: bool) -> dict[int, float]:
+    """The valid-action bonus of each reply that played (1-based sampled ordinals) under
+    ``valid_action_bonus_effective``: replies whose actions all did nothing get none; the others get
+    ``bonus``, or with ``per_action`` ``bonus * useful / max_actions`` (useful = played - lost)."""
+    out = {}
+    for r in replies:
+        useful = max(played.get(r, 0) - lost_by.get(r, 0), 0)
+        if useful > 0:
+            out[r] = bonus * min(useful, max_actions) / max(max_actions, 1) if per_action else bonus
+    return out
 
 
 def strip_memory_tags(text: str) -> str:
@@ -1118,7 +1138,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         notes, retry_reason, notes_retried, continues = None, None, False, False
         facts: str | None = None  # code_facts: the known places + event log the notes turn showed
         wasted = TurnsLost() if segmented and cfg.code_facts else None  # code_facts: turns that changed nothing
-        effective_bonus = cfg.valid_action_bonus > 0 and cfg.valid_action_bonus_effective
+        effective_bonus = cfg.valid_action_bonus > 0 and (cfg.valid_action_bonus_effective or cfg.valid_action_bonus_per_action)
         lost_turns = wasted if wasted is not None else (TurnsLost() if effective_bonus else None)
         played_counts: dict[int, int] = {}  # valid_action_bonus_effective: reply ordinal -> actions played
         sampled_before_notes = None  # sampled nodes before the notes request (train_on_notes = False)
@@ -1441,11 +1461,17 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         memory_checked = check_memory(memory.entries, memory_before) if memory is not None else None  # this segment's lines
         forfeit_penalized = request_node_penalties(trace, failed_replies, cfg.forfeit_penalty) if failed_replies else 0
         notes_penalized = request_node_penalties(trace, bad_notes_replies, cfg.missing_notes_penalty) if bad_notes_replies else 0
-        valid_action_unrewarded = 0
-        if effective_bonus:  # a reply whose every action did nothing gets no bonus
-            paid = [r for r in played_replies if played_counts.get(r, 0) > lost_turns.lost_by.get(r, 0)]
-            valid_action_unrewarded, played_replies = len(played_replies) - len(paid), paid
-        valid_action_rewarded = request_node_bonuses(trace, played_replies, cfg.valid_action_bonus) if played_replies else 0
+        valid_action_unrewarded, valid_action_useful, valid_action_total = 0, 0, 0.0
+        if effective_bonus:  # a reply whose every action did nothing gets no bonus; per_action: pay per useful action
+            pay = valid_action_bonuses(played_replies, played_counts, lost_turns.lost_by, cfg.valid_action_bonus,
+                                       max_actions, cfg.valid_action_bonus_per_action)
+            valid_action_unrewarded = len(played_replies) - len(pay)
+            valid_action_useful = sum(max(played_counts.get(r, 0) - lost_turns.lost_by.get(r, 0), 0) for r in played_replies)
+            valid_action_rewarded = sum(request_node_bonuses(trace, [r], b) for r, b in pay.items())
+            valid_action_total = float(sum(pay.values()))
+        else:
+            valid_action_rewarded = request_node_bonuses(trace, played_replies, cfg.valid_action_bonus) if played_replies else 0
+            valid_action_total = valid_action_rewarded * cfg.valid_action_bonus
         trace_id = getattr(trace, "id", None) or uuid.uuid4().hex
         depth = int(node.get("depth", 0)) + 1 if segmented else 0
         record = summary = state_path = state_sha = None
@@ -1520,6 +1546,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "notes_penalized": float(notes_penalized),
                 "valid_action_rewarded": float(valid_action_rewarded),
                 "valid_action_unrewarded": float(valid_action_unrewarded),
+                "valid_action_useful": float(valid_action_useful),
+                "valid_action_bonus_total": float(valid_action_total),
                 **memory_metrics(memory, memory_before),
                 **({"rules_lines": float(len(rules.lines())), "rules_new": float(len(rules.lines()) - rules_before),
                     "rules_done": float(len(rules.done))} if rules is not None else {}),

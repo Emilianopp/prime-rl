@@ -155,3 +155,31 @@ def test_turns_lost_names_the_reply():
     t.observe("DO", "DO: no effect on grass.", snap(), snap(), owner=6)
     t.observe("NOOP", "NOOP: no visible effect.", snap(), snap(), owner=6)
     assert t.lost_by == {0: 1, 3: 1, 6: 2}
+
+
+def test_per_action_bonus_pays_useful_actions_not_replies():
+    from craftax_env.taskset import valid_action_bonuses
+
+    # replies 1-4: 4 played / 0 lost, 4 / 3 lost, 1 / 0, 1 / 1 (a lone bump); max 4 actions per reply
+    played, lost = {1: 4, 2: 4, 3: 1, 4: 1}, {2: 3, 4: 1}
+    flat = valid_action_bonuses([1, 2, 3, 4], played, lost, 0.25, 4, per_action=False)
+    assert flat == {1: 0.25, 2: 0.25, 3: 0.25}  # effective: a reply is paid in full if one action did something
+    per = valid_action_bonuses([1, 2, 3, 4], played, lost, 0.25, 4, per_action=True)
+    assert per == {1: 0.25, 2: 0.0625, 3: 0.0625}  # per useful action: 0.25 / 4 each; the lone bump gets nothing
+    # four useful actions earn the same in one reply or in four
+    one = valid_action_bonuses([1], {1: 4}, {}, 0.25, 4, per_action=True)
+    four = valid_action_bonuses([1, 2, 3, 4], {r: 1 for r in (1, 2, 3, 4)}, {}, 0.25, 4, per_action=True)
+    assert sum(one.values()) == sum(four.values()) == 0.25
+    assert all(v >= 0 for v in per.values())  # never a penalty
+
+
+def test_per_action_bonus_in_a_rollout(tmp_path):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    eff, _ = run(tmp_path / "a", valid_action_bonus=0.25, valid_action_bonus_effective=True)
+    per, _ = run(tmp_path / "b", valid_action_bonus=0.25, valid_action_bonus_per_action=True)
+    me, mp = eff.trace.metrics, per.trace.metrics
+    # one action per reply here: per useful action = the effective bonus
+    assert mp["valid_action_rewarded"] == me["valid_action_rewarded"] and mp["valid_action_unrewarded"] == me["valid_action_unrewarded"]
+    assert mp["valid_action_bonus_total"] == me["valid_action_bonus_total"] == 0.25 * me["valid_action_rewarded"]
+    assert mp["valid_action_useful"] == mp["valid_action_rewarded"]
+    assert sorted(b for _, b in per.trace.info["node_bonuses"]) == [0.25] * int(mp["valid_action_rewarded"])
