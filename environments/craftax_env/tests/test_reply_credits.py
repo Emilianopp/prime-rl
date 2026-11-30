@@ -183,3 +183,13 @@ def test_per_action_bonus_in_a_rollout(tmp_path):
     assert mp["valid_action_bonus_total"] == me["valid_action_bonus_total"] == 0.25 * me["valid_action_rewarded"]
     assert mp["valid_action_useful"] == mp["valid_action_rewarded"]
     assert sorted(b for _, b in per.trace.info["node_bonuses"]) == [0.25] * int(mp["valid_action_rewarded"])
+
+
+def test_useful_share_bonus_has_the_same_maximum_for_one_or_four_actions():
+    from craftax_env.taskset import valid_action_bonuses
+
+    # replies 1-5: 1/1 useful, 4/4, 2 of 4 useful, a lone bump (0/1), 4 played all lost
+    played, lost = {1: 1, 2: 4, 3: 4, 4: 1, 5: 4}, {3: 2, 4: 1, 5: 4}
+    pay = valid_action_bonuses([1, 2, 3, 4, 5], played, lost, 0.5, 4, per_action=True, useful_share=True)
+    assert pay == {1: 0.5, 2: 0.5, 3: 0.25}  # the most a reply earns does not depend on how many it played
+    assert max(pay.values()) == 0.5 and all(v >= 0 for v in pay.values())

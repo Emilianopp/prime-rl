@@ -286,6 +286,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     move). Four useful actions earn the same in one reply or in four, so the bonus counts useful play, not
     replies, and extra actions that do nothing add nothing. Logged as ``valid_action_useful`` (useful actions)
     and ``valid_action_bonus_total``."""
+    valid_action_bonus_useful_share: bool = False
+    """Pay ``valid_action_bonus`` by the share of a reply's played actions that did something: ``bonus *
+    useful / played`` (useful as in ``valid_action_bonus_effective``, which this implies). A reply earns the
+    full bonus with 1 useful action of 1 or 4 of 4, so the most a reply can earn does not grow with the number
+    of actions (user, 2026-11-30: one or four actions, the same maximum; ``valid_action_bonus_per_action``
+    paid up to 4x more for 4 actions and the model learned to write 100-tag action lists). Wins over
+    ``valid_action_bonus_per_action`` when both are set."""
     missing_notes_penalty: float = Field(0.0, ge=0.0)
     """Segments: per-reply credit for a notes reply that the notes check refuses (an action tag, no
     <notes> tag, under 80 characters), the retry's reply too: ``min(advantage, 0) -
@@ -528,15 +535,20 @@ def request_node_bonuses(trace: Any, ordinals: list[int], bonus: float) -> int:
 
 
 def valid_action_bonuses(replies: list[int], played: dict[int, int], lost_by: dict[int, int], bonus: float,
-                         max_actions: int, per_action: bool) -> dict[int, float]:
+                         max_actions: int, per_action: bool, useful_share: bool = False) -> dict[int, float]:
     """The valid-action bonus of each reply that played (1-based sampled ordinals) under
     ``valid_action_bonus_effective``: replies whose actions all did nothing get none; the others get
-    ``bonus``, or with ``per_action`` ``bonus * useful / max_actions`` (useful = played - lost)."""
+    ``bonus``, with ``useful_share`` ``bonus * useful / played``, or with ``per_action``
+    ``bonus * useful / max_actions`` (useful = played - lost)."""
     out = {}
     for r in replies:
-        useful = max(played.get(r, 0) - lost_by.get(r, 0), 0)
+        n = played.get(r, 0)
+        useful = max(n - lost_by.get(r, 0), 0)
         if useful > 0:
-            out[r] = bonus * min(useful, max_actions) / max(max_actions, 1) if per_action else bonus
+            if useful_share:
+                out[r] = bonus * min(useful, n) / n
+            else:
+                out[r] = bonus * min(useful, max_actions) / max(max_actions, 1) if per_action else bonus
     return out
 
 
@@ -1138,7 +1150,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         notes, retry_reason, notes_retried, continues = None, None, False, False
         facts: str | None = None  # code_facts: the known places + event log the notes turn showed
         wasted = TurnsLost() if segmented and cfg.code_facts else None  # code_facts: turns that changed nothing
-        effective_bonus = cfg.valid_action_bonus > 0 and (cfg.valid_action_bonus_effective or cfg.valid_action_bonus_per_action)
+        effective_bonus = cfg.valid_action_bonus > 0 and (cfg.valid_action_bonus_effective or cfg.valid_action_bonus_per_action
+                                                           or cfg.valid_action_bonus_useful_share)
         lost_turns = wasted if wasted is not None else (TurnsLost() if effective_bonus else None)
         played_counts: dict[int, int] = {}  # valid_action_bonus_effective: reply ordinal -> actions played
         sampled_before_notes = None  # sampled nodes before the notes request (train_on_notes = False)
@@ -1464,7 +1477,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         valid_action_unrewarded, valid_action_useful, valid_action_total = 0, 0, 0.0
         if effective_bonus:  # a reply whose every action did nothing gets no bonus; per_action: pay per useful action
             pay = valid_action_bonuses(played_replies, played_counts, lost_turns.lost_by, cfg.valid_action_bonus,
-                                       max_actions, cfg.valid_action_bonus_per_action)
+                                       max_actions, cfg.valid_action_bonus_per_action, cfg.valid_action_bonus_useful_share)
             valid_action_unrewarded = len(played_replies) - len(pay)
             valid_action_useful = sum(max(played_counts.get(r, 0) - lost_turns.lost_by.get(r, 0), 0) for r in played_replies)
             valid_action_rewarded = sum(request_node_bonuses(trace, [r], b) for r, b in pay.items())
