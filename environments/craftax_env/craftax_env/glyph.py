@@ -370,9 +370,22 @@ RECIPES_PROMPT = (
 )
 
 
+VITALS_PROMPT = (
+    "VITALS (the game's exact rules)\n"
+    "- Drink falls by 1 about every 21 steps, food every 26, energy every 31.\n"
+    "- While food, drink or energy is at 0 you lose 1 health about every 16 steps (energy at 0 does not count "
+    "while you sleep).\n"
+    "- Health grows back by 1 about every 26 steps, and only while food, drink and energy are all above 0.\n"
+    "- Food: DO facing a cow, bat, snail or ripe plant. Drink: DO facing water or a fountain. Energy: SLEEP "
+    "(monsters can still hit you while you sleep)."
+)
+"""taskset.vitals_rule: what an empty vital costs and how each is raised, said once in the system prompt
+(Craftax's game_logic.update_player_intrinsics; the turn's "Low:" line of env.vitals_info only names the vitals)."""
+
+
 def system_prompt(
     reasoning: bool, max_output_tokens: int | None, forfeit_mode: str, respawn: bool = False, max_actions: int = 1,
-    action_example: bool = False, visible_list: bool = False, recipes: bool = False,
+    action_example: bool = False, visible_list: bool = False, recipes: bool = False, vitals_rule: bool = False,
 ) -> str:
     forfeit = _FORFEIT[forfeit_mode]
     if reasoning:
@@ -404,7 +417,7 @@ def system_prompt(
         fmt = _ACTION_ONLY_FORMAT.format(valid=", ".join(ACTION_NAMES), budget=budget)
     game = GAME_PROMPT.replace(_TERMINATION, _CONTINUOUS) if respawn else GAME_PROMPT
     conventions = f"{OBSERVATION_CONVENTIONS} {VISIBLE_CONVENTION}" if visible_list else OBSERVATION_CONVENTIONS
-    blocks = [game] + ([RECIPES_PROMPT] if recipes else []) + [conventions, fmt] + ([_MULTI.format(n=max_actions)] if max_actions > 1 else [])
+    blocks = [game] + ([RECIPES_PROMPT] if recipes else []) + ([VITALS_PROMPT] if vitals_rule else []) + [conventions, fmt] + ([_MULTI.format(n=max_actions)] if max_actions > 1 else [])
     return "\n\n---\n".join(blocks)
 
 
@@ -536,6 +549,7 @@ def _failed_build(name: str, before: dict) -> str:
 
 class CraftaxGame:
     dark_info = False  # env.dark_info: the game says which cells of the view have no light and what a torch lit
+    vitals_info = False  # env.vitals_info: the game says when health was lost to an empty vital, and names low vitals
     goal_lanes = False  # env.open_goals: world.critical_path gives the three open goals, not the next ladder step
     """Full Craftax from the pinned fork, with GlyphBench's HUD, message and
     sleep/rest fast-forward. ``turn`` counts model turns (forfeits included);
@@ -755,6 +769,7 @@ class CraftaxGame:
                     "drink": int(7 + 2 * st.player_dexterity), "energy": int(7 + 2 * st.player_dexterity),
                     "mana": int(6 + 3 * st.player_intelligence)},
             "xp": int(np.asarray(st.player_xp)),
+            "recover": float(np.asarray(st.player_recover)), "asleep": bool(np.asarray(st.is_sleeping)),
             "attributes": {"strength": int(np.asarray(st.player_strength)), "dexterity": int(np.asarray(st.player_dexterity)),
                            "intelligence": int(np.asarray(st.player_intelligence))},
             "spells": [bool(x) for x in np.asarray(st.learned_spells)],
@@ -921,6 +936,10 @@ class CraftaxGame:
         lit = before.get("unlit", 0) - after.get("unlit", 0)
         if self.dark_info and name == "PLACE_TORCH" and changes and lit > 0:
             what += f"; {lit} cell{'s' if lit != 1 else ''} of your view that had no light {'are' if lit != 1 else 'is'} now lit"
+        if self.vitals_info:
+            cause = starved_tick(before, after)
+            if cause:
+                vitals = [f"{v} (1 lost because {cause} at 0)" if v.startswith("health ") else v for v in vitals]
         if vitals:
             what += "; " + ", ".join(vitals)
         return f"{name}: {what}."
@@ -1082,6 +1101,44 @@ def visible(legend: str, grid: str, floor: int, position: tuple[int, int], per_k
         first = ", ".join(place(floor, (r, c)) for _, r, c in cells[:per_kind])
         parts.append(f"{name} {first}" + (" ..." if len(cells) > per_kind else ""))
     return "; ".join(parts) if parts else "nothing but ground"
+
+
+VITAL_LOW = 3
+"""env.vitals_info: food, drink or energy below this is named in the turn's message."""
+VITAL_RAISE = {"food": "Food: DO facing a cow, bat, snail or ripe plant.", "drink": "Drink: DO facing water or a fountain.",
+               "energy": "Energy: SLEEP (monsters can still hit you while you sleep)."}
+"""How each vital is raised, as Craftax plays it."""
+"""Craftax's health rule (game_logic.update_player_intrinsics): while food, drink or energy is 0 (energy does not
+count while asleep) a counter falls by 1 a step and takes 1 health each time it passes -15; with all three above
+0 it rises by 1 a step and gives 1 health back each time it passes 25."""
+
+
+def _are(names: list[str]) -> str:
+    return (names[0] + " is") if len(names) == 1 else (", ".join(names[:-1]) + " and " + names[-1] + " are")
+
+
+def starved_tick(before: dict, after: dict) -> str | None:
+    """env.vitals_info: "drink is" / "food and drink are" when this action's health loss includes the 1 health an
+    empty vital costs (the game's counter passed -15 and was reset), else None. A sleep or rest that ran many
+    ticks is not read: its counter was reset an unknown number of times."""
+    if "recover" not in before or "recover" not in after or after["vitals"]["health"] >= before["vitals"]["health"]:
+        return None
+    empty = [k for k in ("food", "drink", "energy") if before["vitals"][k] == 0 and not (k == "energy" and before.get("asleep"))]
+    step = 0.5 if before.get("asleep") else 1.0
+    if not empty or after["recover"] != 0.0 or before["recover"] - step >= -15:
+        return None
+    return _are(empty)
+
+
+def vitals_note(vitals: dict, full: dict | None = None) -> str | None:
+    """env.vitals_info: the line a turn's message ends with while food, drink or energy is below VITAL_LOW: which
+    are low and how each is raised (None when none is low). What one at 0 costs is a rule, said once in the
+    system prompt (VITALS_PROMPT, taskset.vitals_rule)."""
+    low = [k for k in ("food", "drink", "energy") if vitals[k] < VITAL_LOW]
+    if not low:
+        return None
+    levels = ", ".join(f"{k} {vitals[k]}" + (f"/{full[k]}" if full else "") for k in low)
+    return f"Low: {levels}. " + " ".join(VITAL_RAISE[k] for k in low)
 
 
 UNLIT_NOTE = "what they hold is hidden"

@@ -174,6 +174,11 @@ class CraftaxConfig(vf.TasksetConfig):
     """Add a RECIPES block to the system prompt (table / furnace placement, the three pickaxes, which
     tool mines what) and, when a craft or placement changes nothing, say why in the next [Message]
     (what is missing, or which station is not within one step). Off: GlyphBench's text."""
+    vitals_rule: bool = False
+    """The system prompt gets a VITALS block (``glyph.VITALS_PROMPT``): what food, drink or energy at 0 costs
+    (1 health about every 16 steps), when health grows back, and how each vital is raised. The rule is said
+    once here; the env's ``vitals_info`` puts the cause on a health loss and a short "Low:" line in the turn's
+    message. False: GlyphBench's prompt as it is ("HP can recover when food, drink, and energy are positive")."""
     visible_list: bool = False
     """Add a [Visible] block after every observation's [Grid] (also on the notes turn): what is on screen by
     kind, nearest first, with map places F<floor> (row,col) (glyph.visible), and say so in the system prompt.
@@ -304,6 +309,14 @@ class CraftaxEnvConfig(vf.EnvConfig):
     lost (the ``state`` term only sees those). 0.25 makes one death cost a quarter of a tier-1
     achievement in the trace reward, upstream main's 0.05 on its points/5 scale. 0: off
     (``death_penalty`` is not used in segments)."""
+    vitals_info: bool = False
+    """The game says what an empty vital costs, in the feedback the player already reads (2026-12-02, fir 7438337:
+    at HP <= 3 with a vital at 0 the replies named the risk in 4% of turns, and a health loss from thirst read
+    "health 4→3" with no cause): a health loss that includes the 1 health an empty vital costs says so
+    ("health 4→3 (1 lost because drink is at 0)"), and while food, drink or energy is below 3 the turn's message
+    ends with a "Low: ..." line naming them and how each is raised (``glyph.vitals_note``). The rule itself
+    (what a vital at 0 costs) is said once, in the system prompt: the taskset's ``vitals_rule``.
+    Needs ``action_feedback`` for the first part. False: the messages as before."""
     dark_info: bool = False
     """The game says where the view has no light, outside GlyphBench's [Grid] (which stays as it is: an
     unlit cell is blank, as the void between dungeon rooms is, and the legend never names the blank):
@@ -1066,6 +1079,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             explored, stations, nav = None, [], None
         game.goal_lanes = cfg.open_goals
         game.dark_info = cfg.dark_info
+        game.vitals_info = cfg.vitals_info
         # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
         # child starts from its own copy of what its parent's segment left (edit results and reads too).
         memory = None
@@ -1372,6 +1386,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         row["death"] = deaths[-1]
                 elif done and died:
                     traj_what.append("DIED (the game ended)")
+                if cfg.vitals_info and not done:  # after a respawn the vitals are full again: nothing to say
+                    snap = game.snapshot()
+                    low = glyph.vitals_note(snap["vitals"], snap["max"])
+                    if low:
+                        game.message = f"{game.message} {low}".strip()
                 if traj_rows is not None:
                     traj_rows.append((*traj_at, "; ".join(traj_what)))
                 if row is not None:
@@ -1716,7 +1735,8 @@ class CraftaxTaskset(vf.Taskset[CraftaxTask, CraftaxConfig]):
         cfg = self.config
         base = cfg.seed + (1_000_000 if cfg.split == "eval" else 0)
         system = glyph.system_prompt(cfg.enable_reasoning, cfg.max_output_tokens, cfg.forfeit_mode, cfg.respawn, cfg.max_actions_per_turn,
-                                     action_example=cfg.action_example, visible_list=cfg.visible_list, recipes=cfg.recipes)
+                                     action_example=cfg.action_example, visible_list=cfg.visible_list, recipes=cfg.recipes,
+                                     vitals_rule=cfg.vitals_rule)
         for i in range(cfg.num_examples):
             # Prompt-less: the env opens the episode with the first observation of the
             # world it builds, so loading stays instant.
