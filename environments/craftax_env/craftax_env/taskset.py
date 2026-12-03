@@ -99,6 +99,7 @@ from craftax_env.trajectory import (
     CraftaxLessonWriter,
     CraftaxTrajectoryJudge,
     apply_trajectory,
+    condition_of,
     group_trajectory_verdicts,
     judge_trajectory_group,
     DEATH_NOTE,
@@ -452,6 +453,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     0-3 each; the term is their sum / 9), trained on the action turns. Needs `judge`; the branches of a node
     meet in one call (`<state_dir>/judge_groups_trajectory` in the RL pipeline, whatever `judge_mode`; the in-env
     beam needs `judge_mode = "group"`). A branch without a verdict gets no term. 0: off."""
+    trajectory_condition: float = Field(0.0, ge=0.0)
+    """A fourth trajectory grade, made by the game: the state the branch hands to the next segment (0-3 from health,
+    food, drink, energy at the cut and deaths in the segment; trajectory.condition_grade). The term becomes
+    (advance + choice + waste + trajectory_condition x condition) / 9, and the judge is shown each branch's
+    condition and told to use it in `choice` only (trajectory.CONDITION_RULES). 0.5 makes ending at grade 3
+    instead of 0-1 worth about what a death costs in the `deaths` term (jobs/cond-1203). Needs
+    `trajectory_weight` > 0. 0: off."""
     trajectory_depth: bool = False
     """The trajectory judge also grades the way down: it is given the down-ladder's state on each branch's floor at
     the start and the end (kills toward opening it, where it is, from the game's state), the deepest floor reached
@@ -496,6 +504,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
         if self.trajectory_weight > 0 and self.judge is None:
             raise ValueError("trajectory_weight > 0 needs a judge")
+        if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
+            raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("code_rules needs segments with code_facts (the rules are part of the facts block)")
         return self
@@ -772,7 +782,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
-                                     lesson_max_chars=cfg.lesson_max_chars)
+                                     lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition)
 
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
@@ -917,7 +927,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 skip_trajectory(r["trace"], reason=f"judge failed: {error}", timing=timing, episode_log=cfg.episode_log, cost=share)
             else:
                 apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
-                                 episode_log=cfg.episode_log, cost=share)
+                                 episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):
@@ -1661,6 +1671,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 record_end = record or game_record(game, stations=stations, record_stations=cfg.record_stations, depth=depth,
                                                    first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
                 info["trajectory"] = {**traj_start, "turn_log": turn_log_text(traj_rows), "record_end": record_end}
+                if cfg.trajectory_condition > 0:
+                    info["trajectory"]["condition"] = condition_of(game.snapshot(), len(deaths) + ended_dead)
                 if cfg.trajectory_depth:
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")

@@ -14,6 +14,15 @@ ties allowed:
 action turns. A branch the call does not cover (it met no sibling, or the call failed after its
 retries) gets no ``trajectory`` term: per-term GRPO then leaves it out of that term's group statistics.
 
+``env.trajectory_condition = k`` (2026-12-03) adds a fourth grade the game makes itself, ``condition`` (0-3): the
+state the branch hands to the next segment (`condition_grade`: health, food, drink, energy at the cut, and whether
+it died). ``trajectory = (advance + choice + waste + k x condition) / 9``: the judge's part keeps its scale, so a
+group whose branches end alike is scored as before. The judge is shown each branch's condition and told not to
+grade it again, only to use it in ``choice``. Why: no reward term saw the vitals, and the next segment starts in
+exactly the state this one ends in (Mila base32v2 chain, 6,977 segments: the children of a segment that ended
+alive with HP <= 2 and a vital at 0 had a death 94% of the time, grade 1 61%, grade 2 28%, grade 3 15%).
+k = 0.5 makes ending at grade 3 instead of 0-1 worth about what dying costs in the ``deaths`` term (jobs/cond-1203).
+
 Offline check on the 48 sibling groups of 675671 (gemini-3.8-flash, 3 repeats, agent-rl/trajjudge):
 repeat agreement inside a group 0.90, no group all tied, 84% of the sibling pairs tied on progress,
 state and deaths separated; on those pairs the higher-graded sibling's children did better 0.63 of the
@@ -36,6 +45,35 @@ from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
 logger = logging.getLogger(__name__)
 
 GRADES = ("advance", "choice", "waste")
+CONDITION_VITALS = ("food", "drink", "energy")
+
+
+def condition_grade(health: int, vitals: dict[str, int], deaths: int) -> int:
+    """The state a branch hands to the next segment, 0-3. 0 = it died in the segment (a respawn refills every
+    vital, so the state after a death is never paid), or it ends at health <= 2 with food, drink or energy at 0;
+    1 = one of them at 0, or health <= 4; 2 = health 5-6, or one of them at 1-2; 3 = health >= 7 and all three
+    >= 3. Flat above that: being fuller earns nothing more."""
+    low = min(int(vitals[k]) for k in CONDITION_VITALS)
+    if deaths or (health <= 2 and low == 0):
+        return 0
+    if low == 0 or health <= 4:
+        return 1
+    if health <= 6 or low <= 2:
+        return 2
+    return 3
+
+
+def condition_of(snapshot: dict[str, Any], deaths: int) -> dict[str, Any]:
+    """The condition grade of a segment's end with what it was made from, for the reward and the judge's block.
+    `snapshot`: game.snapshot() at the cut; `deaths`: the deaths in the segment."""
+    v, full = snapshot["vitals"], snapshot.get("max") or {}
+    health = int(v["health"])
+    vitals = {k: int(v[k]) for k in CONDITION_VITALS}
+    grade = condition_grade(health, vitals, deaths)
+    line = f"HP {health}/{full.get('health', 9)}, " + ", ".join(f"{k} {vitals[k]}/{full.get(k, 9)}" for k in CONDITION_VITALS)
+    if deaths:
+        line += f"; died {deaths} time{'s' if deaths != 1 else ''} in this segment (these are the values after the respawn)"
+    return {"grade": grade, "health": health, **vitals, "deaths": int(deaths), "line": line}
 LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 TRAJECTORY_PROMPT = """\
@@ -82,7 +120,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", "advance": 0, "choice": 0, "waste": 0}, ...]}, \
 one verdict per branch."""
@@ -98,7 +136,24 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}{depth_end}"""
+{record_end}{depth_end}{condition_end}"""
+
+CONDITION_END = """
+-- condition at the end, graded by the game: {grade} of 3 --
+{line}"""
+CONDITION_RULES = """
+
+Condition (env.trajectory_condition). The next segment starts in exactly the state a branch ends in. The game \
+grades that state itself, 0-3, and adds it to your grades (under "condition at the end": 0 = it died, or it ends \
+at health 2 or less with food, drink or energy at 0; 1 = one of them at 0, or health 4 or less; 2 = health 5-6, or \
+one of them at 1-2; 3 = health 7 or more and all three at 3 or more). Do not grade health, food, drink or \
+energy again in advance or waste (what a death took still counts in advance, as above). Use the condition in \
+choice only:
+- a branch that ends at condition 0 or 1 while its log shows the fix was in reach (water or a fountain it stood \
+next to or had in its known places, an animal it passed, turns it could have slept in a closed place) and that \
+worked on something else is at most 2 in choice;
+- turns spent drinking, eating, sleeping or leaving a fight when the state called for it are never waste, and \
+that work is a 3 in choice."""
 
 DEPTH_START = """
 
@@ -195,8 +250,14 @@ def _lost_kinds(lost: dict[str, dict[str, int]]) -> str:
                      for kind, items in lost.items()) or "(none)"
 
 
-def trajectory_score(advance: int, choice: int, waste: int) -> float:
-    return (advance + choice + waste) / 9.0
+def trajectory_score(advance: int, choice: int, waste: int, condition: int | None = None, condition_weight: float = 0.0) -> float:
+    """The judge's three grades over 9; with a condition grade, plus `condition_weight` x it, over the same 9."""
+    return (advance + choice + waste + (condition_weight * condition if condition is not None else 0.0)) / 9.0
+
+
+def _condition_end(t: dict[str, Any]) -> str:
+    c = t.get("condition")
+    return CONDITION_END.format(grade=c["grade"], line=c["line"]) if c else ""
 
 
 class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
@@ -212,14 +273,15 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
                 events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
-                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else ""))
+                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
+                condition_end=_condition_end(t)))
         shared = infos[0]["trajectory"]
         depth = shared.get("depth")
         return super().build_messages(
             n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
             depth_start=DEPTH_START.format(depth=depth) if depth else "", depth_rules=DEPTH_RULES if depth else "",
-            branches="\n\n".join(blocks))
+            condition_rules=CONDITION_RULES if shared.get("condition") else "", branches="\n\n".join(blocks))
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
         found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
@@ -243,7 +305,8 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
                 events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
-                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "")
+                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
+                condition_end=_condition_end(t))
             ended = (info.get("attempt") or {}).get("line")
             blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
         shared = infos[0]["trajectory"]
@@ -326,6 +389,7 @@ async def judge_trajectory_group(
     price: tuple[float, float, float] | None = None,
     lesson: CraftaxLessonWriter | None = None,
     lesson_max_chars: int = 1600,
+    condition_weight: float = 0.0,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -350,7 +414,8 @@ async def judge_trajectory_group(
     if verdict is None:
         skip_trajectory(trace, reason="no verdict from the group call", timing=timing, episode_log=episode_log, cost=cost)
         return None
-    return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost)
+    return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
+                            condition_weight=condition_weight)
 
 
 def apply_trajectory(
@@ -361,27 +426,35 @@ def apply_trajectory(
     timing: dict[str, float],
     episode_log: str | None = None,
     cost: dict[str, float] | None = None,
+    condition_weight: float = 0.0,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
-    ``craftax-trajectory`` line in the episode log."""
+    ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
+    (info["trajectory"]["condition"], made by the game) is added to the judge's three."""
     info = trace.info.get("craftax") or {}
-    score = float(verdict["score"])
+    grades_score = float(verdict["score"])  # the judge's three grades alone
+    condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
+    score = (trajectory_score(verdict["advance"], verdict["choice"], verdict["waste"], condition["grade"], condition_weight)
+             if condition else grades_score)
+    extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
+              "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
     trace.record_reward("trajectory", score, weight)
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
+        **({"trajectory_condition": float(condition["grade"]), "trajectory_grades_score": grades_score} if condition else {}),
         "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
         **{f"trajectory_{g}": float(verdict[g]) for g in GRADES},
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
     })
-    info["trajectory_judge"] = {**verdict, **timing, **(cost or {})}
+    info["trajectory_judge"] = {**verdict, **extra, **timing, **(cost or {})}
     if verdict.get("lesson"):
         info["lesson"] = verdict["lesson"]  # what the tree sampler keeps on the saved game this branch started from
     trace.info["craftax"] = info
     if episode_log:
         _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
                            "depth": info.get("depth"), "seed": info.get("seed"), "trajectory_score": score,
-                           **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, "judge_failed": False,
+                           **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, **extra, "judge_failed": False,
                            "judge_backend": verdict.get("judge_backend"),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            "at": time.time(), **timing, **(cost or {})})
