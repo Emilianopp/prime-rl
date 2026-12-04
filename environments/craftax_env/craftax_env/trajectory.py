@@ -120,7 +120,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", "advance": 0, "choice": 0, "waste": 0}, ...]}, \
 one verdict per branch."""
@@ -136,7 +136,7 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}{depth_end}{condition_end}"""
+{record_end}{depth_end}{condition_end}{light_end}"""
 
 CONDITION_END = """
 -- condition at the end, graded by the game: {grade} of 3 --
@@ -154,6 +154,15 @@ next to or had in its known places, an animal it passed, turns it could have sle
 worked on something else is at most 2 in choice;
 - turns spent drinking, eating, sleeping or leaving a fight when the state called for it are never waste, and \
 that work is a 3 in choice."""
+
+LIGHT_END = """
+-- how well it could see, from the game: its view was {lit:.0%} lit on average ({dark:.0%} of its replies had more than half of the view dark); torches placed: {torches}; new cells it saw lit this segment: {new_cells} --"""
+LIGHT_RULES = """
+
+Seeing (env.trajectory_light). Below the Overworld, and at night, much of the view can be dark: an unlit cell shows blank whatever it holds, so monsters, ore, chests and the down-ladder there cannot be seen until a torch lights them (PLACE_TORCH; torches are made from wood and coal at a table). Each branch's last line says how much of its view was lit and how many new cells it saw lit. A branch that kept its view lit and saw more new ground is better, so grade it higher:
+- advance: when the next achievement or the way down needs something never seen on this floor, a branch that saw clearly more new lit ground than its siblings is at least 1;
+- choice: on a dark floor, placing torches where it goes and exploring unseen ground is a 3; spending most of the segment with more than half of its view dark while it holds torches, or could make them, is at most 2;
+- waste: turns that place a torch on a dark floor are never waste; walking in the dark over ground it had already seen is."""
 
 DEPTH_START = """
 
@@ -255,6 +264,16 @@ def trajectory_score(advance: int, choice: int, waste: int, condition: int | Non
     return (advance + choice + waste + (condition_weight * condition if condition is not None else 0.0)) / 9.0
 
 
+def _light_end(t: dict[str, Any]) -> str:
+    g = t.get("light")
+    return LIGHT_END.format(lit=g["lit"], dark=g["dark_half"], torches=g["torches"], new_cells=g["new_cells"]) if g else ""
+
+
+def _light_shown(infos: list[dict[str, Any]]) -> bool:
+    """trajectory_light: the light lines and rules only when some branch played with part of its view dark."""
+    return any(((i.get("trajectory") or {}).get("light") or {}).get("lit", 1.0) < 0.95 for i in infos)
+
+
 def _condition_end(t: dict[str, Any]) -> str:
     c = t.get("condition")
     return CONDITION_END.format(grade=c["grade"], line=c["line"]) if c else ""
@@ -265,6 +284,7 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
 
     def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
         blocks = []
+        light = _light_shown(infos)
         for label, info in zip(LABELS, infos):
             t = info["trajectory"]
             events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
@@ -274,14 +294,15 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t)))
+                condition_end=_condition_end(t), light_end=_light_end(t) if light else ""))
         shared = infos[0]["trajectory"]
         depth = shared.get("depth")
         return super().build_messages(
             n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
             depth_start=DEPTH_START.format(depth=depth) if depth else "", depth_rules=DEPTH_RULES if depth else "",
-            condition_rules=CONDITION_RULES if shared.get("condition") else "", branches="\n\n".join(blocks))
+            condition_rules=CONDITION_RULES if shared.get("condition") else "", light_rules=LIGHT_RULES if light else "",
+            branches="\n\n".join(blocks))
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
         found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
@@ -306,7 +327,7 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t))
+                condition_end=_condition_end(t), light_end=_light_end(t))
             ended = (info.get("attempt") or {}).get("line")
             blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
         shared = infos[0]["trajectory"]

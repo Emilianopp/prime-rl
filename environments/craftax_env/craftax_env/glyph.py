@@ -603,6 +603,15 @@ class CraftaxGame:
         mask[r0:r1, c0:c1] = light[r0:r1, c0:c1] > 0.05
         return floor, mask
 
+    def view_light(self) -> tuple[int, int]:
+        """(lit, on the map): the cells of the 9x11 view that are on the map, and how many of them have light."""
+        light = np.asarray(self.state.light_map[self.floor])
+        rows, cols = light.shape
+        r, c = self.position
+        r0, r1, c0, c1 = max(0, r - 4), min(rows, r + 5), max(0, c - 5), min(cols, c + 6)
+        window = light[r0:r1, c0:c1]
+        return int((window > 0.05).sum()), int(window.size)
+
     def unlit(self) -> list[tuple[int, int]]:
         """The cells of the 9x11 view that are on the map but have no light (the grid shows them
         blank whatever they hold); (row, col) offsets from the player. Empty on a lit floor."""

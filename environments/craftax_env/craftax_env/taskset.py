@@ -465,6 +465,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     the start and the end (kills toward opening it, where it is, from the game's state), the deepest floor reached
     and the new cells seen, and its anchors credit work toward the next floor that unlocks nothing
     (trajectory.DEPTH_RULES). The agent is shown none of it."""
+    trajectory_light: bool = False
+    """The trajectory judge is also told how well each branch could see: the share of its view that was lit
+    (average over its replies, and the share of replies with more than half of the view dark), the torches it
+    placed, and the new cells it saw lit this segment; its anchors grade higher a branch that kept its view lit
+    and saw more new ground (trajectory.LIGHT_RULES). Shown only when some branch of the group played with part
+    of its view dark (below the Overworld, or at night). Part of the judge's grades, not a term of its own.
+    Needs `trajectory_weight` > 0."""
     open_goals: bool = False
     """The game names up to three goals at once, with no order between them (world.open_goals: the next step of
     the tool ladder, the next floor down, the nearest other craft or gem), where it named one next ladder step
@@ -504,6 +511,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
         if self.trajectory_weight > 0 and self.judge is None:
             raise ValueError("trajectory_weight > 0 needs a judge")
+        if self.trajectory_light and self.trajectory_weight <= 0:
+            raise ValueError("trajectory_light needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
@@ -1157,6 +1166,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if cfg.trajectory_depth:
                 traj_start["depth"] = world.depth_status(game, explored)
             traj_cells = int(explored.sum())
+            traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply
+            traj_torches = 0
         opening = await asyncio.to_thread(glyph.user_turn, game, reasoning, max_actions, True, example, aid(), show_visible)
         total, done, end = 0.0, False, "terminated"  # terminated: the run stopped answering
         forfeits: Counter[str] = Counter()
@@ -1310,7 +1321,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             lost_turns.observe(glyph.ACTION_NAMES[index], game.feedback(index, before, after), before, after,
                                                owner=bonus_reply)
                         if traj_rows is not None and counted:
-                            traj_what.append(game.feedback(index, before, game.snapshot()).rstrip("."))
+                            after_snap = game.snapshot()
+                            traj_what.append(game.feedback(index, before, after_snap).rstrip("."))
+                            if glyph.ACTION_NAMES[index] == "PLACE_TORCH" and after_snap["items"]["torches"] < before["items"]["torches"]:
+                                traj_torches += 1
                         if segmented:
                             for name in step.unlocked:
                                 timeline.add(game.turn, f"unlocked {name}")
@@ -1403,6 +1417,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         game.message = f"{game.message} {low}".strip()
                 if traj_rows is not None:
                     traj_rows.append((*traj_at, "; ".join(traj_what)))
+                    if cfg.trajectory_light:
+                        lit, cells = game.view_light()
+                        traj_light.append(lit / cells if cells else 1.0)
                 if row is not None:
                     new = sorted(game.achievements - row.pop("_before"))
                     row.update({"pos": turn_log.where(game), "timestep": game.timestep, "health": game.health,
@@ -1673,6 +1690,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 info["trajectory"] = {**traj_start, "turn_log": turn_log_text(traj_rows), "record_end": record_end}
                 if cfg.trajectory_condition > 0:
                     info["trajectory"]["condition"] = condition_of(game.snapshot(), len(deaths) + ended_dead)
+                if cfg.trajectory_light and traj_light:
+                    info["trajectory"]["light"] = {
+                        "lit": sum(traj_light) / len(traj_light), "dark_half": sum(x < 0.5 for x in traj_light) / len(traj_light),
+                        "torches": traj_torches, "new_cells": int(explored.sum()) - traj_cells, "replies": len(traj_light)}
                 if cfg.trajectory_depth:
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
