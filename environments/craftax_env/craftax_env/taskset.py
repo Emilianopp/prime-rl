@@ -325,6 +325,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     taskset.visible_list) and in KNOWN PLACES, "N cells ... are now lit" in a placed torch's action
     feedback, and that count in the torch's CONFIRMED RULES line (code_rules). Nothing names the torch
     as the answer before the player places one."""
+    torch_hint: bool = False
+    """With dark_info: while more than half of the view has no light and the player holds torches, the
+    turn's unlit line also says how many it carries and what PLACE_TORCH does (``glyph.torch_hint``). Players
+    on floor 2 held 3+ torches on most turns and placed almost none (Lynx 5284/5287, 2026-12-05), so the
+    feedback of a placed torch never came. False: the unlit line as dark_info alone."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -513,6 +518,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_weight > 0 needs a judge")
         if self.trajectory_light and self.trajectory_weight <= 0:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
+        if self.torch_hint and not self.dark_info:
+            raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
@@ -1098,6 +1105,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             explored, stations, nav = None, [], None
         game.goal_lanes = cfg.open_goals
         game.dark_info = cfg.dark_info
+        game.torch_hint = cfg.torch_hint
         game.vitals_info = cfg.vitals_info
         # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
         # child starts from its own copy of what its parent's segment left (edit results and reads too).

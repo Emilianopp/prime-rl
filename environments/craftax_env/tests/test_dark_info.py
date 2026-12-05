@@ -64,3 +64,14 @@ def test_a_placed_torch_reports_what_it_lit_and_becomes_a_rule():
     off = ConfirmedRules()
     off.observe("PLACE_TORCH", before, after, 5)
     assert "lit" not in off.text() and "lit" not in off.dump()
+
+
+def test_torch_hint_names_the_torches_only_on_a_mostly_dark_view_while_holding_some():
+    g = dark_game(torches=3)
+    g.dark_info = True
+    assert "torch" not in glyph.unlit_line(g).lower()  # off by default
+    g.torch_hint = True
+    assert "you carry 3 torches: PLACE_TORCH puts one on the cell you face" in glyph.user_turn(g, True, visible_list=True)
+    assert glyph.torch_hint(g, glyph.TORCH_HINT_UNLIT - 1) == ""  # half lit or better: no hint
+    g.state = g.state.replace(inventory=g.state.inventory.replace(torches=0))
+    assert "torch" not in glyph.unlit_line(g).lower()  # nothing to place: no hint

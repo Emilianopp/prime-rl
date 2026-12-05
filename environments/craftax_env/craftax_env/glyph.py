@@ -549,6 +549,7 @@ def _failed_build(name: str, before: dict) -> str:
 
 class CraftaxGame:
     dark_info = False  # env.dark_info: the game says which cells of the view have no light and what a torch lit
+    torch_hint = False  # env.torch_hint: on a mostly dark view the unlit line names the torches held and PLACE_TORCH
     vitals_info = False  # env.vitals_info: the game says when health was lost to an empty vital, and names low vitals
     goal_lanes = False  # env.open_goals: world.critical_path gives the three open goals, not the next ladder step
     """Full Craftax from the pinned fork, with GlyphBench's HUD, message and
@@ -1165,7 +1166,21 @@ def unlit_line(game: CraftaxGame) -> str | None:
     most = [k for k, v in sides.items() if v >= 0.8 * top]
     where = "on every side" if len(most) == 4 else "most to the " + " and ".join(most)
     n = len(cells)
-    return f"unlit: {n} cell{'s' if n != 1 else ''} of your view {'have' if n != 1 else 'has'} no light ({where}); {UNLIT_NOTE}"
+    line = f"unlit: {n} cell{'s' if n != 1 else ''} of your view {'have' if n != 1 else 'has'} no light ({where}); {UNLIT_NOTE}"
+    return line + torch_hint(game, n)
+
+
+TORCH_HINT_UNLIT = 50
+"""env.torch_hint: the hint shows from this many unlit cells (more than half of the 99-cell view)."""
+
+
+def torch_hint(game: CraftaxGame, unlit: int) -> str:
+    """env.torch_hint: what the unlit line adds on a mostly dark view while the player holds torches; "" otherwise."""
+    torches = int(game.state.inventory.torches)
+    if not game.torch_hint or unlit < TORCH_HINT_UNLIT or torches <= 0:
+        return ""
+    return (f"; you carry {torches} torch{'es' if torches != 1 else ''}: PLACE_TORCH puts one on the cell you face "
+            f"(grass, sand or path with nothing on it) and lights the cells around it")
 
 
 def user_turn(game: CraftaxGame, reasoning: bool, max_actions: int = 1, closing: bool = True,
