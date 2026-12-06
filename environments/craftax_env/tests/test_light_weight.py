@@ -39,4 +39,5 @@ def test_light_term_off_by_default(tmp_path, monkeypatch):
 def test_light_term_needs_segments():
     from craftax_env.taskset import CraftaxEnvConfig
     with pytest.raises(Exception):
-        CraftaxEnvConfig(light_weight=1.0, tree_depth=0)
+        CraftaxEnvConfig(light_weight=1.0)  # no segment_turns / segment_tokens
+    CraftaxEnvConfig(light_weight=1.0, segment_tokens=32000)  # the runs' shape: segments by tokens, tree_depth 0 in the env

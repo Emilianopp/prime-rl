@@ -517,8 +517,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
         if self.trajectory_weight > 0 and self.judge is None:
             raise ValueError("trajectory_weight > 0 needs a judge")
-        if self.light_weight > 0 and self.tree_depth <= 0:
-            raise ValueError("light_weight needs segments (tree_depth > 0)")
+        if self.light_weight > 0 and self.segment_turns is None and self.segment_tokens is None:
+            raise ValueError("light_weight needs segments: set segment_turns and/or segment_tokens")
         if self.trajectory_light and self.trajectory_weight <= 0:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
