@@ -465,6 +465,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
     the start and the end (kills toward opening it, where it is, from the game's state), the deepest floor reached
     and the new cells seen, and its anchors credit work toward the next floor that unlocks nothing
     (trajectory.DEPTH_RULES). The agent is shown none of it."""
+    light_weight: float = Field(0.0, ge=0.0)
+    """Segments: weight of the `light` reward, a code-side counterpart of `trajectory_light`: the cells below the
+    Overworld (floors 1+) first seen lit in this segment (`explored` only takes lit cells of the view, so a torch
+    that lights new ground counts and walking in the dark does not). Per-term GRPO normalises it within the
+    sibling group; give it a std floor (kve-summary.toml: light = 10 cells). On the Overworld every sibling
+    gets 0, so it adds nothing there. 0: off."""
     trajectory_light: bool = False
     """The trajectory judge is also told how well each branch could see: the share of its view that was lit
     (average over its replies, and the share of replies with more than half of the view dark), the torches it
@@ -511,6 +517,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("adherence_weight > 0 with adherence_mode = 'judge' needs a judge")
         if self.trajectory_weight > 0 and self.judge is None:
             raise ValueError("trajectory_weight > 0 needs a judge")
+        if self.light_weight > 0 and self.tree_depth <= 0:
+            raise ValueError("light_weight needs segments (tree_depth > 0)")
         if self.trajectory_light and self.trajectory_weight <= 0:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
@@ -1125,6 +1133,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
             floor, mask = game.visible()
             explored[floor] |= mask
+        lit_below_start = int(explored[1:].sum()) if segmented else 0  # light_weight: lit cells known below the Overworld
         if segmented and (cfg.code_facts or cfg.exploration_aid):  # the route and visits carry across segments
             nav = nav or ExplorationTracker()
             await asyncio.to_thread(observe_game, nav, game)
@@ -1588,6 +1597,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 trace.record_reward("state", state_points, cfg.state_weight)
             if cfg.death_weight > 0:
                 trace.record_reward("deaths", -float(len(deaths) + ended_dead), cfg.death_weight)
+            if cfg.light_weight > 0:
+                trace.record_reward("light", float(int(explored[1:].sum()) - lit_below_start), cfg.light_weight)
             if cfg.memory_weight > 0 and memory_checked is not None:
                 trace.record_reward("memory", memory_checked.score, cfg.memory_weight)
         else:
@@ -1636,6 +1647,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     **{f"notes_retry_{r}": float(notes_retried and retry_reason == r) for r in NOTES_RETRY_REASONS},
                     "notes_format": notes_format(sections, PLAN_SECTIONS if cfg.code_facts else SECTIONS),
                     "explored_cells": float(explored.sum()),
+                    "lit_new_below": float(int(explored[1:].sum()) - lit_below_start),
                     "map_check": float(judge_inputs.get("map_check", 0.0)),
                     "map_claims_correct": float(judge_inputs["map_claim_counts"]["correct"]),
                     "map_claims_invented": float(judge_inputs["map_claim_counts"]["invented"]),
@@ -1738,7 +1750,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
                     "tries_shown", "lesson_before") if k in info}
-                    | {"state_bytes": state_bytes, "explored_cells": int(explored.sum())})
+                    | {"state_bytes": state_bytes, "explored_cells": int(explored.sum()),
+                                  "lit_new_below": int(explored[1:].sum()) - lit_below_start})
             with open(cfg.episode_log, "a") as f:
                 f.write(json.dumps(line) + "\n")
             if logging_turns:
