@@ -603,6 +603,20 @@ class CraftaxGame:
         mask[r0:r1, c0:c1] = light[r0:r1, c0:c1] > 0.05
         return floor, mask
 
+    def view_lit_dark(self) -> tuple[int, np.ndarray, np.ndarray]:
+        """(floor, lit, dark): the 9x11 view's cells of the current floor split by the renderer's light rule
+        (lit: light > 0.05, what `visible` returns; dark: on screen but unlit, shown blank)."""
+        floor = self.floor
+        light = np.asarray(self.state.light_map[floor])
+        rows, cols = light.shape
+        r, c = self.position
+        lit = np.zeros_like(light, dtype=bool)
+        dark = np.zeros_like(light, dtype=bool)
+        r0, r1, c0, c1 = max(0, r - 4), min(rows, r + 5), max(0, c - 5), min(cols, c + 6)
+        lit[r0:r1, c0:c1] = light[r0:r1, c0:c1] > 0.05
+        dark[r0:r1, c0:c1] = light[r0:r1, c0:c1] <= 0.05
+        return floor, lit, dark
+
     def view_light(self) -> tuple[int, int]:
         """(lit, on the map): the cells of the 9x11 view that are on the map, and how many of them have light."""
         light = np.asarray(self.state.light_map[self.floor])
