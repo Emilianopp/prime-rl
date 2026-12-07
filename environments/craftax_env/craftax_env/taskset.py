@@ -486,6 +486,18 @@ class CraftaxEnvConfig(vf.EnvConfig):
     search_depth_weight: float = Field(0.0, ge=0.0)
     """Added to the search value (`puct`): this weight x world.standing_depth (the floor the saved game stands
     on, plus under one for the kills toward that floor's ladder), so the search prefers the game furthest down."""
+    search_explore_weight: float = Field(0.0, ge=0.0)
+    """Added to the search value (`puct`): this weight x the cells the lineage has seen lit on floors 1 to the one
+    it stands on, per 100 cells (world.explored_below; a death counts none). Floor-2 games re-expanded the same saves and saw 9-16% of the floor in
+    600+ turns, the down-ladder 5-10 tiles past what they had seen (2026-12-07); with this, a branch that uncovers
+    more of a floor outranks a sibling that stayed in the seen part, and a world's best rises while it explores.
+    The training reward is unchanged. 0: off."""
+    oracle_ladder: bool = False
+    """TEST ONLY (frozen oracle test, never for training): every observation names the current floor's
+    down-ladder, its direction and distance and whether it is open (glyph.oracle_ladder_line)."""
+    oracle_light: bool = False
+    """TEST ONLY (frozen oracle test, never for training): every floor is fully lit from the segment's start, so
+    the view shows every cell of the 9x11 window."""
     lesson: bool = False
     """After a sibling group's trajectory grades, one more call of the judge model writes a lesson for the next
     tries from the same saved game (trajectory.LESSON_PROMPT: what went wrong, what worked, what to do), under
@@ -1107,6 +1119,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         game.dark_info = cfg.dark_info
         game.torch_hint = cfg.torch_hint
         game.vitals_info = cfg.vitals_info
+        game.oracle_ladder = cfg.oracle_ladder
+        if cfg.oracle_light:
+            game.light_all()
         # player.memory: the model's own entries (verifiers.v1.memory), saved with the game, so every
         # child starts from its own copy of what its parent's segment left (edit results and reads too).
         memory = None
@@ -1675,7 +1690,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "first_turn": first_turn, "achievements_before": achievements_before,
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
-                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight),
+                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight,
+                                                   cfg.search_explore_weight),
+                "explored_below": world.explored_below(explored, game.floor),
                 "depth_progress": world.depth_progress(game, explored),
                 "events": events[:80], "stations": stations,
                 "floor": game.floor, "position": list(game.position), "actions_hist": dict(actions),

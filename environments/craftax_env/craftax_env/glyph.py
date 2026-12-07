@@ -551,6 +551,7 @@ class CraftaxGame:
     dark_info = False  # env.dark_info: the game says which cells of the view have no light and what a torch lit
     torch_hint = False  # env.torch_hint: on a mostly dark view the unlit line names the torches held and PLACE_TORCH
     vitals_info = False  # env.vitals_info: the game says when health was lost to an empty vital, and names low vitals
+    oracle_ladder = False  # env.oracle_ladder (test only): every observation names this floor's down-ladder
     goal_lanes = False  # env.open_goals: world.critical_path gives the three open goals, not the next ladder step
     """Full Craftax from the pinned fork, with GlyphBench's HUD, message and
     sleep/rest fast-forward. ``turn`` counts model turns (forfeits included);
@@ -591,6 +592,12 @@ class CraftaxGame:
         game.message = saved.get("message", "")
         game.achievements = game._achievement_names()
         return game
+
+    def light_all(self) -> None:
+        """env.oracle_light (test only): every cell of every floor gets full light. Below the Overworld only a
+        placed torch changes the light map, so this holds for the rest of the segment."""
+        jnp = self._rt["jax"].numpy
+        self.state = self.state.replace(light_map=jnp.ones_like(self.state.light_map))
 
     def visible(self) -> tuple[int, np.ndarray]:
         """(floor, mask): the cells of the current floor the observation shows right now,
@@ -1183,6 +1190,25 @@ def torch_hint(game: CraftaxGame, unlit: int) -> str:
             f"(grass, sand or path with nothing on it) and lights the cells around it")
 
 
+def oracle_ladder_line(game: CraftaxGame) -> str | None:
+    """env.oracle_ladder (test only): where this floor's down-ladder is and whether it is open (None: no down-ladder)."""
+    import craftax.craftax.constants as C
+    from craftax_env.world import direction
+
+    floor = game.floor
+    items = np.asarray(game.state.item_map[floor])
+    cells = np.argwhere((items == C.ItemType.LADDER_DOWN.value) | (items == C.ItemType.LADDER_DOWN_BLOCKED.value))
+    if not len(cells):
+        return None
+    (r, c), (pr, pc) = (int(v) for v in cells[0]), game.position
+    dist = max(abs(r - pr), abs(c - pc))
+    need, kills = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL), int(np.asarray(game.state.monsters_killed[floor]))
+    state = ("open: stand on it and DESCEND" if floor == 0 or kills >= need
+             else f"closed until {need} kills on this floor ({kills}/{need} so far)")
+    where = "you are on it" if dist == 0 else f"{dist} tiles {direction(r - pr, c - pc)} of you"
+    return f"[Ladder] this floor's down-ladder is at {place(floor, (r, c))}, {where}; {state}"
+
+
 def user_turn(game: CraftaxGame, reasoning: bool, max_actions: int = 1, closing: bool = True,
               action_example: bool = False, aid: str | None = None, visible_list: bool = False) -> str:
     """The per-turn message; `closing = False` leaves out the closing request for an
@@ -1199,6 +1225,9 @@ def user_turn(game: CraftaxGame, reasoning: bool, max_actions: int = 1, closing:
         seen = visible(legend, grid, game.floor, game.position)
         dark = unlit_line(game) if game.dark_info else None
         current.append("[Visible] (absolute positions, nearest first)\n" + (f"{seen}\n{dark}" if dark else seen))
+    oracle = oracle_ladder_line(game) if game.oracle_ladder else None
+    if oracle:
+        current.append(oracle)
     if hud:
         current.append(f"[HUD]\n{hud.strip()}")
     if message:
