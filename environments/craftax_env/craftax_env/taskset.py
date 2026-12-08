@@ -96,6 +96,7 @@ from craftax_env.judge import (
     code_only_verdict,
 )
 from craftax_env.trajectory import (
+    PROSPECT_NEUTRAL,
     CraftaxLessonWriter,
     CraftaxTrajectoryJudge,
     apply_trajectory,
@@ -477,6 +478,18 @@ class CraftaxEnvConfig(vf.EnvConfig):
     and saw more new ground (trajectory.LIGHT_RULES). Shown only when some branch of the group played with part
     of its view dark (below the Overworld, or at night). Part of the judge's grades, not a term of its own.
     Needs `trajectory_weight` > 0."""
+    trajectory_full: bool = False
+    """The trajectory judge is told the whole game: every achievement the lineage lacks with what it still takes
+    and the true places on the floor (world.goal_table), where each branch stands at the end from the game's state
+    (world.surroundings), how far it ended from the down-ladder against the start and the new cells of its floor it
+    saw lit (world.way_down), and the floors' mobs, ore and rules from the game's code (trajectory.FULL_GUIDE). It
+    then grades advance, choice and safety (safety takes the place of waste in the term) and `prospect`, an absolute
+    0-5 grade of the saved game a branch ends in. Below the Overworld its advance grade ranks the siblings by the
+    way-down line (trajectory.FULL_RULES). The agent is shown none of it. Needs `trajectory_weight` > 0."""
+    judge_search_weight: float = Field(0.0, ge=0.0)
+    """`trajectory_full`: the search value (`puct`) of a branch is its code value plus this weight x the judge's
+    `prospect` grade, so the judge takes part in picking which saved game is played next and which branches of an
+    expansion are kept. A branch without a verdict counts with trajectory.PROSPECT_NEUTRAL. 0: the judge only rewards."""
     open_goals: bool = False
     """The game names up to three goals at once, with no order between them (world.open_goals: the next step of
     the tool ladder, the next floor down, the nearest other craft or gem), where it named one next ladder step
@@ -530,6 +543,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_weight > 0 needs a judge")
         if self.trajectory_light and self.trajectory_weight <= 0:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
+        if self.trajectory_full and self.trajectory_weight <= 0:
+            raise ValueError("trajectory_full needs trajectory_weight > 0")
+        if self.judge_search_weight > 0 and not self.trajectory_full:
+            raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
@@ -810,7 +827,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
-                                     lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition)
+                                     lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
+                                     search_weight=cfg.judge_search_weight)
 
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
@@ -955,7 +973,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 skip_trajectory(r["trace"], reason=f"judge failed: {error}", timing=timing, episode_log=cfg.episode_log, cost=share)
             else:
                 apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
-                                 episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition)
+                                 episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition,
+                                 search_weight=cfg.judge_search_weight)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):
@@ -1188,6 +1207,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                           "places": world.known_places(game, explored), "next_step": world.next_step(game, stations, explored)}
             if cfg.trajectory_depth:
                 traj_start["depth"] = world.depth_status(game, explored)
+            if cfg.trajectory_full:
+                traj_start["table"] = world.goal_table(game, explored)
+                traj_way = (game.floor, world.ladder_distance(game), int(explored[game.floor].sum()))
             traj_cells = int(explored.sum())
             traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply
             traj_torches = 0
@@ -1677,6 +1699,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             "deaths": deaths,
         }
         if segmented:
+            search_code = world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight,
+                                             cfg.search_explore_weight)
             info.update({
                 # the segment's place in the search (what the tree sampler reads)
                 "node_id": trace_id, "parent": node.get("id"), "depth": depth, "branch": node.get("branch"),
@@ -1690,8 +1714,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "first_turn": first_turn, "achievements_before": achievements_before,
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
-                "search_value": world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight,
-                                                   cfg.search_explore_weight),
+                "search_value": search_code + cfg.judge_search_weight * PROSPECT_NEUTRAL,
+                "search_value_code": search_code,
                 "explored_below": world.explored_below(explored, game.floor),
                 "depth_progress": world.depth_progress(game, explored),
                 "events": events[:80], "stations": stations,
@@ -1722,6 +1746,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if cfg.trajectory_depth:
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
+                if cfg.trajectory_full:
+                    info["trajectory"]["around_end"] = world.surroundings(game, explored)
+                    info["trajectory"]["way_down"] = world.way_down(game, explored, *traj_way)
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {
@@ -1762,6 +1789,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
+                    "search_value_code",
                     "tries_shown", "lesson_before") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum())})
             with open(cfg.episode_log, "a") as f:

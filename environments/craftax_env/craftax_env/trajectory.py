@@ -23,6 +23,14 @@ exactly the state this one ends in (Mila base32v2 chain, 6,977 segments: the chi
 alive with HP <= 2 and a vital at 0 had a death 94% of the time, grade 1 61%, grade 2 28%, grade 3 15%).
 k = 0.5 makes ending at grade 3 instead of 0-1 worth about what dying costs in the ``deaths`` term (jobs/cond-1203).
 
+``env.trajectory_full`` (2026-11-23, on this code 2026-12-08): the judge is told the whole game. It reads every
+achievement the lineage lacks with what it still takes and the true places on the floor (world.goal_table), where
+each branch stands at the end (world.surroundings), how far each branch ended from the down-ladder and how much new
+ground of its floor it saw lit (world.way_down), and the floors' mobs, ore and rules (FULL_GUIDE). It grades
+``advance``, ``choice``, ``safety`` (in place of ``waste`` in the term) and ``prospect`` (0-5, absolute), which
+``env.judge_search_weight`` adds to the branch's search value. Why: on floor 2 the judge graded with three open
+goals and a short rule guide, and no grade followed the branches that walked toward the ladder or lit new ground.
+
 Offline check on the 48 sibling groups of 675671 (gemini-3.8-flash, 3 repeats, agent-rl/trajjudge):
 repeat agreement inside a group 0.90, no group all tied, 84% of the sibling pairs tied on progress,
 state and deaths separated; on those pairs the higher-graded sibling's children did better 0.63 of the
@@ -45,6 +53,12 @@ from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
 logger = logging.getLogger(__name__)
 
 GRADES = ("advance", "choice", "waste")
+FULL_GRADES = ("advance", "choice", "safety", "prospect")
+"""env.trajectory_full: `safety` takes the place of `waste` in the reward, and `prospect` (0-5, an absolute
+grade of the saved game a branch ends in) is what the tree search adds to a node's value."""
+PROSPECT_MAX = 5
+PROSPECT_NEUTRAL = 2.5
+"""The prospect a branch counts with in the search while it has no verdict (the call failed, no sibling met)."""
 CONDITION_VITALS = ("food", "drink", "energy")
 
 
@@ -98,7 +112,7 @@ SURVIVAL:
 {places}
 
 == The tech tree's next step at the start, from the game's recipes ==
-{next_step}{depth_start}
+{next_step}{depth_start}{table_start}
 
 {branches}
 
@@ -120,9 +134,9 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}
 
-Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", "advance": 0, "choice": 0, "waste": 0}, ...]}, \
+Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]}, \
 one verdict per branch."""
 
 TRAJECTORY_BRANCH_BLOCK = """\
@@ -136,7 +150,7 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}{depth_end}{condition_end}{light_end}"""
+{record_end}{depth_end}{condition_end}{light_end}{around_end}"""
 
 CONDITION_END = """
 -- condition at the end, graded by the game: {grade} of 3 --
@@ -189,6 +203,79 @@ closed and no need the log shows (low vitals, a missing tool or station) is 1, a
 repeat work that can unlock nothing new while the way down is known.
 - waste: fights, and searches of ground the agent had not seen, are not waste."""
 
+FULL_GUIDE = """
+
+What the game's code says beyond that (the agent is told none of it; grade with it):
+- Floors: F0 Overworld (lit); F1 Dungeon (rooms and corridors, chests, fountains to drink from); F2 Gnomish Mines \
+(dark); F3 Sewers (water, the ice enchantment table); F4 Vaults (the fire enchantment table); F5 Troll Mines (dark); \
+F6 Fire Realm; F7 Ice Realm (dark); F8 Graveyard (dark, the necromancer). On a dark floor the agent sees only lit \
+cells: it needs torches (MAKE_TORCH 1 wood 1 coal at a table, or chests) and PLACE_TORCH.
+- Ore, the chance per stone cell: F0 coal 0.03, iron 0.02, diamond 0.001; F2 coal 0.04, iron 0.02, diamond 0.005, \
+sapphire and ruby 0.0025 each; F5 coal 0.04, iron 0.03, diamond, sapphire and ruby 0.01 each; F6 coal and ruby; F7 \
+sapphire and diamond. F1, F3 and F4 have no ore, but their chests give wood, torches, coal, iron, diamonds, \
+sapphires, rubies, potions, arrows, and sometimes a better pickaxe or sword. The first chest opened on F1 holds the \
+bow; the first on F3 and on F4 a spell book.
+- Mobs (health; damage per hit to an unarmoured player with 9 health): F0 zombie (5; 2), skeleton (3; arrow 2); F1 orc \
+soldier (9; 3), orc mage (6; fireball 3); F2 gnome warrior (7; 4), gnome archer (5; arrow 2); F3 lizard (11; 5), \
+kobold (8; dagger 4); F4 knight (12; 6), archer (12; arrow 5), both halve physical damage; F5 troll (20; 6), deep thing \
+(4; slimeball 10); F6 pigman (20; 8), fire elemental (14; 8), immune to fire and nearly to plain swords; F7 frost troll \
+(24; 9), ice elemental (16; 9), immune to ice and nearly to plain swords. The player's hit does 1 bare-handed, 2 with a \
+wood sword, 3 stone, 5 iron, 8 diamond; an enchanted sword adds half again as fire or ice damage. So an orc soldier \
+takes 9 bare hits, 3 with a stone sword, 2 with an iron one. Each armour piece (MAKE_IRON_ARMOUR 3 iron 3 coal at a \
+table and furnace, up to 4 pieces; diamond armour 3 diamonds) takes 10% off physical damage.
+- A sleeping player takes 3.5 times the melee damage and wakes when hit; sleep is safe only walled in (PLACE_STONE \
+around) or with no mob near. Food and drink fall half as fast asleep. Health comes back only while food, drink and \
+energy are above zero.
+- Every floor below F0 opens its down-ladder after 8 kills on that floor; the kills stay after a death. Each floor \
+entered is an achievement, and so is each of its two mob kinds, so a new floor is worth three or more achievements \
+that the surface cannot give. Points: 1 for the 25 basic ones, 3 for the F1-F2 ones (and iron armour, diamond \
+tools), 5 for F3-F5, spells and enchanting, 8 for F6-F8."""
+
+TABLE_START = """
+
+== Everything this lineage still lacks, at the start (from the game's state; the places are true, seen or not) ==
+{table}"""
+AROUND_END = """
+-- where it stands at the end, from the game's state (true places, seen or not) --
+{around}"""
+WAY_END = """
+-- the way down, from the game's state --
+{way}"""
+FULL_RULES = """
+
+Full view (env.trajectory_full). You know the whole game and the true map; the agent knows only its record, its \
+goals and the places it saw. Grade against what was really best to do, not against the agent's plan alone:
+- advance: an achievement in the table above counts by what it still took at the start. Work toward one that was \
+many pieces away, or behind the next floor, lasts when the branch ends holding or standing nearer to what it takes \
+(the true places tell you whether it walked toward the thing or past it).
+- advance, on a floor below the Overworld: each branch's "the way down" line says how far it stood from the floor's \
+down-ladder at the start and at the end, and how many new cells of that floor it saw lit. Compare the siblings on \
+these two numbers. A branch that ends nearer the down-ladder than it started, or that saw more new lit ground of \
+the floor than its siblings, gets a higher advance than a sibling that did neither and holds nothing more, and at \
+least 1. Standing on the open ladder, or having gone down it, is 3. Ending farther from the ladder with little new \
+ground seen earns nothing for the walking.
+- choice: 3 also for the best-value achievement open in the table when the plan names a poorer one. Working toward \
+something the table shows is not on this floor, or far when an equal one is near, is at most 2.
+- safety (0-3), in place of waste: how it handled danger, with what you know about the mobs and sleep.
+  0 = it died through a risk it chose: fought with too weak a weapon or at low health, slept with mobs near, walked \
+into lava, let food or drink run out with a source known, went down unarmed;
+  1 = it lived by luck or ends in danger: a vital at 2 or less, hostile mobs close with low health, a floor deeper \
+than its weapon can fight on, asleep in the open at night;
+  2 = some risk it could have avoided (let a vital fall low before acting, took hits it could have walked away \
+from), or a death the log shows it could not have avoided, but it ends safe;
+  3 = vitals kept up, fights only when equipped for them, sleep walled in or with nothing near, or no danger arose.
+- prospect (0-5): the saved game this branch ends in, as the place to go on from. The search adds this grade to the \
+node's value when it picks which saved game to play next, so use the same scale for every group, whatever the \
+other branches did. Read it from the record at the end, where it stands, and the table.
+  0 = a dead end as it stands: no tools and nothing near to rebuild with, or about to die;
+  1 = alive but set back: its tools are gone, or everything it needs is far and it must rebuild the basics first;
+  2 = basic tools held, but every open achievement is several steps away (materials not held and not near);
+  3 = one open achievement is close: most of what it takes is held and the rest is near, vitals fine;
+  4 = an achievement can be had at once or after a short walk, or it stands on the deepest floor its lineage has \
+reached with a weapon fit for that floor and good vitals;
+  5 = as 4, with more at hand: several achievements within reach, or an open ladder to a new floor with the \
+equipment for it (a sword that kills that floor's mobs in a few hits, armour or a bow, torches for a dark floor)."""
+
 LESSON_PROMPT = """\
 You are coaching a language-model agent that plays Craftax in segments. {n} tries of one segment all started \
 from the same saved game: the same place, inventory and world, with the same plan in their context. That saved \
@@ -234,7 +321,9 @@ class BranchTrajectoryVerdict(BaseModel):
     worked_on: str = ""
     advance: int = Field(ge=0, le=3)
     choice: int = Field(ge=0, le=3)
-    waste: int = Field(ge=0, le=3)
+    waste: int | None = Field(None, ge=0, le=3)
+    safety: int | None = Field(None, ge=0, le=3)
+    prospect: int | None = Field(None, ge=0, le=PROSPECT_MAX)
 
 
 class GroupTrajectoryVerdict(BaseModel):
@@ -259,9 +348,20 @@ def _lost_kinds(lost: dict[str, dict[str, int]]) -> str:
                      for kind, items in lost.items()) or "(none)"
 
 
-def trajectory_score(advance: int, choice: int, waste: int, condition: int | None = None, condition_weight: float = 0.0) -> float:
-    """The judge's three grades over 9; with a condition grade, plus `condition_weight` x it, over the same 9."""
-    return (advance + choice + waste + (condition_weight * condition if condition is not None else 0.0)) / 9.0
+def trajectory_score(advance: int, choice: int, third: int, condition: int | None = None, condition_weight: float = 0.0) -> float:
+    """The judge's three reward grades (advance, choice, and waste or safety) over 9; with a condition grade, plus
+    `condition_weight` x it, over the same 9."""
+    return (advance + choice + third + (condition_weight * condition if condition is not None else 0.0)) / 9.0
+
+
+def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
+    """The three grades of a verdict that make the reward term: with a full-view verdict, safety in place of waste."""
+    return FULL_GRADES[:3] if "safety" in verdict else GRADES
+
+
+def _around_end(t: dict[str, Any]) -> str:
+    return ((AROUND_END.format(around=t["around_end"]) if t.get("around_end") else "")
+            + (WAY_END.format(way=t["way_down"]) if t.get("way_down") else ""))
 
 
 def _light_end(t: dict[str, Any]) -> str:
@@ -294,15 +394,18 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t) if light else ""))
+                condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t)))
         shared = infos[0]["trajectory"]
-        depth = shared.get("depth")
+        depth, table = shared.get("depth"), shared.get("table")
+        grades = FULL_GRADES if table else GRADES
         return super().build_messages(
-            n=len(infos), guide=CF_GUIDE, record_before=infos[0].get("record_before") or "(not recorded)",
+            n=len(infos), guide=CF_GUIDE + (FULL_GUIDE if table else ""),
+            record_before=infos[0].get("record_before") or "(not recorded)",
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
             depth_start=DEPTH_START.format(depth=depth) if depth else "", depth_rules=DEPTH_RULES if depth else "",
             condition_rules=CONDITION_RULES if shared.get("condition") else "", light_rules=LIGHT_RULES if light else "",
-            branches="\n\n".join(blocks))
+            table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
+            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(blocks))
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
         found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
@@ -327,7 +430,7 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t))
+                condition_end=_condition_end(t), light_end=_light_end(t), around_end="")
             ended = (info.get("attempt") or {}).get("line")
             blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
         shared = infos[0]["trajectory"]
@@ -370,10 +473,16 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
         raise RuntimeError(f"trajectory verdict covers branches {sorted(by_label)}, expected {labels}")
     used = JUDGE_BACKEND_USED.get()
     fell_back = used is not None and used != f"{getattr(judge.config, 'backend', 'openai')}:{judge.config.model}"
-    return [{"score": trajectory_score(v.advance, v.choice, v.waste), "advance": v.advance, "choice": v.choice,
-             "waste": v.waste, "worked_on": v.worked_on, "branch": label, "failed": False, "judge_backend": used,
-             "judge_fallback": fell_back}
-            for label, v in ((label, by_label[label]) for label in labels)]
+    grades = FULL_GRADES if infos[0]["trajectory"].get("table") else GRADES
+    out = []
+    for label in labels:
+        v = by_label[label]
+        got = {g: getattr(v, g) for g in grades}
+        if None in got.values():
+            raise RuntimeError(f"trajectory verdict for branch {label} lacks {[g for g, x in got.items() if x is None]}")
+        out.append({"score": trajectory_score(*(got[g] for g in grades[:3])), **got, "worked_on": v.worked_on,
+                    "branch": label, "failed": False, "judge_backend": used, "judge_fallback": fell_back})
+    return out
 
 
 async def group_trajectory_verdicts(
@@ -411,6 +520,7 @@ async def judge_trajectory_group(
     lesson: CraftaxLessonWriter | None = None,
     lesson_max_chars: int = 1600,
     condition_weight: float = 0.0,
+    search_weight: float = 0.0,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -436,7 +546,7 @@ async def judge_trajectory_group(
         skip_trajectory(trace, reason="no verdict from the group call", timing=timing, episode_log=episode_log, cost=cost)
         return None
     return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
-                            condition_weight=condition_weight)
+                            condition_weight=condition_weight, search_weight=search_weight)
 
 
 def apply_trajectory(
@@ -448,15 +558,20 @@ def apply_trajectory(
     episode_log: str | None = None,
     cost: dict[str, float] | None = None,
     condition_weight: float = 0.0,
+    search_weight: float = 0.0,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
     ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
-    (info["trajectory"]["condition"], made by the game) is added to the judge's three."""
+    (info["trajectory"]["condition"], made by the game) is added to the judge's three. With a ``prospect`` grade,
+    the branch's search value becomes its code value plus `search_weight` x prospect."""
     info = trace.info.get("craftax") or {}
-    grades_score = float(verdict["score"])  # the judge's three grades alone
+    grades_score = float(verdict["score"])  # the judge's three reward grades alone
+    grades = [g for g in dict.fromkeys(GRADES + FULL_GRADES) if g in verdict]
     condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
-    score = (trajectory_score(verdict["advance"], verdict["choice"], verdict["waste"], condition["grade"], condition_weight)
+    score = (trajectory_score(*(verdict[g] for g in reward_grades(verdict)), condition["grade"], condition_weight)
              if condition else grades_score)
+    if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
+        info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])
     extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
               "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
     trace.record_reward("trajectory", score, weight)
@@ -464,7 +579,7 @@ def apply_trajectory(
         "trajectory_score": score, "trajectory_failed": 0.0,
         **({"trajectory_condition": float(condition["grade"]), "trajectory_grades_score": grades_score} if condition else {}),
         "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
-        **{f"trajectory_{g}": float(verdict[g]) for g in GRADES},
+        **{f"trajectory_{g}": float(verdict[g]) for g in grades},
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
     })
@@ -475,8 +590,9 @@ def apply_trajectory(
     if episode_log:
         _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
                            "depth": info.get("depth"), "seed": info.get("seed"), "trajectory_score": score,
-                           **{k: verdict[k] for k in (*GRADES, "worked_on", "branch")}, **extra, "judge_failed": False,
+                           **{k: verdict[k] for k in (*grades, "worked_on", "branch")}, **extra, "judge_failed": False,
                            "judge_backend": verdict.get("judge_backend"),
+                           **({"search_value": info.get("search_value")} if "prospect" in verdict else {}),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            "at": time.time(), **timing, **(cost or {})})
     return score

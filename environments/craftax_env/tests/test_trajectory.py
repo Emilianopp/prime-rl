@@ -30,7 +30,7 @@ def _stub(monkeypatch, fail=False):
         seen.append(messages)
         if fail:
             raise RuntimeError("judge down")
-        grades = [{"branch": label, "worked_on": "wood", "advance": i, "choice": 3, "waste": 2}
+        grades = [{"branch": label, "worked_on": "wood", "advance": i, "choice": 3, "waste": 2, "safety": 1, "prospect": i + 2}
                   for i, label in enumerate("ABC")]
         text = "```json\n" + json.dumps({"verdicts": grades}) + "\n```"
         return SimpleNamespace(parsed=parse(SimpleNamespace(text=text)), usage=None)
@@ -59,6 +59,31 @@ def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
     assert [g["trajectory_score"] for g in graded] == pytest.approx([5 / 9, 6 / 9, 7 / 9])
     notes = [l for l in lines if l["task"] == "craftax-judge"]
     assert len(notes) == 3 and all(n["mode"] == "code" for n in notes)
+
+
+def test_full_view_judge_grades_and_search_value(tmp_path, monkeypatch):
+    seen = _stub(monkeypatch)
+    task, env = _beam(tmp_path, trajectory_full=True, judge_search_weight=2.0, open_goals=True)
+    played = []
+    judged = env._judged
+    env._judged = lambda result: (played.append(result["trace"]), judged(result))[1]
+    asyncio.run(env.run(task, SimpleNamespace(player=SegmentPlayer(first_notes=PLAN_NOTES))))
+    prompt = seen[0]
+    start = prompt.split("== Branch A ==")[0]
+    assert "ACHIEVEMENTS THIS LINEAGE LACKS: 67 of 67" in start and "- collect_wood [1]: 1 pieces away" in start
+    assert "- F8 Graveyard: enter_graveyard [8], damage_necromancer [8], defeat_necromancer [8]" in start
+    assert "orc soldier (9; 3)" in start and "- enter_dungeon [3]: F0 (Overworld); down-ladder open" in start
+    assert "True nearest places on F0: " in start and "- make_wood_pickaxe [1]: 5 pieces away; first place_table; missing wood" in start
+    assert prompt.count("true nearest on this floor:") == 3 and "hostile mobs or projectiles within 6 cells:" in prompt
+    assert prompt.count("-- the way down, from the game's state --\nF0 down-ladder: ") == 3
+    assert "; new cells of F0 seen lit this segment: " in prompt
+    assert "- safety (0-3)" in prompt and "- prospect (0-5)" in prompt
+    assert '"advance": 0, "choice": 0, "safety": 0, "prospect": 0' in prompt and "{" not in prompt.split("Answer with JSON only")[0]
+    by_branch = sorted(played, key=lambda t: t.info["craftax"]["trajectory_judge"]["branch"])
+    assert [t.rewards["trajectory"] for t in by_branch] == pytest.approx([4 / 9, 5 / 9, 6 / 9])  # advance + choice + safety
+    for i, t in enumerate(by_branch):
+        info = t.info["craftax"]
+        assert info["search_value"] == pytest.approx(info["search_value_code"] + 2.0 * (i + 2))
 
 
 def test_failed_trajectory_call_leaves_no_term(tmp_path, monkeypatch):

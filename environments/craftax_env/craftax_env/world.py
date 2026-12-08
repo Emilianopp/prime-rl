@@ -359,6 +359,134 @@ def standing_depth(game: Any) -> float:
     return floor + min(killed, need) / (need + 1)
 
 
+# --- what the judge is told (privileged) ----------------------------------------------
+# env.trajectory_full (2026-11-23). The trajectory judge graded with the three OPEN GOALS and a short rule
+# guide, so past iron tools and the second floor it had nothing to grade against. With it the judge reads
+# every achievement the lineage lacks with what it still takes, and the true places on the floor (seen by
+# the agent or not). The agent is shown none of it.
+
+ACHIEVEMENT_FLOOR = {
+    "enter_dungeon": 1, "defeat_orc_solider": 1, "defeat_orc_mage": 1, "eat_snail": 1, "find_bow": 1, "fire_bow": 1,
+    "open_chest": 1, "drink_potion": 1,
+    "enter_gnomish_mines": 2, "defeat_gnome_warrior": 2, "defeat_gnome_archer": 2, "eat_bat": 2, "collect_sapphire": 2,
+    "collect_ruby": 2,
+    "enter_sewers": 3, "defeat_lizard": 3, "defeat_kobold": 3, "learn_fireball": 3, "cast_fireball": 3,
+    "learn_iceball": 3, "cast_iceball": 3, "enchant_sword": 3, "enchant_armour": 3,
+    "enter_vault": 4, "defeat_knight": 4, "defeat_archer": 4,
+    "enter_troll_mines": 5, "defeat_troll": 5, "defeat_deep_thing": 5,
+    "enter_fire_realm": 6, "defeat_pigman": 6, "defeat_fire_elemental": 6,
+    "enter_ice_realm": 7, "defeat_frost_troll": 7, "defeat_ice_elemental": 7,
+    "enter_graveyard": 8, "damage_necromancer": 8, "defeat_necromancer": 8,
+}
+"""The first floor an achievement can be had on (0, the Overworld, when not listed)."""
+ACHIEVEMENT_HOW = {
+    "eat_cow": "hit a cow (DO) until it is eaten", "collect_sapling": "DO facing grass, 10% each try",
+    "collect_drink": "DO facing water", "place_plant": "PLACE_PLANT a sapling on grass",
+    "eat_plant": "DO on a placed sapling once it is ripe (many hundred turns; cows and zombies eat it)",
+    "defeat_zombie": "zombies walk the grass, more at night; 5 health", "wake_up": "SLEEP until energy is full",
+    "defeat_skeleton": "skeletons live in the dark tunnels inside the mountains; 3 health, they shoot",
+    "place_torch": "PLACE_TORCH with a torch held (MAKE_TORCH, or chests)",
+    "make_diamond_armour": "3 diamonds at a table", "open_chest": "DO facing a chest (Dungeon rooms; also F3, F4)",
+    "find_bow": "the first chest opened in the Dungeon holds the bow",
+    "fire_bow": "SHOOT_ARROW with the bow and an arrow (MAKE_ARROW: 1 wood 1 stone at a table; chests)",
+    "drink_potion": "a potion from a chest", "eat_snail": "snails in the Dungeon (F1), Sewers, Vaults",
+    "eat_bat": "bats in the Gnomish Mines (F2) and below",
+    "learn_fireball": "READ_BOOK; the first chest opened in the Sewers and in the Vaults each hold a book",
+    "learn_iceball": "READ_BOOK; the first chest opened in the Sewers and in the Vaults each hold a book",
+    "cast_fireball": "2 mana, once learned", "cast_iceball": "2 mana, once learned",
+    "enchant_sword": "at an enchantment table with 9 mana and a gem: ice table (Sewers) takes a sapphire, fire table (Vaults) a ruby",
+    "enchant_armour": "at an enchantment table with 9 mana and a gem, armour worn",
+}
+
+
+def _open_line(game: Any, explored: np.ndarray, name: str, points: int) -> str:
+    if name in ENTER:
+        return f"- {name} [{points}]: {depth_status(game, explored)}"
+    if name in _COST or name in _COLLECT_FEATURE:
+        achs, mats, _ = requirements(game, explored, [name])
+        first = [a for a in achs if a != name]
+        parts = [f"{requirement_units(game, explored, name)} pieces away"]
+        if first:
+            parts.append("first " + ", ".join(first))
+        if mats:
+            parts.append("missing " + ", ".join(sorted(mats)))
+        return f"- {name} [{points}]: " + "; ".join(parts)
+    return f"- {name} [{points}]: {ACHIEVEMENT_HOW.get(name, 'on this floor')}"
+
+
+def goal_table(game: Any, explored: np.ndarray) -> str:
+    """Every achievement this lineage lacks, with its points: the ones it can get on the floors it has
+    entered, each with what it still takes, the true nearest places on the player's floor, then the
+    ones behind floors not entered yet. For the judge only."""
+    import craftax.craftax.constants as C
+    from craftax_env.glyph import FLOOR_NAMES
+
+    have = set(game.achievements)
+    points = {a.name.lower(): int(C.ACHIEVEMENT_REWARD_MAP[a.value]) for a in C.Achievement}
+    entered = sum(1 for a in ENTER if a in have)
+    missing = [a for a in points if a not in have]
+    floor_of = lambda a: ACHIEVEMENT_FLOOR.get(a, 0)
+    next_floor = [a for a in ENTER if a not in have][:1]
+    here = [a for a in missing if floor_of(a) <= entered and a not in ENTER] + next_floor
+    out = [f"ACHIEVEMENTS THIS LINEAGE LACKS: {len(missing)} of {len(points)}, points in brackets (the game's state; "
+           f"the agent is shown only its goals and the places it saw). Floors entered so far: 0-{entered}; the "
+           f"player stands on F{game.floor}.",
+           f"True nearest places on F{game.floor}: {nearest(game, explored, radius=48)}",
+           "Open on the floors entered:"]
+    out += [_open_line(game, explored, a, points[a]) + (f" (on F{floor_of(a)})" if 0 < floor_of(a) != game.floor and a not in ENTER else "")
+            for a in here]
+    behind: dict[int, list[str]] = {}
+    for a in missing:
+        if a not in here:
+            behind.setdefault(floor_of(a), []).append(f"{a} [{points[a]}]")
+    if behind:
+        out.append("Behind floors not entered yet:")
+        out += [f"- F{f} {FLOOR_NAMES[f] if f < len(FLOOR_NAMES) else ''}: " + ", ".join(names) for f, names in sorted(behind.items())]
+    return "\n".join(out)
+
+
+def surroundings(game: Any, explored: np.ndarray) -> str:
+    """Where the player stands at the end, from the game's state: the vitals, what is held to fight with,
+    the hostile mobs close by, and the true nearest cell of every feature on the floor."""
+    snap = game.snapshot()
+    items, vitals = snap["items"], snap["vitals"]
+    pr, pc = game.position
+    near = sorted(max(abs(r - pr), abs(c - pc)) for r, c in game.hostiles(game.floor))
+    close = [d for d in near if d <= 6]
+    return (f"vitals " + ", ".join(f"{k} {v}" for k, v in vitals.items())
+            + f"; sword level {items['sword']}, pickaxe level {items['pickaxe']}, armour pieces {items['armour']}, bow {items['bow']}, "
+              f"arrows {items['arrows']}, torches {items['torches']}, potions {items['potions']}"
+            + f"; hostile mobs or projectiles within 6 cells: {len(close)}" + (f" (nearest {close[0]} away)" if close else "")
+            + f"\ntrue nearest on this floor: {nearest(game, explored, radius=48)}")
+
+
+def ladder_distance(game: Any) -> int | None:
+    """Cells (Chebyshev) from the player to the down-ladder of the floor it stands on; None when the floor has none."""
+    cells = np.argwhere(_feature_mask(game, game.floor, "ladder down"))
+    if not len(cells):
+        return None
+    pr, pc = game.position
+    return int(np.maximum(np.abs(cells[:, 0] - pr), np.abs(cells[:, 1] - pc)).min())
+
+
+def way_down(game: Any, explored: np.ndarray, start_floor: int, start_distance: int | None, start_cells: int) -> str:
+    """One line for the judge on a branch's end: how far it stands from the down-ladder of the floor it started on
+    against the start, and the new cells of that floor it saw lit. `start_distance`, `start_cells`:
+    `ladder_distance` and `explored[start_floor].sum()` at the start of the segment."""
+    new = f"new cells of F{start_floor} seen lit this segment: {int(explored[start_floor].sum()) - start_cells}"
+    if game.floor > start_floor:
+        return f"it went down: it started on F{start_floor} and ends on F{game.floor}; {new}"
+    if game.floor < start_floor:
+        return f"it ends on F{game.floor}, above F{start_floor} where it started; {new}"
+    end = ladder_distance(game)
+    if start_distance is None or end is None:
+        return f"F{start_floor} has no down-ladder; {new}"
+    moved = (f"{start_distance - end} nearer" if end < start_distance else
+             f"{end - start_distance} farther" if end > start_distance else "no nearer")
+    on = ", it stands on the ladder" if end == 0 else ""
+    return f"F{start_floor} down-ladder: {start_distance} cells away at the start, {end} at the end ({moved}{on}); {new}"
+
+
 # --- the MAP claims -------------------------------------------------------------------
 
 
