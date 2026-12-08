@@ -502,7 +502,7 @@ class CraftaxEnvConfig(vf.EnvConfig):
     and the true places on the floor (world.goal_table), where each branch stands at the end from the game's state
     (world.surroundings), how far it ended from the down-ladder against the start and the new cells of its floor it
     saw lit (world.way_down), and the floors' mobs, ore and rules from the game's code (trajectory.FULL_GUIDE). It
-    then grades advance, choice and safety (safety takes the place of waste in the term) and `prospect`, an absolute
+    then grades advance, choice, waste and safety (the four of the term, over 12) and `prospect`, an absolute
     0-5 grade of the saved game a branch ends in. Below the Overworld its advance grade ranks the siblings by the
     way-down line (trajectory.FULL_RULES). The agent is shown none of it. Needs `trajectory_weight` > 0."""
     judge_search_weight: float = Field(0.0, ge=0.0)

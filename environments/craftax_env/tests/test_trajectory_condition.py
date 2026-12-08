@@ -26,8 +26,8 @@ def test_the_grade_is_flat_above_safe_and_a_death_is_never_paid():
 
 
 def test_the_term_keeps_the_judges_scale():
-    assert trajectory_score(1, 3, 2) == pytest.approx(6 / 9)
-    assert trajectory_score(1, 3, 2, 3, 0.5) == pytest.approx(7.5 / 9) and trajectory_score(1, 3, 2, 0, 0.5) == pytest.approx(6 / 9)
+    assert trajectory_score([1, 3, 2]) == pytest.approx(6 / 9)
+    assert trajectory_score([1, 3, 2], 3, 0.5) == pytest.approx(7.5 / 9) and trajectory_score([1, 3, 2], 0, 0.5) == pytest.approx(6 / 9)
 
 
 def test_the_condition_is_read_from_the_game():

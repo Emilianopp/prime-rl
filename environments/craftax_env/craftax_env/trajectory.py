@@ -27,7 +27,7 @@ k = 0.5 makes ending at grade 3 instead of 0-1 worth about what dying costs in t
 achievement the lineage lacks with what it still takes and the true places on the floor (world.goal_table), where
 each branch stands at the end (world.surroundings), how far each branch ended from the down-ladder and how much new
 ground of its floor it saw lit (world.way_down), and the floors' mobs, ore and rules (FULL_GUIDE). It grades
-``advance``, ``choice``, ``safety`` (in place of ``waste`` in the term) and ``prospect`` (0-5, absolute), which
+``advance``, ``choice``, ``waste``, ``safety`` (the four of the term) and ``prospect`` (0-5, absolute), which
 ``env.judge_search_weight`` adds to the branch's search value. Why: on floor 2 the judge graded with three open
 goals and a short rule guide, and no grade followed the branches that walked toward the ladder or lit new ground.
 
@@ -43,6 +43,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -53,8 +54,8 @@ from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
 logger = logging.getLogger(__name__)
 
 GRADES = ("advance", "choice", "waste")
-FULL_GRADES = ("advance", "choice", "safety", "prospect")
-"""env.trajectory_full: `safety` takes the place of `waste` in the reward, and `prospect` (0-5, an absolute
+FULL_GRADES = ("advance", "choice", "waste", "safety", "prospect")
+"""env.trajectory_full: `safety` joins the three grades of the reward, and `prospect` (0-5, an absolute
 grade of the saved game a branch ends in) is what the tree search adds to a node's value."""
 PROSPECT_MAX = 5
 PROSPECT_NEUTRAL = 2.5
@@ -258,7 +259,15 @@ down it, is 3. A branch that ends above the floor it started on (it died or clim
 farther from the ladder with no new ground seen earns nothing for the walking.
 - choice: 3 also for the best-value achievement open in the table when the plan names a poorer one. Working toward \
 something the table shows is not on this floor, or far when an equal one is near, is at most 2.
-- safety (0-3), in place of waste: how it handled danger, with what you know about the mobs and sleep.
+- torches, wherever the light line shows a dark view: a branch that placed a torch while its view was dark and saw \
+new lit ground by it gets one grade more in advance than a sibling that stayed in the dark with torches in hand and \
+placed none, and its choice is 3. Holding torches through a segment with more than half of the view dark in most \
+replies and placing none is at most 1 in choice. A PLACE_TORCH that placed nothing (a torch already there, a cell \
+that takes none) is a turn that changed nothing.
+- waste: start from the game's count of turns that changed nothing, as a share of the branch's turns: half or more \
+is 0, a quarter or more is at most 1, a tenth or more is at most 2. A branch with 5 or more fewer such turns than a \
+sibling is never graded below that sibling in waste.
+- safety (0-3), a grade of its own next to waste: how it handled danger, with what you know about the mobs and sleep.
   0 = it died through a risk it chose: fought with too weak a weapon or at low health, slept with mobs near, walked \
 into lava, let food or drink run out with a source known, went down unarmed;
   1 = it lived by luck or ends in danger: a vital at 2 or less, hostile mobs close with low health, a floor deeper \
@@ -350,15 +359,15 @@ def _lost_kinds(lost: dict[str, dict[str, int]]) -> str:
                      for kind, items in lost.items()) or "(none)"
 
 
-def trajectory_score(advance: int, choice: int, third: int, condition: int | None = None, condition_weight: float = 0.0) -> float:
-    """The judge's three reward grades (advance, choice, and waste or safety) over 9; with a condition grade, plus
-    `condition_weight` x it, over the same 9."""
-    return (advance + choice + third + (condition_weight * condition if condition is not None else 0.0)) / 9.0
+def trajectory_score(grades: Sequence[int], condition: int | None = None, condition_weight: float = 0.0) -> float:
+    """The judge's reward grades (advance, choice, waste; with the full view also safety) over their maximum, 3
+    each; with a condition grade, plus `condition_weight` x it, over the same maximum."""
+    return (sum(grades) + (condition_weight * condition if condition is not None else 0.0)) / (3.0 * len(grades))
 
 
 def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
-    """The three grades of a verdict that make the reward term: with a full-view verdict, safety in place of waste."""
-    return FULL_GRADES[:3] if "safety" in verdict else GRADES
+    """The grades of a verdict that make the reward term: advance, choice, waste, and safety with a full-view verdict."""
+    return FULL_GRADES[:4] if "safety" in verdict else GRADES
 
 
 def _around_end(t: dict[str, Any]) -> str:
@@ -482,7 +491,7 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
         got = {g: getattr(v, g) for g in grades}
         if None in got.values():
             raise RuntimeError(f"trajectory verdict for branch {label} lacks {[g for g, x in got.items() if x is None]}")
-        out.append({"score": trajectory_score(*(got[g] for g in grades[:3])), **got, "worked_on": v.worked_on,
+        out.append({"score": trajectory_score([got[g] for g in reward_grades(got)]), **got, "worked_on": v.worked_on,
                     "branch": label, "failed": False, "judge_backend": used, "judge_fallback": fell_back})
     return out
 
@@ -567,10 +576,10 @@ def apply_trajectory(
     (info["trajectory"]["condition"], made by the game) is added to the judge's three. With a ``prospect`` grade,
     the branch's search value becomes its code value plus `search_weight` x prospect."""
     info = trace.info.get("craftax") or {}
-    grades_score = float(verdict["score"])  # the judge's three reward grades alone
+    grades_score = float(verdict["score"])  # the judge's reward grades alone
     grades = [g for g in dict.fromkeys(GRADES + FULL_GRADES) if g in verdict]
     condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
-    score = (trajectory_score(*(verdict[g] for g in reward_grades(verdict)), condition["grade"], condition_weight)
+    score = (trajectory_score([verdict[g] for g in reward_grades(verdict)], condition["grade"], condition_weight)
              if condition else grades_score)
     if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
         info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])

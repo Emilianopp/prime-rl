@@ -78,9 +78,9 @@ def test_full_view_judge_grades_and_search_value(tmp_path, monkeypatch):
     assert prompt.count("-- the way down, from the game's state --\nF0 down-ladder: ") == 3
     assert "; new cells of F0 seen lit this segment: " in prompt
     assert "- safety (0-3)" in prompt and "- prospect (0-5)" in prompt
-    assert '"advance": 0, "choice": 0, "safety": 0, "prospect": 0' in prompt and "{" not in prompt.split("Answer with JSON only")[0]
+    assert '"advance": 0, "choice": 0, "waste": 0, "safety": 0, "prospect": 0' in prompt and "{" not in prompt.split("Answer with JSON only")[0]
     by_branch = sorted(played, key=lambda t: t.info["craftax"]["trajectory_judge"]["branch"])
-    assert [t.rewards["trajectory"] for t in by_branch] == pytest.approx([4 / 9, 5 / 9, 6 / 9])  # advance + choice + safety
+    assert [t.rewards["trajectory"] for t in by_branch] == pytest.approx([6 / 12, 7 / 12, 8 / 12])  # advance + choice + waste + safety
     for i, t in enumerate(by_branch):
         info = t.info["craftax"]
         assert info["search_value"] == pytest.approx(info["search_value_code"] + 2.0 * (i + 2))
