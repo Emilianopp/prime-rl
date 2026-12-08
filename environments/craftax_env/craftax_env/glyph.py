@@ -1204,6 +1204,38 @@ def torch_hint(game: CraftaxGame, unlit: int) -> str:
             f"(grass, sand or path with nothing on it) and lights the cells around it")
 
 
+def _view_cells(game: CraftaxGame, pos: tuple[int, int]) -> int:
+    """The cells of the 9x11 view around `pos` that are on the map."""
+    rows, cols = np.asarray(game.state.light_map[game.floor]).shape
+    r, c = pos
+    return (min(rows, r + 5) - max(0, r - 4)) * (min(cols, c + 6) - max(0, c - 5))
+
+
+def torch_note(game: CraftaxGame, before: dict | None, after: dict) -> str:
+    """env.torch_feedback: what an action's feedback adds when it took a player who holds torches into the dark;
+    "" otherwise. Two events, read from the snapshots around the action (`before` None: the start of a
+    segment): the view became more than half unlit (TORCH_HINT_UNLIT; arriving on another floor counts), or
+    every cell of it became unlit. It names PLACE_TORCH and its rule, and says whether the cell faced takes one."""
+    torches = after["items"]["torches"]
+    if torches <= 0:
+        return ""
+    dark = lambda s: s["unlit"] >= TORCH_HINT_UNLIT
+    black = lambda s: s["unlit"] >= _view_cells(game, s["pos"])
+    entered = dark(after) and (before is None or not dark(before) or before["floor"] != after["floor"])
+    went_black = black(after) and before is not None and not black(before)
+    if not (entered or went_black):
+        return ""
+    ahead, item = after["ahead"], after.get("item_ahead")
+    if ahead in TORCH_CELLS and not item:
+        facing = f"The cell you face ({ahead}) can take one."
+    else:
+        facing = f"The cell you face ({ahead}{f' with {item} on it' if item else ''}) cannot: step toward open floor first."
+    where = "Every cell you can see is dark" if black(after) else "It is dark here"
+    return (f" {where} and you have {torches} torch{'es' if torches != 1 else ''}: you can use PLACE_TORCH to light "
+            f"the unlit area. It puts a torch on the cell you face, which must be grass, sand or path with nothing "
+            f"on it. {facing}")
+
+
 def oracle_ladder_line(game: CraftaxGame) -> str | None:
     """env.oracle_ladder (test only): where this floor's down-ladder is and whether it is open (None: no down-ladder)."""
     import craftax.craftax.constants as C

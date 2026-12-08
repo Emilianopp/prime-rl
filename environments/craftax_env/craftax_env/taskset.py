@@ -341,6 +341,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     turn's unlit line also says how many it carries and what PLACE_TORCH does (``glyph.torch_hint``). Players
     on floor 2 held 3+ torches on most turns and placed almost none (Lynx 5284/5287, 2026-12-05), so the
     feedback of a placed torch never came. False: the unlit line as dark_info alone."""
+    torch_feedback: bool = False
+    """The feedback of the action that takes a player holding torches into the dark names PLACE_TORCH
+    (``glyph.torch_note``): once when the view becomes more than half unlit (a segment that starts there
+    gets it in its first message), and once when every cell of the view becomes unlit; it says whether the
+    cell faced can take a torch. An event, where ``torch_hint`` repeats a description on every dark turn:
+    with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
+    a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -570,6 +577,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
+        if self.torch_feedback and not self.action_feedback:
+            raise ValueError("torch_feedback needs action_feedback (the note is part of an action's feedback)")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
@@ -1161,6 +1170,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         game.dark_info = cfg.dark_info
         game.torch_hint = cfg.torch_hint
         game.vitals_info = cfg.vitals_info
+        if cfg.torch_feedback:  # a segment that starts in the dark: the note opens its first message
+            game.message = f"{game.message}{glyph.torch_note(game, None, game.snapshot())}".strip()
         game.oracle_ladder = cfg.oracle_ladder
         if cfg.oracle_light:
             game.light_all()
@@ -1427,7 +1438,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                 game.message = f"{game.message} {text}".strip()
                         if feedback:
                             note = f" Fast-forwarded {step.fast_forward_ticks} sleep/rest ticks." if step.fast_forward_ticks else ""
-                            lines.append(game.feedback(index, before, game.snapshot()) + note)
+                            after_fb = game.snapshot()
+                            torch = glyph.torch_note(game, before, after_fb) if cfg.torch_feedback else ""
+                            lines.append(game.feedback(index, before, after_fb) + note + torch)
                         if done:
                             break
                     per_turn[played] += 1
