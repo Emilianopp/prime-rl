@@ -85,14 +85,11 @@ def test_torch_note_fires_on_entering_the_dark_and_on_a_fully_dark_view():
     lit = {**now, "unlit": glyph.TORCH_HINT_UNLIT - 1}
     entered = glyph.torch_note(g, lit, half)
     assert "It is dark here and you have 3 torches: you can use PLACE_TORCH to light the unlit area." in entered
-    assert "The cell you face (" in entered
+    assert "cell you face, which must be grass, sand or path with nothing on it." in entered
+    assert glyph.torch_note(g, lit, {**half, "ahead": "stalagmite"}) == entered  # nothing about the cell it faces
     assert glyph.torch_note(g, None, half) == entered  # a segment that starts in the dark
     assert glyph.torch_note(g, half, half) == ""  # once per entry
     assert glyph.torch_note(g, {**half, "floor": now["floor"] - 1}, half) == entered  # arriving on a dark floor
     assert "Every cell you can see is dark and you have 3 torches" in glyph.torch_note(g, half, all_dark)
     assert glyph.torch_note(g, all_dark, all_dark) == ""
     assert glyph.torch_note(g, lit, {**half, "items": {**now["items"], "torches": 0}}) == ""  # nothing to place
-    free = glyph.torch_note(g, lit, {**half, "ahead": "path", "item_ahead": None})
-    blocked = glyph.torch_note(g, lit, {**half, "ahead": "stalagmite", "item_ahead": None})
-    assert "The cell you face (path) can take one." in free
-    assert "The cell you face (stalagmite) cannot: step toward open floor first." in blocked

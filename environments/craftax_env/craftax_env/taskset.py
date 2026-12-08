@@ -344,8 +344,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
     torch_feedback: bool = False
     """The feedback of the action that takes a player holding torches into the dark names PLACE_TORCH
     (``glyph.torch_note``): once when the view becomes more than half unlit (a segment that starts there
-    gets it in its first message), and once when every cell of the view becomes unlit; it says whether the
-    cell faced can take a torch. An event, where ``torch_hint`` repeats a description on every dark turn:
+    gets it in its first message), and once when every cell of the view becomes unlit. It says nothing about
+    the cells around: a try that places nothing gets its reason from the action feedback. An event, where ``torch_hint`` repeats a description on every dark turn:
     with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
     a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
     exploration_aid: bool = False
