@@ -248,12 +248,14 @@ goals and the places it saw. Grade against what was really best to do, not again
 - advance: an achievement in the table above counts by what it still took at the start. Work toward one that was \
 many pieces away, or behind the next floor, lasts when the branch ends holding or standing nearer to what it takes \
 (the true places tell you whether it walked toward the thing or past it).
-- advance, on a floor below the Overworld: each branch's "the way down" line says how far it stood from the floor's \
-down-ladder at the start and at the end, and how many new cells of that floor it saw lit. Compare the siblings on \
-these two numbers. A branch that ends nearer the down-ladder than it started, or that saw more new lit ground of \
-the floor than its siblings, gets a higher advance than a sibling that did neither and holds nothing more, and at \
-least 1. Standing on the open ladder, or having gone down it, is 3. Ending farther from the ladder with little new \
-ground seen earns nothing for the walking.
+- advance, on a floor below the Overworld: read each branch's "the way down" line first and rank the branches by \
+it before anything else. Unless a branch unlocked an achievement or holds clearly more toward one than its siblings, \
+advance must follow this order: a branch that ends 5 or more cells nearer the down-ladder than a sibling gets at \
+least one grade more than that sibling, and so does a branch that saw 10 or more new lit cells of the floor more \
+than a sibling. A branch that ends nearer than it started, or that saw new lit ground, is at least 1; one that ends \
+10 or more cells nearer, or saw 30 or more new cells, is at least 2. Standing on the open ladder, or having gone \
+down it, is 3. A branch that ends above the floor it started on (it died or climbed up) gets none of this. Ending \
+farther from the ladder with no new ground seen earns nothing for the walking.
 - choice: 3 also for the best-value achievement open in the table when the plan names a poorer one. Working toward \
 something the table shows is not on this floor, or far when an equal one is near, is at most 2.
 - safety (0-3), in place of waste: how it handled danger, with what you know about the mobs and sleep.
