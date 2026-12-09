@@ -345,7 +345,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     """The feedback of the action that takes a player holding torches into the dark names PLACE_TORCH
     (``glyph.torch_note``): once when the view becomes more than half unlit (a segment that starts there
     gets it in its first message), and once when every cell of the view becomes unlit. It says nothing about
-    the cells around: a try that places nothing gets its reason from the action feedback. An event, where ``torch_hint`` repeats a description on every dark turn:
+    the cells around: a try that places nothing gets its reason from the action feedback, and a try with no
+    torch held is told how torches are got (``glyph.torch_need``: MAKE_TORCH's recipe, or chests). An event,
+    where ``torch_hint`` repeats a description on every dark turn:
     with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
     a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
     exploration_aid: bool = False
@@ -1441,13 +1443,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if why_failed:
                             after = game.snapshot()
                             text = game.feedback(index, before, after)
+                            if cfg.torch_feedback:
+                                text = glyph.torch_need(text)
                             if ": nothing made" in text or ": nothing placed" in text:  # the game's reason for a failed build
                                 game.message = f"{game.message} {text}".strip()
                         if feedback:
                             note = f" Fast-forwarded {step.fast_forward_ticks} sleep/rest ticks." if step.fast_forward_ticks else ""
                             after_fb = game.snapshot()
                             torch = glyph.torch_note(game, before, after_fb) if cfg.torch_feedback else ""
-                            lines.append(game.feedback(index, before, after_fb) + note + torch)
+                            text = game.feedback(index, before, after_fb)
+                            lines.append((glyph.torch_need(text) if cfg.torch_feedback else text) + note + torch)
                         if done:
                             break
                     per_turn[played] += 1

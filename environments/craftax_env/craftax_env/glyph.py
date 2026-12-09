@@ -1232,6 +1232,19 @@ def torch_note(game: CraftaxGame, before: dict | None, after: dict) -> str:
             f"on it.")
 
 
+NO_TORCH = "needs 1 torches (you have 0)"
+"""``feedback``'s reason for a PLACE_TORCH with no torch held."""
+
+
+def torch_need(text: str) -> str:
+    """env.torch_feedback: the reason of a PLACE_TORCH played with no torch held also says how torches are got
+    (the recipe from RECIPES, or chests), as the bow's reason does for arrows. Other feedback is returned as is."""
+    cost, stations, _ = RECIPES["MAKE_TORCH"]
+    recipe = " and ".join(f"{n} {k}" for k, n in cost.items())
+    return text.replace(NO_TORCH, f"needs 1 torch (you have 0; MAKE_TORCH at a {stations[0]} with {recipe}, or find "
+                                  f"torches in chests)")
+
+
 def oracle_ladder_line(game: CraftaxGame) -> str | None:
     """env.oracle_ladder (test only): where this floor's down-ladder is and whether it is open (None: no down-ladder)."""
     import craftax.craftax.constants as C

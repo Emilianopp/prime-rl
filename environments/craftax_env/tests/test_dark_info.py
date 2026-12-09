@@ -93,3 +93,16 @@ def test_torch_note_fires_on_entering_the_dark_and_on_a_fully_dark_view():
     assert "Every cell you can see is dark and you have 3 torches" in glyph.torch_note(g, half, all_dark)
     assert glyph.torch_note(g, all_dark, all_dark) == ""
     assert glyph.torch_note(g, lit, {**half, "items": {**now["items"], "torches": 0}}) == ""  # nothing to place
+
+
+def test_torch_need_says_how_torches_are_got():
+    g = dark_game(torches=0)
+    before = g.snapshot()
+    text = g.feedback(glyph.ACTION_NAMES.index("PLACE_TORCH"), before, before)
+    assert glyph.NO_TORCH in text  # the game's own reason
+    told = glyph.torch_need(text)
+    assert ("nothing placed: needs 1 torch (you have 0; MAKE_TORCH at a table with 1 wood and 1 coal, or find torches "
+            "in chests)") in told
+    assert glyph.torch_need("PLACE_TORCH: placed a torch.") == "PLACE_TORCH: placed a torch."
+    assert glyph.torch_need("PLACE_STONE: nothing placed: needs 1 stone (you have 0).") == "PLACE_STONE: nothing placed: needs 1 stone (you have 0)."
+
