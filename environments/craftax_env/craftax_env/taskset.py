@@ -538,6 +538,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     600+ turns, the down-ladder 5-10 tiles past what they had seen (2026-12-07); with this, a branch that uncovers
     more of a floor outranks a sibling that stayed in the seen part, and a world's best rises while it explores.
     The training reward is unchanged. 0: off."""
+    search_vitals_weight: float = Field(0.0, ge=0.0)
+    """Taken off the search value (`puct`): this weight x world.vitals_deficit, the saved game's condition grade
+    turned into 0 (health >= 7, food / drink / energy >= 3) to 1 (health <= 2 with one of them at 0). The value had
+    only a 0.01 x health tie-break, so a floor-2 game at health 1 with drink and energy at 0 ranked with a healthy one
+    and was drawn again and again (six such saves re-expanded up to 7 times, 2026-12-02; 34% of the floor-2 saves
+    of the step-310 archive hold a vital at 0, 10% are healthy). With `search_depth_weight` 2 and this at 3: a
+    healthy floor-1 game outranks a fully drained floor-2 game, and a drained floor-2 game still outranks a healthy
+    surface game. A penalty, never a bonus: a world's best value does not rise by resting. The training reward is
+    unchanged. 0: off."""
     oracle_ladder: bool = False
     """TEST ONLY (frozen oracle test, never for training): every observation names the current floor's
     down-ladder, its direction and distance and whether it is open (glyph.oracle_ladder_line)."""
@@ -1755,7 +1764,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         }
         if segmented:
             search_code = world.search_value(game, explored, game.achievement_score, cfg.state_any_floor, cfg.search_depth_weight,
-                                             cfg.search_explore_weight)
+                                             cfg.search_explore_weight, cfg.search_vitals_weight)
             info.update({
                 # the segment's place in the search (what the tree sampler reads)
                 "node_id": trace_id, "parent": node.get("id"), "depth": depth, "branch": node.get("branch"),

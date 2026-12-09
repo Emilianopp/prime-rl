@@ -749,19 +749,31 @@ def explored_below(explored: np.ndarray, floor: int) -> int:
     return int(np.asarray(explored)[1:floor + 1].sum())
 
 
+def vitals_deficit(game: Any) -> float:
+    """How drained a saved game is, 0 to 1, from the condition grade of the state it holds (trajectory.condition_grade:
+    3 = health >= 7 and food, drink, energy >= 3; 0 = health <= 2 with one of them at 0): (3 - grade) / 3."""
+    from craftax_env.trajectory import CONDITION_VITALS, condition_grade  # trajectory imports the judges; keep world light
+
+    v = game.snapshot()["vitals"]
+    return (3 - condition_grade(int(v["health"]), {k: int(v[k]) for k in CONDITION_VITALS}, 0)) / 3.0
+
+
 def search_value(game: Any, explored: np.ndarray, achievement_score: float, any_floor: bool = False,
-                 depth_weight: float = 0.0, explore_weight: float = 0.0) -> float:
+                 depth_weight: float = 0.0, explore_weight: float = 0.0, vitals_weight: float = 0.0) -> float:
     """What a tree search ranks saved games by (the sampler's `value_key`): the lineage's achievement
     points, plus `state_value` (tools and stations: a death under drop_all loses them), plus under one
     point for how close the next ladder step is (1 / (1 + requirement_units); the closest open goal with
     `game.goal_lanes`) and a health tie-break; plus `depth_weight` x `standing_depth` (the floor the game
     is on now: a branch that died down there and respawned on floor 0 keeps no depth points); plus
-    `explore_weight` x the cells seen lit on floors 1 to the current one, per 100 (`explored_below`)."""
+    `explore_weight` x the cells seen lit on floors 1 to the current one, per 100 (`explored_below`); minus
+    `vitals_weight` x `vitals_deficit` (a drained game ranks below a healthy one; a healthy game loses nothing,
+    so a world's best value never rises by health alone)."""
     points, _ = state_value(game, explored, any_floor)
     heads = open_goals(game, explored) if game.goal_lanes else critical_path(game, explored, 1)[0][-1:]
     near = max(1.0 / (1 + requirement_units(game, explored, h)) for h in heads) if heads else 1.0
     return (float(achievement_score) + points + 0.9 * near + 0.01 * max(0, int(game.health))
-            + depth_weight * standing_depth(game) + explore_weight * explored_below(explored, game.floor) / 100)
+            + depth_weight * standing_depth(game) + explore_weight * explored_below(explored, game.floor) / 100
+            - (vitals_weight * vitals_deficit(game) if vitals_weight else 0.0))
 
 
 _COMPASS = {(-1, 0): "north", (1, 0): "south", (0, 1): "east", (0, -1): "west",
