@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from craftax_env.trajectory import CraftaxTrajectoryJudge, turn_log_text
+from craftax_env.trajectory import CraftaxTrajectoryJudge, trajectory_score, turn_log_text
 from crafter_env.capi import CrafterJudgeConfig
 
 from test_segments import PLAN_NOTES, SegmentPlayer, make
@@ -59,6 +59,20 @@ def test_trajectory_judge_in_the_beam(tmp_path, monkeypatch):
     assert [g["trajectory_score"] for g in graded] == pytest.approx([5 / 9, 6 / 9, 7 / 9])
     notes = [l for l in lines if l["task"] == "craftax-judge"]
     assert len(notes) == 3 and all(n["mode"] == "code" for n in notes)
+
+
+def test_trajectory_choice_weight(tmp_path, monkeypatch):
+    """trajectory_choice_weight = 3: the choice grade counts three times, over 3 x (1 + 3 + 1)."""
+    _stub(monkeypatch)
+    task, env = _beam(tmp_path, trajectory_choice_weight=3.0)
+    asyncio.run(env.run(task, SimpleNamespace(player=SegmentPlayer(first_notes=PLAN_NOTES))))
+    lines = [json.loads(l) for l in open(tmp_path / "episodes.jsonl")]
+    graded = sorted((l for l in lines if l["task"] == "craftax-trajectory"), key=lambda l: l["branch"])
+    assert [g["trajectory_score"] for g in graded] == pytest.approx([(i + 3 * 3 + 2) / 15 for i in range(3)])
+    assert all(g["choice_weight"] == 3.0 and g["choice"] == 3 for g in graded)
+    assert trajectory_score([1, 3, 2, 0], weights=[1, 3, 1, 1]) == pytest.approx(12 / 18)
+    with pytest.raises(ValueError, match="trajectory_choice_weight"):
+        make(tmp_path / "off", trajectory_choice_weight=2.0)  # trajectory_weight is 0 by default
 
 
 def test_full_view_judge_grades_and_search_value(tmp_path, monkeypatch):

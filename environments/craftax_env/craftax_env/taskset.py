@@ -512,6 +512,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     then grades advance, choice, waste and safety (the four of the term, over 12) and `prospect`, an absolute
     0-5 grade of the saved game a branch ends in. Below the Overworld its advance grade ranks the siblings by the
     way-down line (trajectory.FULL_RULES). The agent is shown none of it. Needs `trajectory_weight` > 0."""
+    trajectory_choice_weight: float = Field(1.0, gt=0.0)
+    """The choice grade of the trajectory judge (was what the branch worked on the right thing) counts this many
+    times in the `trajectory` term, the other reward grades once: with the full view and 3, the term is
+    (advance + 3 x choice + waste + safety) / 18, so choice is half of it instead of a quarter. The judge's
+    prompt and grades do not change. 1: every grade counts once. Needs `trajectory_weight` > 0."""
     judge_search_weight: float = Field(0.0, ge=0.0)
     """`trajectory_full`: the search value (`puct`) of a branch is its code value plus this weight x the judge's
     `prospect` grade, so the judge takes part in picking which saved game is played next and which branches of an
@@ -579,6 +584,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.torch_feedback and not self.action_feedback:
             raise ValueError("torch_feedback needs action_feedback (the note is part of an action's feedback)")
+        if self.trajectory_choice_weight != 1.0 and self.trajectory_weight <= 0:
+            raise ValueError("trajectory_choice_weight needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
@@ -858,7 +865,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
-                                     search_weight=cfg.judge_search_weight)
+                                     search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight)
 
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
@@ -1004,7 +1011,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             else:
                 apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
                                  episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition,
-                                 search_weight=cfg.judge_search_weight)
+                                 search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):

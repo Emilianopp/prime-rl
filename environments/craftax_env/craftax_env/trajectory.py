@@ -359,10 +359,14 @@ def _lost_kinds(lost: dict[str, dict[str, int]]) -> str:
                      for kind, items in lost.items()) or "(none)"
 
 
-def trajectory_score(grades: Sequence[int], condition: int | None = None, condition_weight: float = 0.0) -> float:
+def trajectory_score(grades: Sequence[int], condition: int | None = None, condition_weight: float = 0.0,
+                     weights: Sequence[float] | None = None) -> float:
     """The judge's reward grades (advance, choice, waste; with the full view also safety) over their maximum, 3
-    each; with a condition grade, plus `condition_weight` x it, over the same maximum."""
-    return (sum(grades) + (condition_weight * condition if condition is not None else 0.0)) / (3.0 * len(grades))
+    each; with a condition grade, plus `condition_weight` x it, over the same maximum. `weights`: one per grade
+    (default 1 each); the sum is then the weighted one, over 3 x the sum of the weights."""
+    weights = [1.0] * len(grades) if weights is None else list(weights)
+    total = sum(w * g for w, g in zip(weights, grades, strict=True))
+    return (total + (condition_weight * condition if condition is not None else 0.0)) / (3.0 * sum(weights))
 
 
 def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
@@ -532,6 +536,7 @@ async def judge_trajectory_group(
     lesson_max_chars: int = 1600,
     condition_weight: float = 0.0,
     search_weight: float = 0.0,
+    choice_weight: float = 1.0,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -557,7 +562,7 @@ async def judge_trajectory_group(
         skip_trajectory(trace, reason="no verdict from the group call", timing=timing, episode_log=episode_log, cost=cost)
         return None
     return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
-                            condition_weight=condition_weight, search_weight=search_weight)
+                            condition_weight=condition_weight, search_weight=search_weight, choice_weight=choice_weight)
 
 
 def apply_trajectory(
@@ -570,21 +575,27 @@ def apply_trajectory(
     cost: dict[str, float] | None = None,
     condition_weight: float = 0.0,
     search_weight: float = 0.0,
+    choice_weight: float = 1.0,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
     ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
     (info["trajectory"]["condition"], made by the game) is added to the judge's three. With a ``prospect`` grade,
-    the branch's search value becomes its code value plus `search_weight` x prospect."""
+    the branch's search value becomes its code value plus `search_weight` x prospect. `choice_weight`: the choice
+    grade counts this many times in the term (the other reward grades once)."""
     info = trace.info.get("craftax") or {}
-    grades_score = float(verdict["score"])  # the judge's reward grades alone
+    names = reward_grades(verdict)
+    weights = [choice_weight if g == "choice" else 1.0 for g in names]
+    grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
     grades = [g for g in dict.fromkeys(GRADES + FULL_GRADES) if g in verdict]
     condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
-    score = (trajectory_score([verdict[g] for g in reward_grades(verdict)], condition["grade"], condition_weight)
+    score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
              if condition else grades_score)
     if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
         info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])
     extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
               "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
+    if choice_weight != 1.0:
+        extra["choice_weight"] = choice_weight
     trace.record_reward("trajectory", score, weight)
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
