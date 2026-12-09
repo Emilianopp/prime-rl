@@ -337,8 +337,14 @@ class TurnsLost:
         out = [(k, sum(n for _, n in ds), sorted(ds, key=lambda d: -d[1])) for k, ds in kinds.items()]
         return sorted(out, key=lambda k: -k[1])
 
-    def text(self, turns: int) -> str:
-        head = f"TURNS LOST in the previous segment (counted by the game): {self.total} of {turns} turns changed nothing"
+    def steps(self, actions: int) -> int:
+        """What `total` is a share of: the actions played plus the replies that played none (forfeits)."""
+        return int(actions) + sum(n for (kind, _), n in self.counts.items() if kind == "forfeit")
+
+    def text(self, actions: int) -> str:
+        """`actions`: the actions played in the segment (a reply plays up to max_actions of them)."""
+        head = (f"TURNS LOST in the previous segment (counted by the game): {self.total} of {self.steps(actions)} "
+                f"actions changed nothing")
         rows = [f"- {n} {LOST_KINDS[k]}: " + ", ".join(f"{d} x{c}" for d, c in ds[:3]) + (", ..." if len(ds) > 3 else "")
                 for k, n, ds in self.by_kind()]
         return "\n".join([head, *rows]) if rows else head

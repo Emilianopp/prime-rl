@@ -1550,7 +1550,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         lambda: (f"{world.known_places(game, explored)}\n\n"
                                  + (f"{rules.text()}\n\n" if rules is not None else "")
                                  + f"{exploration_aid(nav, game.floor)}\n\n"
-                                 f"{wasted.text(turns)}\n\n{event_log(timeline.lines())}"))
+                                 f"{wasted.text(sum(actions.values()))}\n\n{event_log(timeline.lines())}"))
                     message = (f"{NOTES_OPENER}\n\nThe state at the end of the segment:\n\n{shown}\n\n{facts}\n\n"
                                f"[Achievements already unlocked]\n{unlocked}\n\n{cfg.summary_prompt or plan_prompt}")
                 else:
@@ -1661,7 +1661,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      "false_finding_penalty": cfg.false_finding_penalty,
                                      "findings_weight": cfg.findings_weight, "findings_count": count_findings(sections["FINDINGS"]),
                                      "turns_lost": wasted.as_dict() if wasted is not None else {},
-                                     "turns_lost_total": wasted.total if wasted is not None else 0})
+                                     "turns_lost_total": wasted.total if wasted is not None else 0,
+                                     "turns_lost_of": wasted.steps(sum(actions.values())) if wasted is not None else 0})
         achievements = sorted(game.achievements)
         delta = game.achievement_score - score_before  # Craftax's 1/3/5/8 reward of this segment's unlocks
         score = total if cfg.reward == "return" else game.achievement_score
@@ -1837,7 +1838,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "map_claims", "map_check", "map_claim_counts", "actions_hist", "forfeit_kinds", "adherence_digest",
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
-                    "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
+                    "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
                     "search_value_code",
                     "tries_shown", "lesson_before") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum()),

@@ -406,8 +406,8 @@ def test_turns_lost_counts():
     t.observe("MOVE_LEFT", "MOVE_LEFT: moved.", snap(pos=(5, 6)), snap(pos=(5, 5)))
     assert t.total == 10
     assert t.by_kind()[0][0] == "revisit"  # the largest first
-    text = t.text(20)
-    assert text.startswith("TURNS LOST in the previous segment (counted by the game): 10 of 20 turns")
+    text = t.text(20)  # 20 actions played and one reply that played none
+    assert text.startswith("TURNS LOST in the previous segment (counted by the game): 10 of 21 actions changed nothing")
     assert "- 3 moves back to a cell already visited" in text and "F0 (5,6) x2" in text
     assert "- 2 failed crafts and placements: MAKE_WOOD_PICKAXE: nothing made: needs a table within one step x2" in text
     assert "nothing collected: stone needs a wood pickaxe x1" in text  # the vitals' change is dropped

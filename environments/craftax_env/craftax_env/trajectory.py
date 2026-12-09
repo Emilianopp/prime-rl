@@ -146,7 +146,7 @@ TRAJECTORY_BRANCH_BLOCK = """\
 {turn_log}
 -- other events --
 {events}
--- turns that changed nothing, counted by the game: {lost} of {turns} --
+-- actions that changed nothing, counted by the game: {lost} of the {steps} it played (a turn can play several actions) --
 {lost_kinds}
 -- code check of the plan's subgoals --
 {status}
@@ -263,10 +263,10 @@ something the table shows is not on this floor, or far when an equal one is near
 new lit ground by it gets one grade more in advance than a sibling that stayed in the dark with torches in hand and \
 placed none, and its choice is 3. Holding torches through a segment with more than half of the view dark in most \
 replies and placing none is at most 1 in choice. A PLACE_TORCH that placed nothing (a torch already there, a cell \
-that takes none) is a turn that changed nothing.
-- waste: start from the game's count of turns that changed nothing, as a share of the branch's turns: half or more \
-is 0, a quarter or more is at most 1, a tenth or more is at most 2. A branch with 5 or more fewer such turns than a \
-sibling is never graded below that sibling in waste.
+that takes none) is an action that changed nothing.
+- waste: start from the game's count of actions that changed nothing, as a share of the actions the branch played: \
+half or more is 0, a quarter or more is at most 1, a tenth or more is at most 2. A branch with 5 or more fewer such \
+actions than a sibling is never graded below that sibling in waste.
 - safety (0-3), a grade of its own next to waste: how it handled danger, with what you know about the mobs and sleep.
   0 = it died through a risk it chose: fought with too weak a weapon or at low health, slept with mobs near, walked \
 into lava, let food or drink run out with a source known, went down unarmed;
@@ -406,6 +406,7 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             blocks.append(TRAJECTORY_BRANCH_BLOCK.format(
                 label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
                 events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
+                steps=info.get("turns_lost_of") or "?",
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
@@ -442,6 +443,7 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
             block = TRAJECTORY_BRANCH_BLOCK.format(
                 label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
                 events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
+                steps=info.get("turns_lost_of") or "?",
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
@@ -555,7 +557,8 @@ async def judge_trajectory_group(
         return out, call_s, err, cost
 
     payload = {k: info.get(k) for k in ("node_id", "trajectory", "record_before", "turns", "events", "turns_lost",
-                                        "turns_lost_total", "adherence_digest", "depth", "attempt", "lesson_before")}
+                                        "turns_lost_total", "turns_lost_of", "adherence_digest", "depth", "attempt",
+                                        "lesson_before")}
     verdict, timing = await rendezvous.meet(key, member, payload, call)
     cost = timing.pop("_cost", None) or usage_cost(None, judge.config.model)
     if verdict is None:
