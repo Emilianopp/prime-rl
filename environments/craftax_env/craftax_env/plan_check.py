@@ -23,13 +23,14 @@ precision and finding-event matching anti-predicted (0.41 / 0.40), so they are n
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from craftax_env import world
-from craftax_env.adherence import Subgoal, parse_plan
+from craftax_env.adherence import FLOOR_ENTRY, Subgoal, match_achievement, parse_plan
 
 
 @dataclass
@@ -134,3 +135,77 @@ def plan_track_score(feasible: float | None, on_track: float) -> float:
     """The code half of the notes reward since 2026-11-04: mean(feasible, on_track), on_track alone
     when no subgoal names an achievement (feasible None)."""
     return float(on_track) if feasible is None else 0.5 * (float(feasible) + float(on_track))
+
+
+# --- the places a PLAN names (`plan_places`) ----------------------------------------------
+# Under `code_facts` the game writes the KNOWN PLACES, but the PLAN is the model's own text and names places
+# too. Mila chain-vittorch, 2026-12-10, world 50 with the floor-2 ladder open and never seen: 81 of 248 plans
+# said "enter_sewers at F2 (47,17) south", a place no ladder was ever seen at (the ladder is at F2 (21,18), 20
+# rows north); the child reads the plan and the place is copied down the lineage.
+
+_PLAN_HEADER = re.compile(r"^\s*(?:#+\s*|\*\*)?(MAP|FINDINGS|PLAN|SURVIVAL)\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE)
+"""segments._HEADER: a section header of the notes."""
+_TAGGED_PLACE = re.compile(r"\b(?:at|@)\s+(?:the\s+)?(?:(?:down|up)[- ]?ladder\s+|ladder\s+)?(F\s*(\d+)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\))", re.IGNORECASE)
+"""The place field of a subgoal, `<achievement> at <place>`: a place after "from", "toward" or "near" is where a
+search starts or heads (half of the flagged lines of the first offline run), not where the thing is said to be."""
+_LADDER_FEATURES = ("ladder down", "ladder up", "ladder")
+PLACE_NEAR = 5
+"""A resource place passes when a seen cell of the resource is within this many tiles ("the trees near F0 (22,31)")."""
+
+
+def _plan_feature(goal: str, names: list[str], floor: int) -> str | None:
+    """What the place of a subgoal must hold: the resource of a collect_* achievement, the down-ladder of an
+    enter_* one, or the ladder the goal names. None: nothing code can check (a craft, a direction to search)."""
+    a = match_achievement(goal, names)
+    if a == "enter_dungeon" and floor >= 1:
+        a = FLOOR_ENTRY[floor + 1] if floor + 1 < len(FLOOR_ENTRY) else None
+    if a in world._COLLECT_FEATURE:
+        return world._COLLECT_FEATURE[a]
+    thing = world.claim_feature(goal)
+    return thing if thing in _LADDER_FEATURES else None
+
+
+def fix_plan_places(game: Any, explored: np.ndarray, notes: str) -> tuple[str, list[dict[str, Any]]]:
+    """The notes with every PLAN place the game can show to be made up replaced by what the game knows, and the
+    list of replacements. Checked: the first `F<floor> (row,col)` of a subgoal (before its "done when") whose goal
+    is a collect_* or enter_* achievement or names a ladder, and only when it is the subgoal's place field
+    ("... at F2 (47,17)"; a place a search starts from or heads to is left). The place stands when a SEEN cell of that feature is
+    within 1 tile (a ladder) or `PLACE_NEAR` tiles (a resource). Otherwise it becomes the nearest seen cell of the
+    feature on that floor, or, when none was seen there, a note that it is not seen yet. Only cells the agent saw
+    are used, so nothing unseen is revealed. Other sections, places without a floor tag, and subgoals code cannot
+    read are left as written."""
+    names = [a.name.lower() for a in game._rt["achievements"]]
+    n_floors = int(np.asarray(game.state.map).shape[0])
+    out, fixes, section = [], [], ""
+    for raw in (notes or "").splitlines():
+        h = _PLAN_HEADER.match(raw)
+        if h:
+            section = h.group(1).upper()
+        if section != "PLAN":
+            out.append(raw)
+            continue
+        cut = raw.lower().find("done when")
+        goal = raw if cut < 0 else raw[:cut]
+        m = _TAGGED_PLACE.search(goal)
+        feature = _plan_feature(goal, names, game.floor) if m else None
+        if m is None or feature is None:
+            out.append(raw)
+            continue
+        floor, r, c = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        written = m.group(1)
+        name = "down-ladder" if feature == "ladder down" else "up-ladder" if feature == "ladder up" else feature
+        cells = np.argwhere(world._feature_mask(game, floor, feature) & explored[floor]) if 0 <= floor < n_floors else np.zeros((0, 2), int)
+        if len(cells):
+            d = np.maximum(np.abs(cells[:, 0] - r), np.abs(cells[:, 1] - c))
+            i = int(np.argmin(d))
+            if d[i] <= (1 if feature in _LADDER_FEATURES else PLACE_NEAR):
+                out.append(raw)
+                continue
+            new = f"{world.place(floor, cells[i])} [the game: the {name} you saw; no {name} seen at {written}]"
+        elif 0 <= floor < n_floors:
+            new = f"[the game: no {name} seen on F{floor} yet, {written} is not one; search unexplored ground]"
+        else:
+            new = f"[the game: there is no floor {floor}]"
+        fixes.append({"feature": feature, "was": written, "now": new, "line": raw.strip()[:160]})
+        out.append(raw[:m.start(1)] + new + raw[m.end(1):])
+    return "\n".join(out), fixes

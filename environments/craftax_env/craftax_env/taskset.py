@@ -72,7 +72,7 @@ from craftax_env.segments import (
 from craftax_env import turn_log, world
 from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
-from craftax_env.plan_check import check_plan
+from craftax_env.plan_check import check_plan, fix_plan_places
 from craftax_env.memory_check import check_memory
 from craftax_env.rules import ConfirmedRules
 from craftax_env.judge import (
@@ -350,6 +350,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     where ``torch_hint`` repeats a description on every dark turn:
     with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
     a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
+    plan_places: bool = False
+    """The game corrects the places of the PLAN before the notes are handed to the next segment
+    (``plan_check.fix_plan_places``): the place of a collect_* or enter_* subgoal, or of one that names a ladder,
+    must have a SEEN cell of that resource or ladder next to it; otherwise the game writes the nearest one the
+    agent saw on that floor, or that none was seen yet. KNOWN PLACES are the game's, but the plan is the model's
+    text and its places were inherited unchecked: with the floor-2 ladder open and never seen, 81 of 248 plans
+    of one world named the same made-up ladder place, 20 rows from the real one (Mila chain-vittorch,
+    2026-12-10). Only seen cells are used. The row keeps what the model wrote (``notes_written``) and the
+    replacements (``plan_places_fixed``). Needs ``code_facts``. False: the plan is handed on as written."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -599,6 +608,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_choice_weight needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
+        if self.plan_places and not self.code_facts:
+            raise ValueError("plan_places needs code_facts (the plan takes its places from the game's KNOWN PLACES)")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("code_rules needs segments with code_facts (the rules are part of the facts block)")
         return self
@@ -1639,6 +1650,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         depth = int(node.get("depth", 0)) + 1 if segmented else 0
         record = summary = state_path = state_sha = None
         state_bytes = 0
+        notes_written, plan_fixes = None, []
+        if segmented and cfg.plan_places and notes:  # before the child, the judge and the plan check read them
+            fixed, plan_fixes = fix_plan_places(game, explored, notes)
+            if plan_fixes:
+                notes_written, notes = notes, fixed
         if continues:
             record = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=depth,
                                  first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
@@ -1740,6 +1756,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "notes_masked_mid": float(notes_masked["mid"]),
                     "notes_masked_tokens": float(notes_masked["tokens"]),
                     "notes_retried": float(notes_retried),
+                    "plan_places_fixed": float(len(plan_fixes)),
                     **{f"notes_retry_{r}": float(notes_retried and retry_reason == r) for r in NOTES_RETRY_REASONS},
                     "notes_format": notes_format(sections, PLAN_SECTIONS if cfg.code_facts else SECTIONS),
                     "explored_cells": float(explored.sum()),
@@ -1771,6 +1788,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "group_key": group_key(node), "continues": continues, "final_goal_reached": end == "won",
                 "state_path": state_path, "state_sha256": state_sha, "state_bytes": state_bytes,
                 "summary": summary, "record": record, "notes": notes, "notes_sections": sections,
+                **({"notes_written": notes_written, "plan_places_fixed": plan_fixes} if plan_fixes else {}),
                 "notes_retry_reason": retry_reason if notes_retried else None,
                 "notes_masked": notes_masked, "train_on_notes": cfg.train_on_notes,
                 "code_facts": cfg.code_facts, "facts": facts,
@@ -1853,7 +1871,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
-                    "search_value_code",
+                    "search_value_code", "notes_written", "plan_places_fixed",
                     "tries_shown", "lesson_before") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum()),
                                   "lit_new_below": int(explored[1:].sum()) - lit_below_start, "dark_uncovered": dark_uncovered})
