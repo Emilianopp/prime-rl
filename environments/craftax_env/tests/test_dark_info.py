@@ -106,3 +106,23 @@ def test_torch_need_says_how_torches_are_got():
     assert glyph.torch_need("PLACE_TORCH: placed a torch.") == "PLACE_TORCH: placed a torch."
     assert glyph.torch_need("PLACE_STONE: nothing placed: needs 1 stone (you have 0).") == "PLACE_STONE: nothing placed: needs 1 stone (you have 0)."
 
+
+def test_torch_retry_says_why_and_to_try_another_cell():
+    fail = "PLACE_TORCH: nothing placed: a torch only goes on grass, sand or path, the cell ahead is stalagmite"
+    assert glyph.torch_retry(fail + ".") == ("PLACE_TORCH: nothing placed: you cannot place a torch on stalagmite, only on "
+                                             "grass, sand or path. Try another cell.")
+    assert glyph.torch_retry(fail + "; health 5→4 (1 lost because drink is at 0).") == (
+        "PLACE_TORCH: nothing placed: you cannot place a torch on stalagmite, only on grass, sand or path; health 5→4 "
+        "(1 lost because drink is at 0). Try another cell.")
+    taken = ("PLACE_TORCH: nothing placed: the cell ahead (path) has a torch on it; the cell you face must be grass, "
+             "sand or path with nothing on it.")
+    assert glyph.torch_retry(taken) == taken + " Try another cell."
+    g = dark_game(torches=0)  # no torch held: nothing to retry
+    before = g.snapshot()
+    none = glyph.torch_need(g.feedback(glyph.ACTION_NAMES.index("PLACE_TORCH"), before, before))
+    assert glyph.torch_retry(none) == none
+    for other in ("PLACE_TORCH: placed a torch in front of you at F2 (39,17): torches -1 (now 4).",
+                  "PLACE_STONE: nothing placed: needs 1 stone (you have 0).",
+                  "PLACE_PLANT: nothing placed: a sapling only goes on grass, the cell ahead is path."):
+        assert glyph.torch_retry(other) == other
+

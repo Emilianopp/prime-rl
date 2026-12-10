@@ -350,6 +350,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     where ``torch_hint`` repeats a description on every dark turn:
     with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
     a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
+    torch_retry: bool = False
+    """A PLACE_TORCH that placed nothing because of the cell faced is told what the cell is, the rule, and to try
+    another cell (``glyph.torch_retry``): "nothing placed: you cannot place a torch on stalagmite, only on grass,
+    sand or path. Try another cell." The player's feedback only; the judge's turn log keeps the game's text.
+    False: the game's reason alone."""
     plan_places: bool = False
     """The game corrects the places of the PLAN before the notes are handed to the next segment
     (``plan_check.fix_plan_places``): the place of a collect_* or enter_* subgoal, or of one that names a ladder,
@@ -1465,6 +1470,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             text = game.feedback(index, before, after)
                             if cfg.torch_feedback:
                                 text = glyph.torch_need(text)
+                            if cfg.torch_retry:
+                                text = glyph.torch_retry(text)
                             if ": nothing made" in text or ": nothing placed" in text:  # the game's reason for a failed build
                                 game.message = f"{game.message} {text}".strip()
                         if feedback:
@@ -1472,7 +1479,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             after_fb = game.snapshot()
                             torch = glyph.torch_note(game, before, after_fb) if cfg.torch_feedback else ""
                             text = game.feedback(index, before, after_fb)
-                            lines.append((glyph.torch_need(text) if cfg.torch_feedback else text) + note + torch)
+                            text = glyph.torch_need(text) if cfg.torch_feedback else text
+                            lines.append((glyph.torch_retry(text) if cfg.torch_retry else text) + note + torch)
                         if done:
                             break
                     per_turn[played] += 1

@@ -1245,6 +1245,20 @@ def torch_need(text: str) -> str:
                                   f"torches in chests)")
 
 
+_TORCH_CELL = re.compile(r"nothing placed: a torch only goes on grass, sand or path, the cell ahead is ([^;.]+)")
+
+
+def torch_retry(text: str) -> str:
+    """env.torch_retry: the feedback of a PLACE_TORCH that placed nothing because of the cell faced says what
+    that cell is, the rule, and to try another cell. Players read the game's reason and then walked on without a
+    second try (Mila torch chain, 2026-12-09: a torch placed later in the segment after 4 of 61 such failures).
+    A try with no torch held, and other feedback, is returned as is."""
+    if not text.startswith("PLACE_TORCH: nothing placed") or "nothing placed: needs" in text:
+        return text
+    text = _TORCH_CELL.sub(lambda m: f"nothing placed: you cannot place a torch on {m[1]}, only on grass, sand or path", text)
+    return f"{text} Try another cell."
+
+
 def oracle_ladder_line(game: CraftaxGame) -> str | None:
     """env.oracle_ladder (test only): where this floor's down-ladder is and whether it is open (None: no down-ladder)."""
     import craftax.craftax.constants as C
