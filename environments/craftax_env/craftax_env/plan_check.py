@@ -153,27 +153,35 @@ PLACE_NEAR = 5
 """A resource place passes when a seen cell of the resource is within this many tiles ("the trees near F0 (22,31)")."""
 
 
-def _plan_feature(goal: str, names: list[str], floor: int) -> str | None:
-    """What the place of a subgoal must hold: the resource of a collect_* achievement, the down-ladder of an
-    enter_* one, or the ladder the goal names. None: nothing code can check (a craft, a direction to search)."""
+def _plan_target(goal: str, names: list[str], floor: int) -> tuple[str | None, int | None]:
+    """(what the place of a subgoal must hold, the floor an enter_* subgoal leads to): the resource of a collect_*
+    achievement, the down-ladder of an enter_* one, or the ladder the goal names. (None, None): nothing code can
+    check (a craft, a direction to search)."""
     a = match_achievement(goal, names)
     if a == "enter_dungeon" and floor >= 1:
         a = FLOOR_ENTRY[floor + 1] if floor + 1 < len(FLOOR_ENTRY) else None
     if a in world._COLLECT_FEATURE:
-        return world._COLLECT_FEATURE[a]
+        return world._COLLECT_FEATURE[a], (FLOOR_ENTRY.index(a) if a in FLOOR_ENTRY else None)
     thing = world.claim_feature(goal)
-    return thing if thing in _LADDER_FEATURES else None
+    return (thing if thing in _LADDER_FEATURES else None), None
+
+
+_OLD_NOTE = re.compile(r"\[the game: no ([a-z -]+?) seen on F(\d+) yet, F\d+ \(\d+,\d+\) is not one; search unexplored ground\]")
+"""The note of the first version (82b02015a), which kept the made-up place and whatever direction followed it."""
+_WHERE = re.compile(r"\bF\s*\d+\s*\(\s*\d+\s*,\s*\d+\s*\)|\b(?:north|south|east|west)", re.IGNORECASE)
 
 
 def fix_plan_places(game: Any, explored: np.ndarray, notes: str) -> tuple[str, list[dict[str, Any]]]:
     """The notes with every PLAN place the game can show to be made up replaced by what the game knows, and the
     list of replacements. Checked: the first `F<floor> (row,col)` of a subgoal (before its "done when") whose goal
     is a collect_* or enter_* achievement or names a ladder, and only when it is the subgoal's place field
-    ("... at F2 (47,17)"; a place a search starts from or heads to is left). The place stands when a SEEN cell of that feature is
-    within 1 tile (a ladder) or `PLACE_NEAR` tiles (a resource). Otherwise it becomes the nearest seen cell of the
-    feature on that floor, or, when none was seen there, a note that it is not seen yet. Only cells the agent saw
-    are used, so nothing unseen is revealed. Other sections, places without a floor tag, and subgoals code cannot
-    read are left as written."""
+    ("... at F2 (47,17)"; a place a search starts from or heads to is left). The place stands when a SEEN cell of
+    that feature is within 1 tile (a ladder) or `PLACE_NEAR` tiles (a resource). Otherwise the subgoal is rewritten
+    from its place field on: the nearest seen cell of the feature on that floor, or, when none was seen there, a
+    note that it is not seen yet. Nothing of the made-up place is kept (user, 2026-12-10): not its coordinates, not
+    the direction or the route written after it, and no place or direction in the "done when" (an enter_* subgoal
+    gets the game's own: the HUD shows the next floor). Only cells the agent saw are used, so nothing unseen is
+    revealed. Other sections, places without a floor tag, and subgoals code cannot read are left as written."""
     names = [a.name.lower() for a in game._rt["achievements"]]
     n_floors = int(np.asarray(game.state.map).shape[0])
     out, fixes, section = [], [], ""
@@ -186,26 +194,36 @@ def fix_plan_places(game: Any, explored: np.ndarray, notes: str) -> tuple[str, l
             continue
         cut = raw.lower().find("done when")
         goal = raw if cut < 0 else raw[:cut]
-        m = _TAGGED_PLACE.search(goal)
-        feature = _plan_feature(goal, names, game.floor) if m else None
-        if m is None or feature is None:
+        done = "" if cut < 0 else raw[cut + len("done when"):].strip(" :")
+        old = _OLD_NOTE.search(goal)
+        m = None if old else _TAGGED_PLACE.search(goal)
+        feature, leads_to = _plan_target(goal, names, game.floor) if (m or old) else (None, None)
+        if (m is None and old is None) or feature is None:
             out.append(raw)
             continue
-        floor, r, c = int(m.group(2)), int(m.group(3)), int(m.group(4))
-        written = m.group(1)
+        start = old.start() if old else m.start(1)
+        written = old.group(0) if old else m.group(1)
+        floor = int(old.group(2)) if old else int(m.group(2))
         name = "down-ladder" if feature == "ladder down" else "up-ladder" if feature == "ladder up" else feature
         cells = np.argwhere(world._feature_mask(game, floor, feature) & explored[floor]) if 0 <= floor < n_floors else np.zeros((0, 2), int)
-        if len(cells):
+        if len(cells) and not old:
+            r, c = int(m.group(3)), int(m.group(4))
             d = np.maximum(np.abs(cells[:, 0] - r), np.abs(cells[:, 1] - c))
             i = int(np.argmin(d))
             if d[i] <= (1 if feature in _LADDER_FEATURES else PLACE_NEAR):
                 out.append(raw)
                 continue
-            new = f"{world.place(floor, cells[i])} [the game: the {name} you saw; no {name} seen at {written}]"
+        if len(cells):
+            at = cells[int(np.argmin(np.abs(cells - np.asarray(game.position)).sum(1)))] if old else cells[i]
+            new = f"{world.place(floor, at)} [the game: the {name} you saw]"
         elif 0 <= floor < n_floors:
-            new = f"[the game: no {name} seen on F{floor} yet, {written} is not one; search unexplored ground]"
+            new = f"[the game: no {name} seen on F{floor} yet; search unexplored ground]"
         else:
             new = f"[the game: there is no floor {floor}]"
+        if leads_to is not None:
+            done = f"the HUD shows Floor: {leads_to}"
+        elif _WHERE.search(done):
+            done = ""
         fixes.append({"feature": feature, "was": written, "now": new, "line": raw.strip()[:160]})
-        out.append(raw[:m.start(1)] + new + raw[m.end(1):])
+        out.append(raw[:start] + new + (f" - done when {done}" if done else ""))
     return "\n".join(out), fixes

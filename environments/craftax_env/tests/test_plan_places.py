@@ -17,13 +17,13 @@ def test_an_unseen_ladder_place_is_replaced_and_nothing_unseen_is_told():
     game = glyph.CraftaxGame(seed=3)
     explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
     r, c = _ladder(game)
-    notes = _notes("1. enter_dungeon at F0 (47,17) south of current location - done when the HUD shows Floor: 1 at F0 (47,17)")
+    notes = _notes("1. enter_dungeon at F0 (47,17) south of current location, then east to F0 (47,20) - done when Ladder: 8/8 at F0 (47,17)")
     fixed, fixes = fix_plan_places(game, explored, notes)
     assert len(fixes) == 1 and fixes[0]["was"] == "F0 (47,17)" and fixes[0]["feature"] == "ladder down"
     line = fixed.splitlines()[3]
-    assert line.startswith("1. enter_dungeon at [the game: no down-ladder seen on F0 yet, F0 (47,17) is not one; search unexplored ground] south")
+    # nothing of the made-up place is kept: not its coordinates, not the direction or route after it, and the "done when" is the game's
+    assert line == "1. enter_dungeon at [the game: no down-ladder seen on F0 yet; search unexplored ground] - done when the HUD shows Floor: 1"
     assert f"({r},{c})" not in fixed  # the real ladder was never seen: its place is not written
-    assert line.endswith("done when the HUD shows Floor: 1 at F0 (47,17)")  # only the place field, not the "done when"
     assert fixed.splitlines()[1] == notes.splitlines()[1] and fixed.splitlines()[-1] == notes.splitlines()[-1]  # other sections as written
     # a real ladder place the agent never saw is also not a known place
     assert len(fix_plan_places(game, explored, _notes(f"1. enter_dungeon at F0 ({r},{c}) - done when Floor: 1"))[1]) == 1
@@ -36,7 +36,8 @@ def test_a_seen_ladder_gives_its_place_and_a_right_place_stands():
     explored[0, r, c] = True
     far = (r + 9) % 48
     fixed, fixes = fix_plan_places(game, explored, _notes(f"1. descend the ladder at F0 ({far},{c}) - done when Floor: 1"))
-    assert len(fixes) == 1 and f"at F0 ({r},{c}) [the game: the down-ladder you saw; no down-ladder seen at F0 ({far},{c})]" in fixed
+    assert len(fixes) == 1 and f"1. descend the ladder at F0 ({r},{c}) [the game: the down-ladder you saw] - done when the HUD shows Floor: 1" in fixed
+    assert f"({far},{c})" not in fixed
     ok = _notes(f"1. enter_dungeon at F0 ({r},{c}) - done when Floor: 1")
     assert fix_plan_places(game, explored, ok) == (ok, [])
     assert fix_plan_places(game, explored, _notes(f"1. enter_dungeon at F0 ({r + 1},{c}) - done when Floor: 1"))[1] == []  # one tile off
@@ -64,7 +65,19 @@ def test_a_resource_place_passes_near_a_seen_cell_of_it():
     lone = np.zeros_like(explored); lone[0, r, c] = True
     far = (r + 20) % 48
     fixed, fixes = fix_plan_places(game, lone, _notes(f"1. collect_wood at F0 ({far},{c}) - done when Wood:1"))
-    assert len(fixes) == 1 and f"at F0 ({r},{c}) [the game: the tree you saw; no tree seen at F0 ({far},{c})]" in fixed
+    assert len(fixes) == 1 and f"1. collect_wood at F0 ({r},{c}) [the game: the tree you saw] - done when Wood:1" in fixed
+    gone = fix_plan_places(game, lone, _notes(f"1. collect_wood at F0 ({far},{c}) going west - done when Wood:1 at F0 ({far},{c})"))[0]
+    assert f"1. collect_wood at F0 ({r},{c}) [the game: the tree you saw]\n" in gone  # a "done when" with a place is dropped
+
+
+def test_a_note_of_the_first_version_is_rewritten():
+    game = glyph.CraftaxGame(seed=3)
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    old = "1. enter_dungeon at [the game: no down-ladder seen on F0 yet, F0 (47,17) is not one; search unexplored ground] south of current location - done when Ladder: 8/8"
+    fixed, fixes = fix_plan_places(game, explored, _notes(old))
+    assert len(fixes) == 1
+    assert fixed.splitlines()[3] == "1. enter_dungeon at [the game: no down-ladder seen on F0 yet; search unexplored ground] - done when the HUD shows Floor: 1"
+    assert fix_plan_places(game, explored, fixed) == (fixed, [])  # the new note is left alone
 
 
 def test_the_child_reads_the_corrected_plan(tmp_path, monkeypatch):
@@ -81,13 +94,13 @@ def test_the_child_reads_the_corrected_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(test_code_rules, "NOTES", f"<notes>\nFINDINGS:\nnone\nPLAN:\n{bad}\nSURVIVAL:\nif drink < 4 then drink\n</notes>")
     task, env = make(tmp_path, segment_turns=3, code_facts=True, plan_places=True)
     first = asyncio.run(env.play_segment(task, test_code_rules.Player(["NOOP"])))
-    game_note = "enter_dungeon at [the game: no down-ladder seen on F0 yet, F0 (47,17) is not one; search unexplored ground] south"
-    assert game_note in first["summary"] and "enter_dungeon at F0 (47,17)" not in first["summary"]
+    game_note = "1. enter_dungeon at [the game: no down-ladder seen on F0 yet; search unexplored ground] - done when the HUD shows Floor: 1\n"
+    assert game_note in first["summary"] and "(47,17)" not in first["summary"]
     assert first["trace"].metrics["plan_places_fixed"] == 1.0
     row = json.loads(open(tmp_path / "episodes.jsonl").readline())
     assert bad in row["notes_written"] and game_note in row["notes"] and row["plan_places_fixed"][0]["was"] == "F0 (47,17)"
     node = node_of(first, 0)
-    assert game_note in node["summary"] and "at F0 (47,17)" not in node["summary"]  # what the child's system prompt carries
+    assert game_note in node["summary"] and "(47,17)" not in node["summary"]  # what the child's system prompt carries
     asyncio.run(env.play_segment(child_task(task, node), test_code_rules.Player(["NOOP"])))  # and the child plays from it
 
     off_task, off = make(tmp_path / "off", segment_turns=3, code_facts=True)
