@@ -95,6 +95,23 @@ def test_torch_note_fires_on_entering_the_dark_and_on_a_fully_dark_view():
     assert glyph.torch_note(g, lit, {**half, "items": {**now["items"], "torches": 0}}) == ""  # nothing to place
 
 
+def test_torch_note_for_a_player_without_torches():
+    g = dark_game(torches=3)
+    now = g.snapshot()
+    none = {**now, "items": {**now["items"], "torches": 0}}
+    cells = glyph._view_cells(g, now["pos"])
+    lit, half, all_dark = {**none, "unlit": glyph.TORCH_HINT_UNLIT - 1}, {**none, "unlit": glyph.TORCH_HINT_UNLIT}, {**none, "unlit": cells}
+    assert glyph.torch_note(g, lit, half) == ""  # torch_feedback alone: nothing for a player without torches
+    told = glyph.torch_note(g, lit, half, none=True)
+    assert told == (" It is dark here and you have no torch: a torch placed with PLACE_TORCH lights the unlit area. Torches are "
+                    "made with MAKE_TORCH at a table with 1 wood and 1 coal, or found in chests.")
+    assert glyph.torch_note(g, None, half, none=True) == told and glyph.torch_note(g, half, half, none=True) == ""  # same events
+    assert "Every cell you can see is dark and you have no torch" in glyph.torch_note(g, half, all_dark, none=True)
+    assert glyph.torch_note(g, lit, {**half, "ahead": "stalagmite"}, none=True) == told  # nothing about the cells around
+    held = {**now, "unlit": glyph.TORCH_HINT_UNLIT}
+    assert glyph.torch_note(g, {**now, "unlit": 0}, held, none=True) == glyph.torch_note(g, {**now, "unlit": 0}, held)  # with torches: as before
+
+
 def test_torch_need_says_how_torches_are_got():
     g = dark_game(torches=0)
     before = g.snapshot()

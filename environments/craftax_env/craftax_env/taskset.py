@@ -351,6 +351,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     where ``torch_hint`` repeats a description on every dark turn:
     with that hint on, players below the surface tried PLACE_TORCH in 2-6% of segments and most tries faced
     a cell that takes none (Lynx 7775-10283, 2026-12-08). Needs ``action_feedback``. False: nothing added."""
+    torch_feedback_none: bool = False
+    """``torch_feedback``'s two events (the view becomes more than half unlit, or fully unlit) also speak to a player
+    who holds NO torch: "It is dark here and you have no torch: a torch placed with PLACE_TORCH lights the unlit
+    area. Torches are made with MAKE_TORCH at a table with 1 wood and 1 coal, or found in chests." Without it such
+    a player is told nothing unless it tries PLACE_TORCH: the world that opened the floor-2 ladder held no torch
+    in any save, never tried one, and explored 1 new cell per segment (Mila chain-vittorch, 2026-12-10). It says
+    nothing about the cells around. Needs ``torch_feedback``. False: the note only with torches held."""
     torch_retry: bool = False
     """A PLACE_TORCH that placed nothing because of the cell faced is told what the cell is, the rule, and to try
     another cell (``glyph.torch_retry``): "nothing placed: you cannot place a torch on stalagmite, only on grass,
@@ -616,6 +623,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.torch_feedback and not self.action_feedback:
             raise ValueError("torch_feedback needs action_feedback (the note is part of an action's feedback)")
+        if self.torch_feedback_none and not self.torch_feedback:
+            raise ValueError("torch_feedback_none needs torch_feedback (it is the same note for a player without torches)")
         if self.trajectory_choice_weight != 1.0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_choice_weight needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
@@ -1214,7 +1223,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         game.torch_hint = cfg.torch_hint
         game.vitals_info = cfg.vitals_info
         if cfg.torch_feedback:  # a segment that starts in the dark: the note opens its first message
-            game.message = f"{game.message}{glyph.torch_note(game, None, game.snapshot())}".strip()
+            game.message = f"{game.message}{glyph.torch_note(game, None, game.snapshot(), cfg.torch_feedback_none)}".strip()
         game.oracle_ladder = cfg.oracle_ladder
         if cfg.oracle_light:
             game.light_all()
@@ -1488,7 +1497,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if feedback:
                             note = f" Fast-forwarded {step.fast_forward_ticks} sleep/rest ticks." if step.fast_forward_ticks else ""
                             after_fb = game.snapshot()
-                            torch = glyph.torch_note(game, before, after_fb) if cfg.torch_feedback else ""
+                            torch = glyph.torch_note(game, before, after_fb, cfg.torch_feedback_none) if cfg.torch_feedback else ""
                             text = game.feedback(index, before, after_fb)
                             text = glyph.torch_need(text) if cfg.torch_feedback else text
                             lines.append((glyph.torch_retry(text) if cfg.torch_retry else text) + note + torch)

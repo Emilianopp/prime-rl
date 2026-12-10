@@ -1211,14 +1211,16 @@ def _view_cells(game: CraftaxGame, pos: tuple[int, int]) -> int:
     return (min(rows, r + 5) - max(0, r - 4)) * (min(cols, c + 6) - max(0, c - 5))
 
 
-def torch_note(game: CraftaxGame, before: dict | None, after: dict) -> str:
+def torch_note(game: CraftaxGame, before: dict | None, after: dict, none: bool = False) -> str:
     """env.torch_feedback: what an action's feedback adds when it took a player who holds torches into the dark;
     "" otherwise. Two events, read from the snapshots around the action (`before` None: the start of a
     segment): the view became more than half unlit (TORCH_HINT_UNLIT; arriving on another floor counts), or
     every cell of it became unlit. It names PLACE_TORCH and its rule and nothing about the cells around: what an
-    unlit cell holds stays hidden, and a try that places nothing gets its reason from ``feedback`` as before."""
+    unlit cell holds stays hidden, and a try that places nothing gets its reason from ``feedback`` as before.
+    `none` (env.torch_feedback_none): the same two events tell a player who holds NO torch what a torch would do
+    and how torches are got (``torch_need``'s recipe line); without it such a player is told nothing."""
     torches = after["items"]["torches"]
-    if torches <= 0:
+    if torches <= 0 and not none:
         return ""
     dark = lambda s: s["unlit"] >= TORCH_HINT_UNLIT
     black = lambda s: s["unlit"] >= _view_cells(game, s["pos"])
@@ -1227,6 +1229,11 @@ def torch_note(game: CraftaxGame, before: dict | None, after: dict) -> str:
     if not (entered or went_black):
         return ""
     where = "Every cell you can see is dark" if black(after) else "It is dark here"
+    if torches <= 0:
+        cost, stations, _ = RECIPES["MAKE_TORCH"]
+        recipe = " and ".join(f"{n} {k}" for k, n in cost.items())
+        return (f" {where} and you have no torch: a torch placed with PLACE_TORCH lights the unlit area. Torches are "
+                f"made with MAKE_TORCH at a {stations[0]} with {recipe}, or found in chests.")
     return (f" {where} and you have {torches} torch{'es' if torches != 1 else ''}: you can use PLACE_TORCH to light "
             f"the unlit area. It puts a torch on the cell you face, which must be grass, sand or path with nothing "
             f"on it.")
