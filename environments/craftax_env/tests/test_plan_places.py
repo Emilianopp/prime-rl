@@ -96,3 +96,35 @@ def test_the_child_reads_the_corrected_plan(tmp_path, monkeypatch):
     assert "notes_written" not in json.loads(open(tmp_path / "off" / "episodes.jsonl").readline())
     with pytest.raises(ValueError, match="plan_places needs code_facts"):
         make(tmp_path / "x", segment_turns=3, plan_places=True)
+
+
+def test_the_notes_request_without_a_default_direction(tmp_path):
+    import asyncio
+    import re
+
+    import pytest
+    import test_code_rules
+    from craftax_env.segments import PLAN_PROMPT, PLAN_PROMPT_NO_FINDINGS, plan_prompt_no_direction
+    from test_segments import make
+
+    compass = re.compile(r"\b(north|south|east|west)\b", re.IGNORECASE)
+    assert len(compass.findall(PLAN_PROMPT)) == 3 and len(compass.findall(PLAN_PROMPT_NO_FINDINGS)) == 1
+    for prompt in (PLAN_PROMPT, PLAN_PROMPT_NO_FINDINGS):
+        new = plan_prompt_no_direction(prompt)
+        assert not compass.search(new) and "toward ground you have not seen yet, and a different one when your last search" in new
+        assert new.count("F0 (") == prompt.count("F0 (") and "along its shore - done when Wood:2" in new
+    with pytest.raises(ValueError, match="the notes request changed"):
+        plan_prompt_no_direction("some other request")
+
+    task, env = make(tmp_path, segment_turns=3, code_facts=True, plan_no_default_direction=True)
+    player = test_code_rules.Player(["NOOP"])
+    asyncio.run(env.play_segment(task, player))
+    request = player.received[-1]
+    assert "END OF SEGMENT" in request and "a different one when your last search that way found nothing" in request
+    assert "south shore" not in request
+    off_task, off = make(tmp_path / "off", segment_turns=3, code_facts=True)
+    plain = test_code_rules.Player(["NOOP"])
+    asyncio.run(off.play_segment(off_task, plain))
+    assert "south shore" in plain.received[-1]
+    with pytest.raises(ValueError, match="plan_no_default_direction needs code_facts"):
+        make(tmp_path / "x", segment_turns=3, plan_no_default_direction=True)

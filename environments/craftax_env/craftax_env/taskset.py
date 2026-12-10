@@ -53,6 +53,7 @@ from craftax_env.segments import (
     PLAN_PROMPT_NO_FINDINGS,
     PLAN_RETRY,
     PLAN_RETRY_NO_FINDINGS,
+    plan_prompt_no_direction,
     PLAN_SECTIONS,
     SECTIONS,
     event_log,
@@ -364,6 +365,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
     of one world named the same made-up ladder place, 20 rows from the real one (Mila chain-vittorch,
     2026-12-10). Only seen cells are used. The row keeps what the model wrote (``notes_written``) and the
     replacements (``plan_places_fixed``). Needs ``code_facts``. False: the plan is handed on as written."""
+    plan_no_default_direction: bool = False
+    """The notes request names no compass direction in its example, and asks that the direction to search for
+    something never seen be toward ground not seen yet, and a different one when the last search that way found
+    nothing (``segments.plan_prompt_no_direction``). The example said "south" twice: 92% of the direction words of
+    3,840 plans were "south", and a world standing at the south edge of its floor kept planning "search south" for
+    a ladder 20 rows north (Mila chain-vittorch, 2026-12-10). Needs ``code_facts``. False: the request as it was."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -613,6 +620,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_choice_weight needs trajectory_weight > 0")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
+        if self.plan_no_default_direction and not self.code_facts:
+            raise ValueError("plan_no_default_direction needs code_facts (it rewords the code_facts notes request)")
         if self.plan_places and not self.code_facts:
             raise ValueError("plan_places needs code_facts (the plan takes its places from the game's KNOWN PLACES)")
         if self.code_rules and not (self.code_facts and (self.segment_turns is not None or self.segment_tokens is not None)):
@@ -1219,6 +1228,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         memory_before = dict(memory.entries) if memory is not None else {}
         findings = cfg.notes_findings and memory is None  # under player.memory, RULES and LESSONS take FINDINGS' place
         plan_prompt = PLAN_PROMPT if findings else PLAN_PROMPT_NO_FINDINGS
+        if cfg.plan_no_default_direction:
+            plan_prompt = plan_prompt_no_direction(plan_prompt)
         if cfg.open_goals:
             marked = 'Subgoal 1 is the step that is marked "needed next" unless'
             assert marked in plan_prompt

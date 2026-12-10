@@ -136,6 +136,31 @@ PLAN_PROMPT_NO_FINDINGS = 'Your notes for the next segment. This reply is not a 
 the event log and the turns lost, and the model's causes were mostly invented mechanics."""
 
 
+_NO_DIRECTION = (
+    ("because I kept walking west into the lake -> walk around it by the south shore (in PLAN 1)",
+     "because I kept walking into the lake -> walk around it along the shore (in PLAN 1)"),
+    ("going by the south shore of the lake - done when Wood:2", "going around the lake along its shore - done when Wood:2"),
+    ("going around the lake by its south shore - done when Wood:2", "going around the lake along its shore - done when Wood:2"),
+    ("for something never seen, give a direction to search.",
+     "for something never seen, give the direction to search: toward ground you have not seen yet, and a different "
+     "one when your last search that way found nothing."),
+)
+
+
+def plan_prompt_no_direction(prompt: str) -> str:
+    """The notes request without a compass direction in its example, and with the search direction tied to what
+    was not seen yet (`plan_no_default_direction`). The example said "south" twice and "west" once and nothing
+    else; 92% of the direction words in 3,840 plans were "south" (10,651 of 11,638; Mila chain-vittorch,
+    2026-12-10), toward the unseen ladder as often as away from it."""
+    n = 0
+    for old, new in _NO_DIRECTION:
+        n += prompt.count(old)
+        prompt = prompt.replace(old, new)
+    if n < 2 or re.search(r"\b(?:north|south|east|west)\b", prompt, re.IGNORECASE):
+        raise ValueError("plan_prompt_no_direction: the notes request changed, update _NO_DIRECTION")
+    return prompt
+
+
 PLAN_RETRY = """\
 END OF SEGMENT, still: the game is paused and no action will be played now. Write the notes \
 for the next segment inside <notes>...</notes>, under the headers FINDINGS, PLAN and SURVIVAL as \
