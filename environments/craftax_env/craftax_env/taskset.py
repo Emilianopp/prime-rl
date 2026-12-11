@@ -70,7 +70,7 @@ from craftax_env.segments import (
     with_memory_request,
     with_notes_protocol,
 )
-from craftax_env import turn_log, world
+from craftax_env import guide, turn_log, world
 from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan, fix_plan_places
@@ -192,6 +192,11 @@ class CraftaxConfig(vf.TasksetConfig):
     (1 health about every 16 steps), when health grows back, and how each vital is raised. The rule is said
     once here; the env's ``vitals_info`` puts the cause on a health loss and a short "Low:" line in the turn's
     message. False: GlyphBench's prompt as it is ("HP can recover when food, drink, and energy are positive")."""
+    guide: bool = False
+    """GlyphBench Pro's game guide in the system prompt (``guide.GUIDE_PROMPT``, in place of the RECIPES block): every
+    recipe and station, attributes, potions, enchanting, Pro's overall strategy and starting plan, its deep-floor
+    survival advice and combat tips, with the facts checked in the craftax package (guide.py's docstring). The
+    ``recipes`` knob keeps only its failure messages. False: GlyphBench's Basic prompt."""
     visible_list: bool = False
     """Add a [Visible] block after every observation's [Grid] (also on the notes turn): what is on screen by
     kind, nearest first, with map places F<floor> (row,col) (glyph.visible), and say so in the system prompt.
@@ -378,6 +383,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     nothing (``segments.plan_prompt_no_direction``). The example said "south" twice: 92% of the direction words of
     3,840 plans were "south", and a world standing at the south edge of its floor kept planning "search south" for
     a ladder 20 rows north (Mila chain-vittorch, 2026-12-10). Needs ``code_facts``. False: the request as it was."""
+    floor_guide: bool = False
+    """GlyphBench Pro's per-floor guide (``guide.FLOOR_GUIDES``, Pro's [Focus]): the floor the segment starts on in the
+    system prompt, which KV eviction never drops; on any other floor, in the turn message after the floor change and
+    again every ``floor_guide_every`` turns while the agent stays there. Never the next floor's guide."""
+    floor_guide_every: int = 16
+    """floor_guide: how many turns apart the guide of a floor the system prompt does not hold is shown again. Keep it
+    below the eviction window's max_turns (r20-1 in the runs) so one copy is always live."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -1264,8 +1276,23 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         else:
             nav = None
 
+        # floor_guide: the start floor's guide goes in the system prompt (protected from eviction); another floor's
+        # goes in the turn message after the change and every floor_guide_every turns while the agent stays there.
+        guide_floor = game.floor if cfg.floor_guide else None
+        if cfg.floor_guide and (section := guide.floor_guide_section(game.floor)):
+            task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{section}")
+        floor_noted: dict[str, Any] = {"floor": None, "turn": 0, "at": 0, "shown": 0}
+
         def aid() -> str | None:
-            return exploration_aid(nav, game.floor) if nav is not None and cfg.exploration_aid else None
+            blocks = [exploration_aid(nav, game.floor) if nav is not None and cfg.exploration_aid else None]
+            if cfg.floor_guide:
+                floor_noted["turn"] += 1
+                if game.floor == guide_floor:
+                    floor_noted["floor"] = None
+                elif floor_noted["floor"] != game.floor or floor_noted["turn"] - floor_noted["at"] >= cfg.floor_guide_every:
+                    blocks.append(guide.floor_note(game.floor))
+                    floor_noted.update(floor=game.floor, at=floor_noted["turn"], shown=floor_noted["shown"] + 1)
+            return "\n\n".join(b for b in blocks if b) or None
 
         first_turn, floor_start, first_death = game.turn, game.floor, None
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
@@ -1759,6 +1786,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "valid_action_useful": float(valid_action_useful),
                 "valid_action_bonus_total": float(valid_action_total),
                 **memory_metrics(memory, memory_before),
+                **({"floor_guide_notes": float(floor_noted["shown"])} if cfg.floor_guide else {}),
                 **({"rules_lines": float(len(rules.lines())), "rules_new": float(len(rules.lines()) - rules_before),
                     "rules_done": float(len(rules.done))} if rules is not None else {}),
                 **({"memory_claims_ok": float(memory_checked.ok), "memory_claims_wrong": float(memory_checked.wrong),
@@ -1933,7 +1961,7 @@ class CraftaxTaskset(vf.Taskset[CraftaxTask, CraftaxConfig]):
         base = cfg.seed + (1_000_000 if cfg.split == "eval" else 0)
         system = glyph.system_prompt(cfg.enable_reasoning, cfg.max_output_tokens, cfg.forfeit_mode, cfg.respawn, cfg.max_actions_per_turn,
                                      action_example=cfg.action_example, visible_list=cfg.visible_list, recipes=cfg.recipes,
-                                     vitals_rule=cfg.vitals_rule)
+                                     vitals_rule=cfg.vitals_rule, guide=cfg.guide)
         for i in range(cfg.num_examples):
             # Prompt-less: the env opens the episode with the first observation of the
             # world it builds, so loading stays instant.

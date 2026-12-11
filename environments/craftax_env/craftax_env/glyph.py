@@ -15,6 +15,8 @@ eval process must not take GPU memory from the inference server.
 
 from __future__ import annotations
 
+from craftax_env.guide import GUIDE_PROMPT
+
 import os
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -386,6 +388,7 @@ VITALS_PROMPT = (
 def system_prompt(
     reasoning: bool, max_output_tokens: int | None, forfeit_mode: str, respawn: bool = False, max_actions: int = 1,
     action_example: bool = False, visible_list: bool = False, recipes: bool = False, vitals_rule: bool = False,
+    guide: bool = False,
 ) -> str:
     forfeit = _FORFEIT[forfeit_mode]
     if reasoning:
@@ -417,7 +420,8 @@ def system_prompt(
         fmt = _ACTION_ONLY_FORMAT.format(valid=", ".join(ACTION_NAMES), budget=budget)
     game = GAME_PROMPT.replace(_TERMINATION, _CONTINUOUS) if respawn else GAME_PROMPT
     conventions = f"{OBSERVATION_CONVENTIONS} {VISIBLE_CONVENTION}" if visible_list else OBSERVATION_CONVENTIONS
-    blocks = [game] + ([RECIPES_PROMPT] if recipes else []) + ([VITALS_PROMPT] if vitals_rule else []) + [conventions, fmt] + ([_MULTI.format(n=max_actions)] if max_actions > 1 else [])
+    # guide: GlyphBench Pro's game guide (guide.GUIDE_PROMPT), which holds every recipe, in place of the RECIPES block
+    blocks = [game] + ([GUIDE_PROMPT] if guide else [RECIPES_PROMPT] if recipes else []) + ([VITALS_PROMPT] if vitals_rule else []) + [conventions, fmt] + ([_MULTI.format(n=max_actions)] if max_actions > 1 else [])
     return "\n\n---\n".join(blocks)
 
 
