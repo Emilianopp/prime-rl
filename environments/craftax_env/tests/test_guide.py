@@ -39,14 +39,17 @@ def test_recipe_costs_match_the_game():
         stated = {("diamond" if k.startswith("diamond") else k): v for k, v in stated.items()}
         assert stated == glyph.RECIPES[name][0], (name, stated, glyph.RECIPES[name][0])
     assert "MAKE_IRON_ARMOR (3 iron + 3 coal per piece)" in guide.GUIDE_PROMPT
-    assert "3.5 times" in guide.GUIDE_PROMPT and "2.5" not in guide.GUIDE_PROMPT
+    assert "3.5x melee damage" in guide.GUIDE_PROMPT and "2.5" not in guide.GUIDE_PROMPT + "".join(guide.FLOOR_GUIDES.values())
+    assert "facing an enchantment table" in guide.GUIDE_PROMPT
 
 
 def test_floor_section_holds_only_the_start_floor():
     for floor in range(9):
         section = guide.floor_guide_section(floor)
-        assert guide.FLOOR_GUIDES[floor] in section
-        assert all(guide.FLOOR_GUIDES[f] not in section for f in range(9) if f != floor)
+        body = guide.FLOOR_GUIDES[floor].split("\n", 1)[1]  # Pro's text; the heading drops "(Current Floor)"
+        assert body in section and "(Current Floor)" not in section
+        assert all(guide.FLOOR_GUIDES[f].split("\n", 1)[1] not in section for f in range(9) if f != floor)
+        assert "(Current Floor)" in guide.floor_note(floor)  # the turn note is Pro's text as it is
 
 
 def _task(**kw):
