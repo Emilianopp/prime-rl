@@ -12,8 +12,10 @@ true values at the start and at the end of each branch (`state` / `check_text`),
 down (`descent`), and how it lay down to sleep (`sleep`). The judge reads them next to the guide text
 (`judge_guide`) and grades ``guide`` (trajectory.GUIDE_RULES). Thresholds are written only where the guide gives a
 number (the F0 kit: stone pickaxe, stone sword, at least 4 spare wood); elsewhere the check gives the counts and the
-judge reads the guide's words (user's choice, 12-12: the F1 guide's "a single iron piece is weak preparation" is
-not turned into a rule).
+judge reads the guide's words. Only the stone sword caps `guide` for going down (`f0_cap`): in the guided runs
+(jobs/guide-1211/judge-guide, 12-12) descents short of the rest of a floor's kit (spare wood; from F1 armour and
+torches, which no branch ever held when it went down) were followed by more achievements than the siblings that
+stayed, and only the descents without a stone sword back into F1 after a death did worse.
 """
 
 from __future__ import annotations
@@ -151,6 +153,11 @@ def _vitals(a: dict[str, Any], b: dict[str, Any]) -> str:
         f"; HP {_arrow(va['health'], vb['health'])} of {full['health']}"
 
 
+def f0_cap(sword: int) -> bool:
+    """Going down from the Overworld without a stone sword or better: the part of the F0 kit that caps `guide`."""
+    return sword < 2
+
+
 def f0_kit(pickaxe: int, sword: int, wood: int) -> list[str]:
     """What the F0 guide's kit for going down still lacks ([] = it has the kit; the vitals are the judge's to read)."""
     return ([] if pickaxe >= 2 else ["a stone pickaxe"]) + ([] if sword >= 2 else ["a stone sword"]) + \
@@ -170,7 +177,8 @@ def _line(key: str, f: int, a: dict[str, Any], b: dict[str, Any], game: Any) -> 
                 f"{_arrow(ia['iron'], ib['iron'])}, coal {_arrow(ia['coal'], ib['coal'])}"
                 + (f", diamond {_arrow(ia['diamond'], ib['diamond'])}" if f >= 2 else ""))
     if key == "wood":
-        return f"- spare wood to take below (at least {F0_KIT_WOOD}; wood is scarce underground): {_arrow(ia['wood'], ib['wood'])}"
+        return (f"- spare wood to take below (at least {F0_KIT_WOOD}; wood is scarce underground): "
+                f"{_arrow(ia['wood'], ib['wood'])} of {F0_KIT_WOOD}")
     if key == "plants":
         return f"- saplings planted (PLACE_PLANT; plants standing on the Overworld): {_arrow(a['plants'], b['plants'])}"
     if key == "vitals":
@@ -225,7 +233,9 @@ def _descent_line(d: dict[str, Any]) -> str:
     vit = ", ".join(f"{k} {v[k]}/{full.get(k, 9)}" for k in ("health", "food", "drink", "energy"))
     if d["from"] == 0:
         miss = f0_kit(d["pickaxe"], d["sword"], d["wood"])
-        kit = "it had the F0 guide's kit" if not miss else "it lacked the F0 guide's " + ", ".join(miss)
+        kit = ("it had the F0 guide's whole kit" if not miss else
+               ("it went down WITHOUT a stone sword" if f0_cap(d["sword"]) else "it had a stone sword")
+               + "; it lacked from the F0 guide's kit: " + ", ".join(miss))
         return (f"- went down at turn {d['turn']} to F{d['to']} with pickaxe {TOOL[d['pickaxe']]}, sword {TOOL[d['sword']]}, "
                 f"wood {d['wood']}, {vit}: {kit}")
     return (f"- went down at turn {d['turn']} to F{d['to']} with armour {d['armour']} of 4 pieces, torches {d['torches']}, "

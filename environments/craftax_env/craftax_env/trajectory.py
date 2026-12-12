@@ -307,32 +307,28 @@ it has to spend.
 Only what moved counts: an item already done at the start earns nothing for being kept, and what a death took \
 counts against the branch.
   0 = nothing moved toward the guide;
-  1 = the log shows it working toward an open item of the guide (walking to ore, a chest, water or the ladder, \
-gathering part of a recipe), but no line of its check moved;
-  2 = one line of its check moved toward the guide (a better tool, an armour piece, a chest opened, arrows made, kills \
-toward the ladder, torches placed on a dark floor, ore the guide names, XP spent, saplings planted, the spare wood or \
-torch reserve the guide asks for);
-  3 = two or more lines moved toward the guide, or it had everything its floor guide says to have before going down \
-and then went down.
-  Going against the guide caps guide at 1, whatever else moved: going down without what its floor guide says to have \
-first (on the Overworld: the kit its check names; below, read the floor guide's words against the check's "went \
-down" line), or sleeping with an open side or a hostile near while it could have walled itself in.
-- choice: the floor guide's next open item is a 3 as much as the plan's first subgoal or the tech tree's next step; \
-going down before what the floor guide says to have first is at most 2.
+  1 = it worked toward an open item of the guide without gaining one: walked to ore, a chest, water or the ladder, \
+or gathered part of a recipe or of a reserve (spare wood short of the guide's number, iron or coal short of an \
+armour piece);
+  2 = one item of the guide gained: a better tool, an armour piece, a chest opened, arrows or torches made, torches \
+placed on a dark floor, kills toward the ladder, ore mined on a floor whose guide names its ores, XP spent, saplings \
+planted, or a reserve brought up to the guide's number (spare wood at 4);
+  3 = two or more items gained, or it held everything its floor guide asks for before going down and then went down.
+  Two things cap guide at 1, whatever else moved: going down from the Overworld without a stone sword or better (its \
+check's "went down" line says WITHOUT a stone sword), and sleeping with an open side or a hostile near while it \
+could have walled itself in. Going down short of the rest of a floor guide's kit (spare wood, armour, torches) is \
+not capped: it only cannot earn the 3 for going down prepared.
+- Grade going down against the guide in guide alone: advance, choice, waste and safety grade a descent as they would \
+without the guide (safety: what happened to the branch, not what it went down without).
+- choice: the floor guide's next open item is a 3 as much as the plan's first subgoal or the tech tree's next step.
 - prospect: an open ladder to a new floor counts toward 5 only with what the floor guide says to have before going \
 down."""
-_DEPTH_CHOICE = ("- choice: for a branch that holds a pickaxe and a sword and whose vitals are not low, heading for the down-ladder, "
-                 "fighting toward the 8 kills or exploring unseen ground below is a 3, whatever the plan or the tech tree's next "
-                 "step names. Going down with no weapon or with low vitals is at most 2.")
 DEPTH_RULES_GUIDE = DEPTH_RULES.replace(
     "The agent is not told this and its plan may name only surface work, so also grade the way down",
-    "The agent's guide tells it to go down once it has what its floor guide asks for, so also grade the way down").replace(
-    _DEPTH_CHOICE,
-    "- choice: for a branch that has what its floor guide says to have before going down (its floor guide check), heading "
-    "for the down-ladder, fighting toward the 8 kills or exploring unseen ground below is a 3, whatever the plan or the "
-    "tech tree's next step names. Going down without it, with no weapon or with low vitals is at most 2.")
-"""env.trajectory_guide: the going-down rule follows the guide's kit, not "a pickaxe and a sword"."""
-assert DEPTH_RULES_GUIDE.count("floor guide") == 3
+    "The agent's guide tells it to go down once it has what its floor guide asks for, so also grade the way down")
+"""env.trajectory_guide: the depth rules without "the agent is not told this". Their choice rule stays: going down
+short of the guide's kit is graded in `guide` alone (GUIDE_RULES)."""
+assert DEPTH_RULES_GUIDE.count("floor guide") == 1
 FULL_GUIDE_TOLD = FULL_GUIDE.replace("(the agent is told none of it; grade with it)",
                                      "(the agent read the game guide below, which gives some of it without the numbers; grade with it)")
 assert FULL_GUIDE_TOLD != FULL_GUIDE
