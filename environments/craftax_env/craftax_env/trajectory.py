@@ -55,6 +55,8 @@ logger = logging.getLogger(__name__)
 
 GRADES = ("advance", "choice", "waste")
 FULL_GRADES = ("advance", "choice", "waste", "safety", "prospect")
+GUIDE_GRADES = ("advance", "choice", "waste", "safety", "guide", "prospect")
+"""env.trajectory_guide: `guide` (0-3, how much of its floor's guide the branch got done) joins the reward grades."""
 """env.trajectory_full: `safety` joins the three grades of the reward, and `prospect` (0-5, an absolute
 grade of the saved game a branch ends in) is what the tree search adds to a node's value."""
 PROSPECT_MAX = 5
@@ -113,7 +115,7 @@ SURVIVAL:
 {places}
 
 == The tech tree's next step at the start, from the game's recipes ==
-{next_step}{depth_start}{table_start}
+{next_step}{depth_start}{table_start}{guide_start}
 
 {branches}
 
@@ -135,7 +137,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]}, \
 one verdict per branch."""
@@ -151,7 +153,7 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}{depth_end}{condition_end}{light_end}{around_end}"""
+{record_end}{depth_end}{condition_end}{light_end}{around_end}{guide_end}"""
 
 CONDITION_END = """
 -- condition at the end, graded by the game: {grade} of 3 --
@@ -287,6 +289,58 @@ reached with a weapon fit for that floor and good vitals;
   5 = as 4, with more at hand: several achievements within reach, or an open ladder to a new floor with the \
 equipment for it (a sword that kills that floor's mobs in a few hits, armour or a bow, torches for a dark floor)."""
 
+GUIDE_START = """
+
+== The game guide the agent read (every branch read all of it in its system prompt; parts of it below, then the \
+guide of the floor the group starts on) ==
+{guide}"""
+GUIDE_END = """
+-- floor guide check, from the game's state (the items of the guide of the floor it started on, start -> end) --
+{check}"""
+GUIDE_RULES = """
+
+The game guide (env.trajectory_guide). Every branch read the game guide above and the guide of its floor, so grade \
+against the guide as well as the plan. Each branch's floor guide check lists that floor's items as the guide names \
+them, from the game's state, start -> end, then what it held when it went down, how it lay down to sleep and the XP \
+it has to spend.
+- guide (0-3): how much of its floor's guide the branch got done in this segment, from its check and its turn log. \
+Only what moved counts: an item already done at the start earns nothing for being kept, and what a death took \
+counts against the branch.
+  0 = nothing moved toward the guide;
+  1 = the log shows it working toward an open item of the guide (walking to ore, a chest, water or the ladder, \
+gathering part of a recipe), but no line of its check moved;
+  2 = one line of its check moved toward the guide (a better tool, an armour piece, a chest opened, arrows made, kills \
+toward the ladder, torches placed on a dark floor, ore the guide names, XP spent, saplings planted, the spare wood or \
+torch reserve the guide asks for);
+  3 = two or more lines moved toward the guide, or it had everything its floor guide says to have before going down \
+and then went down.
+  Going against the guide caps guide at 1, whatever else moved: going down without what its floor guide says to have \
+first (on the Overworld: the kit its check names; below, read the floor guide's words against the check's "went \
+down" line), or sleeping with an open side or a hostile near while it could have walled itself in.
+- choice: the floor guide's next open item is a 3 as much as the plan's first subgoal or the tech tree's next step; \
+going down before what the floor guide says to have first is at most 2.
+- prospect: an open ladder to a new floor counts toward 5 only with what the floor guide says to have before going \
+down."""
+_DEPTH_CHOICE = ("- choice: for a branch that holds a pickaxe and a sword and whose vitals are not low, heading for the down-ladder, "
+                 "fighting toward the 8 kills or exploring unseen ground below is a 3, whatever the plan or the tech tree's next "
+                 "step names. Going down with no weapon or with low vitals is at most 2.")
+DEPTH_RULES_GUIDE = DEPTH_RULES.replace(
+    "The agent is not told this and its plan may name only surface work, so also grade the way down",
+    "The agent's guide tells it to go down once it has what its floor guide asks for, so also grade the way down").replace(
+    _DEPTH_CHOICE,
+    "- choice: for a branch that has what its floor guide says to have before going down (its floor guide check), heading "
+    "for the down-ladder, fighting toward the 8 kills or exploring unseen ground below is a 3, whatever the plan or the "
+    "tech tree's next step names. Going down without it, with no weapon or with low vitals is at most 2.")
+"""env.trajectory_guide: the going-down rule follows the guide's kit, not "a pickaxe and a sword"."""
+assert DEPTH_RULES_GUIDE.count("floor guide") == 3
+FULL_GUIDE_TOLD = FULL_GUIDE.replace("(the agent is told none of it; grade with it)",
+                                     "(the agent read the game guide below, which gives some of it without the numbers; grade with it)")
+assert FULL_GUIDE_TOLD != FULL_GUIDE
+CF_GUIDE_TOLD = CF_GUIDE.replace("Rules the agent is NOT told (it can only find them out by playing; a finding that states one is true)",
+                                 "Rules of the game (the agent's guide states some of them; a finding that states one is true)")
+assert CF_GUIDE_TOLD != CF_GUIDE
+
+
 LESSON_PROMPT = """\
 You are coaching a language-model agent that plays Craftax in segments. {n} tries of one segment all started \
 from the same saved game: the same place, inventory and world, with the same plan in their context. That saved \
@@ -334,6 +388,7 @@ class BranchTrajectoryVerdict(BaseModel):
     choice: int = Field(ge=0, le=3)
     waste: int | None = Field(None, ge=0, le=3)
     safety: int | None = Field(None, ge=0, le=3)
+    guide: int | None = Field(None, ge=0, le=3)
     prospect: int | None = Field(None, ge=0, le=PROSPECT_MAX)
 
 
@@ -371,7 +426,18 @@ def trajectory_score(grades: Sequence[int], condition: int | None = None, condit
 
 def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
     """The grades of a verdict that make the reward term: advance, choice, waste, and safety with a full-view verdict."""
+    if "guide" in verdict:
+        return GUIDE_GRADES[:5]
     return FULL_GRADES[:4] if "safety" in verdict else GRADES
+
+
+def judge_grades(infos: list[dict[str, Any]]) -> tuple[str, ...]:
+    """The grades a call asks for: GUIDE_GRADES when the branches carry the full view and the game guide
+    (env.trajectory_guide), FULL_GRADES with the full view alone, else the three."""
+    shared = infos[0].get("trajectory") or {}
+    if not shared.get("table"):
+        return GRADES
+    return GUIDE_GRADES if shared.get("guide") else FULL_GRADES
 
 
 def _around_end(t: dict[str, Any]) -> str:
@@ -400,6 +466,8 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
     def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
         blocks = []
         light = _light_shown(infos)
+        grades = judge_grades(infos)
+        guided = "guide" in grades
         for label, info in zip(LABELS, infos):
             t = info["trajectory"]
             events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
@@ -410,15 +478,17 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t)))
+                condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t),
+                guide_end=GUIDE_END.format(check=t["guide_check"]) if guided and t.get("guide_check") else ""))
         shared = infos[0]["trajectory"]
         depth, table = shared.get("depth"), shared.get("table")
-        grades = FULL_GRADES if table else GRADES
         return super().build_messages(
-            n=len(infos), guide=CF_GUIDE + (FULL_GUIDE if table else ""),
+            n=len(infos), guide=CF_GUIDE_TOLD + FULL_GUIDE_TOLD if guided else CF_GUIDE + (FULL_GUIDE if table else ""),
             record_before=infos[0].get("record_before") or "(not recorded)",
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
-            depth_start=DEPTH_START.format(depth=depth) if depth else "", depth_rules=DEPTH_RULES if depth else "",
+            depth_start=DEPTH_START.format(depth=depth) if depth else "",
+            depth_rules=(DEPTH_RULES_GUIDE if guided else DEPTH_RULES) if depth else "",
+            guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "", guide_rules=GUIDE_RULES if guided else "",
             condition_rules=CONDITION_RULES if shared.get("condition") else "", light_rules=LIGHT_RULES if light else "",
             table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
             answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(blocks))
@@ -447,7 +517,7 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t), around_end="")
+                condition_end=_condition_end(t), light_end=_light_end(t), around_end="", guide_end="")
             ended = (info.get("attempt") or {}).get("line")
             blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
         shared = infos[0]["trajectory"]
@@ -490,7 +560,7 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
         raise RuntimeError(f"trajectory verdict covers branches {sorted(by_label)}, expected {labels}")
     used = JUDGE_BACKEND_USED.get()
     fell_back = used is not None and used != f"{getattr(judge.config, 'backend', 'openai')}:{judge.config.model}"
-    grades = FULL_GRADES if infos[0]["trajectory"].get("table") else GRADES
+    grades = judge_grades(infos)
     out = []
     for label in labels:
         v = by_label[label]
@@ -589,7 +659,7 @@ def apply_trajectory(
     names = reward_grades(verdict)
     weights = [choice_weight if g == "choice" else 1.0 for g in names]
     grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
-    grades = [g for g in dict.fromkeys(GRADES + FULL_GRADES) if g in verdict]
+    grades = [g for g in dict.fromkeys(GRADES + GUIDE_GRADES) if g in verdict]
     condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
     score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
              if condition else grades_score)

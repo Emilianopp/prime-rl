@@ -70,7 +70,7 @@ from craftax_env.segments import (
     with_memory_request,
     with_notes_protocol,
 )
-from craftax_env import guide, turn_log, world
+from craftax_env import guide, guide_check, turn_log, world
 from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan, fix_plan_places
@@ -554,6 +554,16 @@ class CraftaxEnvConfig(vf.EnvConfig):
     then grades advance, choice, waste and safety (the four of the term, over 12) and `prospect`, an absolute
     0-5 grade of the saved game a branch ends in. Below the Overworld its advance grade ranks the siblings by the
     way-down line (trajectory.FULL_RULES). The agent is shown none of it. Needs `trajectory_weight` > 0."""
+    trajectory_guide: bool = False
+    """For the guided arms (taskset.guide, env.floor_guide): the trajectory judge also grades against the game guide the
+    agent read. It is shown the guide's progression, survival discipline and combat tips and the guide of the floor the
+    group starts on (guide_check.judge_guide), and under each branch a FLOOR GUIDE CHECK written by code from the true
+    state: that floor's items as the guide names them, start -> end, what the branch held when it went down, how it lay
+    down to sleep, XP left to spend (guide_check.check_text). It grades a fifth reward grade, ``guide`` (0-3: how much
+    of its floor's guide the branch got done; going down without the F0 guide's kit or sleeping exposed caps it at 1),
+    so the term is (advance + choice + waste + safety + guide) / 15, and its going-down rule follows the guide's kit
+    instead of "a pickaxe and a sword" (trajectory.GUIDE_RULES, DEPTH_RULES_GUIDE). User 2026-12-12. Needs
+    `trajectory_full`."""
     trajectory_choice_weight: float = Field(1.0, gt=0.0)
     """The choice grade of the trajectory judge (was what the branch worked on the right thing) counts this many
     times in the `trajectory` term, the other reward grades once: with the full view and 3, the term is
@@ -629,6 +639,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_light needs trajectory_weight > 0")
         if self.trajectory_full and self.trajectory_weight <= 0:
             raise ValueError("trajectory_full needs trajectory_weight > 0")
+        if self.trajectory_guide and not self.trajectory_full:
+            raise ValueError("trajectory_guide needs trajectory_full")
         if self.judge_search_weight > 0 and not self.trajectory_full:
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.torch_hint and not self.dark_info:
@@ -1316,6 +1328,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                     "units": world.requirement_units(game, explored, plan_check.target)}
         # The trajectory judge: what every sibling starts from, and one (turn, place, health, what happened) row per reply.
         traj_rows: list[tuple[int, str, int, str]] | None = None
+        guide_track: dict[str, Any] | None = None  # trajectory_guide: the floor guide check's start, descents, sleeps
         traj_start: dict[str, str] = {}
         if segmented and self.trajectory_on():
             traj_rows = []
@@ -1328,6 +1341,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if cfg.trajectory_full:
                 traj_start["table"] = world.goal_table(game, explored)
                 traj_way = (game.floor, world.ladder_distance(game), int(explored[game.floor].sum()))
+            if cfg.trajectory_guide:  # the floor guide check: the start, then each descent and sleep as it happens
+                traj_start["guide"] = guide_check.judge_guide(game.floor)
+                guide_track = {"floor": game.floor, "start": guide_check.state(game), "descents": [], "sleeps": []}
             traj_cells = int(explored.sum())
             traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply
             traj_torches = 0
@@ -1463,6 +1479,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         ahead = game.block_ahead() if segmented and index in _PLACE_STATIONS else None
                         # The cell a DO hits, to tell the agent's own DO from an arrow when a station goes.
                         do_cell = game.block_ahead()[0] if segmented and index == _DO and stations else None
+                        slept_probe = (guide_check.sleep_probe(game) if guide_track is not None
+                                       and glyph.ACTION_NAMES[index] == "SLEEP" else None)  # how it lies down (guide check)
                         try:
                             step = await asyncio.to_thread(game.step, index)
                         except Exception as exc:  # a broken step must not kill the rollout
@@ -1470,6 +1488,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             step = glyph.Step(0.0, False, [], 0)
                             if row is not None:
                                 row.setdefault("step_errors", []).append(len(row["acts"]) - 1)
+                        if slept_probe is not None and step.fast_forward_ticks:
+                            guide_track["sleeps"].append(guide_check.sleep(game.turn, slept_probe))
+                        if guide_track is not None and before is not None and game.floor > floor_before:
+                            guide_track["descents"].append(guide_check.descent(game.turn, floor_before, game.floor, before))
                         total += step.reward
                         reward_sum += step.reward
                         unlocked += step.unlocked
@@ -1887,6 +1909,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if cfg.trajectory_full:
                     info["trajectory"]["around_end"] = world.surroundings(game, explored)
                     info["trajectory"]["way_down"] = world.way_down(game, explored, *traj_way)
+                if guide_track is not None:
+                    info["trajectory"]["guide_check"] = guide_check.check_text(
+                        game, guide_track["floor"], guide_track["start"], guide_check.state(game), guide_track["descents"],
+                        guide_track["sleeps"], len(deaths) + ended_dead)
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {
