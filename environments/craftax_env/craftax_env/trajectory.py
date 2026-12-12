@@ -310,16 +310,20 @@ counts against the branch.
   1 = it worked toward an open item of the guide without gaining one: walked to ore, a chest, water or the ladder, \
 or gathered part of a recipe or of a reserve (spare wood short of the guide's number, iron or coal short of an \
 armour piece);
-  2 = one item of the guide gained: a better tool, an armour piece, a chest opened, arrows or torches made, torches \
-placed on a dark floor, kills toward the ladder, ore mined on a floor whose guide names its ores, XP spent, saplings \
-planted, or a reserve brought up to the guide's number (spare wood at 4);
-  3 = two or more items gained, or it held everything its floor guide asks for before going down and then went down.
-  Two things cap guide at 1, whatever else moved: going down from the Overworld without a stone sword or better (its \
-check's "went down" line says WITHOUT a stone sword), and sleeping with an open side or a hostile near while it \
-could have walled itself in. Going down short of the rest of a floor guide's kit (spare wood, armour, torches) is \
-not capped: it only cannot earn the 3 for going down prepared.
+  2 = one item of the guide gained: going down to the next floor (the guide's main objective once a floor's work is \
+done, and the game's goal is to reach the deepest floor), a better tool, an armour piece, a chest opened, arrows or \
+torches made, torches placed on a dark floor, kills toward the ladder, ore mined on a floor whose guide names its \
+ores, XP spent, saplings planted, or a reserve brought up to the guide's number (spare wood at 4);
+  3 = two or more items gained (going down counts as one), or it went down holding everything its floor guide asks \
+for before going down.
+  Two things cap guide at 1, whatever else moved: going back down from the Overworld without a stone sword or better \
+after it had been below before (its check's "went down" line says a RETURN below WITHOUT a stone sword: it lost its \
+kit, most often to a death, and walks back in unarmed), and sleeping with an open side or a hostile near while it \
+could have walled itself in. A first descent is never capped, and going down short of the rest of a floor guide's \
+kit (spare wood, armour, torches) is not capped either: holding the whole kit is what earns the 3 on its own.
 - Grade going down against the guide in guide alone: advance, choice, waste and safety grade a descent as they would \
-without the guide (safety: what happened to the branch, not what it went down without).
+without the guide (safety: what happened to the branch, not what it went down without). One exception: a RETURN \
+below WITHOUT a stone sword is at most 1 in choice as well.
 - choice: the floor guide's next open item is a 3 as much as the plan's first subgoal or the tech tree's next step.
 - prospect: an open ladder to a new floor counts toward 5 only with what the floor guide says to have before going \
 down."""

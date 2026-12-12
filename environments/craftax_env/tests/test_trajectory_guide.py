@@ -1,6 +1,6 @@
 """env.trajectory_guide: the judge reads the game guide and a floor guide check per branch, grades `guide`, and the
-term becomes (advance + choice + waste + safety + guide) / 15; going down short of the guide's kit is graded in guide
-alone, capped only without a stone sword from the Overworld."""
+term becomes (advance + choice + waste + safety + guide) / 15; going down is an item of the guide, and only a return
+below without a stone sword is capped."""
 
 import asyncio
 import json
@@ -51,7 +51,8 @@ def test_guided_prompt_has_the_guide_the_check_and_the_grade():
     assert "## Available Actions" not in prompt and "## Crafting Reference" not in prompt  # the judge has its own
     assert prompt.count("-- floor guide check, from the game's state") == 3 and "3 -> 5" in prompt
     assert GUIDE_RULES.strip()[:40] in prompt and DEPTH_RULES_GUIDE.strip()[:60] in prompt
-    assert "The agent is not told this" not in prompt and "going down from the Overworld without a stone sword" in prompt
+    assert "The agent is not told this" not in prompt and "going back down from the Overworld without a stone sword" in prompt
+    assert "going down to the next floor (the guide's main objective" in prompt
     assert "going down before what the floor guide says to have first is at most 2" not in prompt
     assert "the agent is told none of it" not in prompt and "Rules the agent is NOT told" not in prompt
     assert CF_GUIDE_TOLD[-60:] in prompt and FULL_GUIDE_TOLD.strip()[:60] in prompt
@@ -86,15 +87,17 @@ def test_check_text_on_the_overworld():
     lines = text.splitlines()
     assert lines[0].startswith("- tools (wood pickaxe -> stone pickaxe and sword -> iron pickaxe and sword): pickaxe none")
     assert any(ln.startswith("- armour (one piece per MAKE_IRON_ARMOR") and "0 of 4 pieces" in ln for ln in lines)
-    assert any(ln.startswith("- spare wood to take below (at least 4") and ln.endswith(" of 4") for ln in lines)
+    assert any(ln.startswith("- spare wood to take below (at least 4") and ln.endswith(", short of 4") for ln in lines)
     assert any("the F0 guide's kit for going down" in ln and "at the start no (lacks a stone pickaxe, a stone sword, spare wood (0 of 4))" in ln
                for ln in lines)
     assert "- went down at turn 20 to F1 with pickaxe stone, sword wood, wood 2, health" in text
-    assert "it went down WITHOUT a stone sword; it lacked from the F0 guide's kit: a stone sword, spare wood (2 of 4)" in text
-    armed = guide_check.descent(20, 0, 1, {"items": {**end["items"], "pickaxe": 2, "sword": 2, "wood": 1}, "armour_slots": [0] * 4,
-                                           "vitals": end["vitals"], "max": end["max"]})
-    assert "it had a stone sword; it lacked from the F0 guide's kit: spare wood (1 of 4)" in guide_check.check_text(
-        game, 0, start, end, [armed], [], deaths=0)
+    assert "its first time below; it lacked from the F0 guide's kit: a stone sword, spare wood (2 of 4)" in text
+    back = guide_check.descent(20, 0, 1, {"items": {**end["items"], "pickaxe": 2, "sword": 1, "wood": 1}, "armour_slots": [0] * 4,
+                                          "vitals": end["vitals"], "max": end["max"]}, first=False)
+    assert ("a RETURN below (it had been there before) WITHOUT a stone sword; it lacked from the F0 guide's kit: a stone "
+            "sword, spare wood (1 of 4)") in guide_check.check_text(game, 0, start, end, [back], [], deaths=0)
+    assert guide_check.f0_cap(1, first=False) and not guide_check.f0_cap(1, first=True) and not guide_check.f0_cap(2, first=False)
+    assert guide_check.first_time(["collect_wood", "enter_dungeon"]) and not guide_check.first_time(["collect_wood"])
     assert "- slept 1 time (the guide: only walled in, never exposed): in a closed pocket " in text
     assert "- XP to spend (LEVEL_UP_DEXTERITY / STRENGTH / INTELLIGENCE): 0; strength 1, dexterity 1, intelligence 1" in text
     assert "died" not in text

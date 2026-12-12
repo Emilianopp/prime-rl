@@ -12,10 +12,12 @@ true values at the start and at the end of each branch (`state` / `check_text`),
 down (`descent`), and how it lay down to sleep (`sleep`). The judge reads them next to the guide text
 (`judge_guide`) and grades ``guide`` (trajectory.GUIDE_RULES). Thresholds are written only where the guide gives a
 number (the F0 kit: stone pickaxe, stone sword, at least 4 spare wood); elsewhere the check gives the counts and the
-judge reads the guide's words. Only the stone sword caps `guide` for going down (`f0_cap`): in the guided runs
-(jobs/guide-1211/judge-guide, 12-12) descents short of the rest of a floor's kit (spare wood; from F1 armour and
-torches, which no branch ever held when it went down) were followed by more achievements than the siblings that
-stayed, and only the descents without a stone sword back into F1 after a death did worse.
+judge reads the guide's words. Going down is an item of the guide in itself (the guide's main objective once a
+floor's work is done; user 12-12: the game's goal is to go down to the end). Only a return below without a stone
+sword caps `guide` (`f0_cap`): in the guided runs (jobs/guide-1211/judge-guide, 12-12) descents short of a floor's
+kit (spare wood, a stone sword on a first descent; from F1 armour and torches, which no branch ever held when it went
+down) were followed by more achievements than the siblings that stayed, and only the descents without a stone sword
+back into F1 after a death did worse.
 """
 
 from __future__ import annotations
@@ -84,10 +86,12 @@ def nearest_chest(game: Any) -> int | None:
     return int(np.maximum(np.abs(cells[:, 0] - pr), np.abs(cells[:, 1] - pc)).min())
 
 
-def descent(turn: int, frm: int, to: int, before: dict[str, Any]) -> dict[str, Any]:
-    """What a branch held when it went down (`before`: game.snapshot() right before the DESCEND that worked)."""
+def descent(turn: int, frm: int, to: int, before: dict[str, Any], first: bool = True) -> dict[str, Any]:
+    """What a branch held when it went down (`before`: game.snapshot() right before the DESCEND that worked; `first`:
+    the step unlocked the floor's enter achievement, so the lineage had not been there before)."""
     items, vitals, full = before["items"], before["vitals"], before.get("max") or {}
-    return {"turn": int(turn), "from": int(frm), "to": int(to), "pickaxe": int(items["pickaxe"]), "sword": int(items["sword"]),
+    return {"turn": int(turn), "from": int(frm), "to": int(to), "first": bool(first),
+            "pickaxe": int(items["pickaxe"]), "sword": int(items["sword"]),
             "wood": int(items["wood"]), "torches": int(items["torches"]), "arrows": int(items["arrows"]), "bow": int(items["bow"]),
             "armour": sum(1 for x in before.get("armour_slots") or [] if x > 0), "vitals": dict(vitals), "max": dict(full)}
 
@@ -153,9 +157,15 @@ def _vitals(a: dict[str, Any], b: dict[str, Any]) -> str:
         f"; HP {_arrow(va['health'], vb['health'])} of {full['health']}"
 
 
-def f0_cap(sword: int) -> bool:
-    """Going down from the Overworld without a stone sword or better: the part of the F0 kit that caps `guide`."""
-    return sword < 2
+def first_time(unlocked: list[str]) -> bool:
+    """A DESCEND that unlocked an enter_* achievement reached that floor for the first time in the lineage."""
+    return any(u.startswith("enter_") for u in unlocked)
+
+
+def f0_cap(sword: int, first: bool) -> bool:
+    """Going back down from the Overworld without a stone sword or better, after the lineage had been below (most
+    often it lost its kit to a death): the one descent that caps `guide`."""
+    return not first and sword < 2
 
 
 def f0_kit(pickaxe: int, sword: int, wood: int) -> list[str]:
@@ -178,7 +188,7 @@ def _line(key: str, f: int, a: dict[str, Any], b: dict[str, Any], game: Any) -> 
                 + (f", diamond {_arrow(ia['diamond'], ib['diamond'])}" if f >= 2 else ""))
     if key == "wood":
         return (f"- spare wood to take below (at least {F0_KIT_WOOD}; wood is scarce underground): "
-                f"{_arrow(ia['wood'], ib['wood'])} of {F0_KIT_WOOD}")
+                f"{_arrow(ia['wood'], ib['wood'])}, " + ("enough" if ib["wood"] >= F0_KIT_WOOD else f"short of {F0_KIT_WOOD}"))
     if key == "plants":
         return f"- saplings planted (PLACE_PLANT; plants standing on the Overworld): {_arrow(a['plants'], b['plants'])}"
     if key == "vitals":
@@ -233,12 +243,14 @@ def _descent_line(d: dict[str, Any]) -> str:
     vit = ", ".join(f"{k} {v[k]}/{full.get(k, 9)}" for k in ("health", "food", "drink", "energy"))
     if d["from"] == 0:
         miss = f0_kit(d["pickaxe"], d["sword"], d["wood"])
-        kit = ("it had the F0 guide's whole kit" if not miss else
-               ("it went down WITHOUT a stone sword" if f0_cap(d["sword"]) else "it had a stone sword")
-               + "; it lacked from the F0 guide's kit: " + ", ".join(miss))
+        first = d.get("first", True)
+        kit = ("its first time below" if first else "a RETURN below (it had been there before)") + (
+            "" if not f0_cap(d["sword"], first) else " WITHOUT a stone sword") + (
+            "; it had the F0 guide's whole kit" if not miss else "; it lacked from the F0 guide's kit: " + ", ".join(miss))
         return (f"- went down at turn {d['turn']} to F{d['to']} with pickaxe {TOOL[d['pickaxe']]}, sword {TOOL[d['sword']]}, "
                 f"wood {d['wood']}, {vit}: {kit}")
-    return (f"- went down at turn {d['turn']} to F{d['to']} with armour {d['armour']} of 4 pieces, torches {d['torches']}, "
+    return (f"- went down at turn {d['turn']} to F{d['to']} ({'its first time there' if d.get('first', True) else 'a return'}) "
+            f"with armour {d['armour']} of 4 pieces, torches {d['torches']}, "
             f"sword {TOOL[d['sword']]}, pickaxe {TOOL[d['pickaxe']]}, bow {'yes' if d['bow'] else 'no'}, arrows {d['arrows']}, {vit}")
 
 

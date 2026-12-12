@@ -1491,7 +1491,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if slept_probe is not None and step.fast_forward_ticks:
                             guide_track["sleeps"].append(guide_check.sleep(game.turn, slept_probe))
                         if guide_track is not None and before is not None and game.floor > floor_before:
-                            guide_track["descents"].append(guide_check.descent(game.turn, floor_before, game.floor, before))
+                            guide_track["descents"].append(guide_check.descent(game.turn, floor_before, game.floor, before,
+                                                                               guide_check.first_time(step.unlocked)))
                         total += step.reward
                         reward_sum += step.reward
                         unlocked += step.unlocked
