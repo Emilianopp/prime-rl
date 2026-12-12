@@ -327,6 +327,29 @@ below WITHOUT a stone sword is at most 1 in choice as well.
 - choice: the floor guide's next open item is a 3 as much as the plan's first subgoal or the tech tree's next step.
 - prospect: an open ladder to a new floor counts toward 5 only with what the floor guide says to have before going \
 down."""
+_DOWN_ITEM = '''going down to the next floor (the guide's main objective once a floor's work is \
+done, and the game's goal is to reach the deepest floor), '''
+_DOWN_THREE = '''  3 = two or more items gained (going down counts as one), or it went down holding everything its floor guide asks \
+for before going down.'''
+_DOWN_CAP = '''going back down from the Overworld without a stone sword or better \
+after it had been below before (its check's "went down" line says a RETURN below WITHOUT a stone sword: it lost its \
+kit, most often to a death, and walks back in unarmed), and sleeping with an open side or a hostile near while it \
+could have walled itself in. A first descent is never capped, and going down short of the rest of a floor guide's \
+kit (spare wood, armour, torches) is not capped either: holding the whole kit is what earns the 3 on its own.'''
+GUIDE_RULES_STRICT = GUIDE_RULES.replace(_DOWN_ITEM, "").replace(_DOWN_THREE, (
+    "  3 = two or more items gained, or it went down holding everything its floor guide asks for before going down "
+    "(going down prepared is the guide's main objective once a floor's work is done, and the game's goal is to reach "
+    "the deepest floor: a prepared descent is a 3 on its own).")).replace(_DOWN_CAP, (
+    "going down short of anything its floor guide asks for before going down (on the Overworld the kit its check "
+    "names: a stone pickaxe, a stone sword and at least 4 spare wood; from the Dungeon the armour and torch reserves "
+    "its floor guide asks to check, a single iron piece being weak preparation; deeper, what its floor guide names), "
+    "however much else moved, and sleeping with an open side or a hostile near while it could have walled itself in. "
+    "Only a prepared descent earns more than 1 for going down."))
+"""env.trajectory_guide_strict: the stricter arm. Going down counts toward `guide` only when the branch holds what its
+floor guide asks for before going down (a 3 on its own); any descent short of it caps guide at 1. The rest as
+GUIDE_RULES (going down graded in guide alone, choice <= 1 for a return below without a stone sword)."""
+assert GUIDE_RULES_STRICT.count("Only a prepared descent") == 1 and "counts as one" not in GUIDE_RULES_STRICT
+assert "never capped" not in GUIDE_RULES_STRICT and "the next floor (the guide's" not in GUIDE_RULES_STRICT
 DEPTH_RULES_GUIDE = DEPTH_RULES.replace(
     "The agent is not told this and its plan may name only surface work, so also grade the way down",
     "The agent's guide tells it to go down once it has what its floor guide asks for, so also grade the way down")
@@ -488,7 +511,8 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
             depth_start=DEPTH_START.format(depth=depth) if depth else "",
             depth_rules=(DEPTH_RULES_GUIDE if guided else DEPTH_RULES) if depth else "",
-            guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "", guide_rules=GUIDE_RULES if guided else "",
+            guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
+            guide_rules=(GUIDE_RULES_STRICT if shared.get("guide_strict") else GUIDE_RULES) if guided else "",
             condition_rules=CONDITION_RULES if shared.get("condition") else "", light_rules=LIGHT_RULES if light else "",
             table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
             answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(blocks))

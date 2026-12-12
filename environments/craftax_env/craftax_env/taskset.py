@@ -560,10 +560,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     group starts on (guide_check.judge_guide), and under each branch a FLOOR GUIDE CHECK written by code from the true
     state: that floor's items as the guide names them, start -> end, what the branch held when it went down, how it lay
     down to sleep, XP left to spend (guide_check.check_text). It grades a fifth reward grade, ``guide`` (0-3: how much
-    of its floor's guide the branch got done; going down without the F0 guide's kit or sleeping exposed caps it at 1),
-    so the term is (advance + choice + waste + safety + guide) / 15, and its going-down rule follows the guide's kit
-    instead of "a pickaxe and a sword" (trajectory.GUIDE_RULES, DEPTH_RULES_GUIDE). User 2026-12-12. Needs
+    of its floor's guide the branch got done; going down is an item of it, 3 with the floor guide's whole kit; going
+    back down unarmed after having been below, or sleeping exposed, caps it at 1), so the term is
+    (advance + choice + waste + safety + guide) / 15. A descent is graded against the guide in ``guide`` alone
+    (trajectory.GUIDE_RULES, DEPTH_RULES_GUIDE; offline check jobs/guide-1211/judge-guide). User 2026-12-12. Needs
     `trajectory_full`."""
+    trajectory_guide_strict: bool = False
+    """The stricter guide arm (user 2026-12-12: going down prepared should score higher): going down counts toward
+    ``guide`` only with what the floor guide asks for before going down, and any descent short of it caps ``guide`` at
+    1 (trajectory.GUIDE_RULES_STRICT). Needs `trajectory_guide`."""
     trajectory_choice_weight: float = Field(1.0, gt=0.0)
     """The choice grade of the trajectory judge (was what the branch worked on the right thing) counts this many
     times in the `trajectory` term, the other reward grades once: with the full view and 3, the term is
@@ -641,6 +646,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_full needs trajectory_weight > 0")
         if self.trajectory_guide and not self.trajectory_full:
             raise ValueError("trajectory_guide needs trajectory_full")
+        if self.trajectory_guide_strict and not self.trajectory_guide:
+            raise ValueError("trajectory_guide_strict needs trajectory_guide")
         if self.judge_search_weight > 0 and not self.trajectory_full:
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.torch_hint and not self.dark_info:
@@ -1343,6 +1350,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 traj_way = (game.floor, world.ladder_distance(game), int(explored[game.floor].sum()))
             if cfg.trajectory_guide:  # the floor guide check: the start, then each descent and sleep as it happens
                 traj_start["guide"] = guide_check.judge_guide(game.floor)
+                if cfg.trajectory_guide_strict:
+                    traj_start["guide_strict"] = True
                 guide_track = {"floor": game.floor, "start": guide_check.state(game), "descents": [], "sleeps": []}
             traj_cells = int(explored.sum())
             traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply

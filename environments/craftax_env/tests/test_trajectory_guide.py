@@ -10,7 +10,7 @@ import pytest
 
 from craftax_env import glyph, guide_check
 from craftax_env.trajectory import (CF_GUIDE_TOLD, DEPTH_RULES, DEPTH_RULES_GUIDE, FULL_GUIDE, FULL_GUIDE_TOLD, GUIDE_RULES,
-                                    CraftaxTrajectoryJudge, judge_grades, reward_grades, trajectory_score)
+                                    GUIDE_RULES_STRICT, CraftaxTrajectoryJudge, judge_grades, reward_grades, trajectory_score)
 from crafter_env.capi import CrafterJudgeConfig
 
 from test_segments import PLAN_NOTES, SegmentPlayer
@@ -59,6 +59,12 @@ def test_guided_prompt_has_the_guide_the_check_and_the_grade():
     assert '"advance": 0, "choice": 0, "waste": 0, "safety": 0, "guide": 0, "prospect": 0' in prompt
     assert "{" not in prompt.split("Answer with JSON only")[0]
     assert judge_grades(_infos(True)) == ("advance", "choice", "waste", "safety", "guide", "prospect")
+    strict = _infos(True)
+    for i in strict:
+        i["trajectory"]["guide_strict"] = True
+    strict_prompt = _prompt(strict)
+    assert GUIDE_RULES_STRICT.strip()[-200:] in strict_prompt and "Only a prepared descent earns more than 1" in strict_prompt
+    assert "Only a prepared descent" not in prompt and "A first descent is never capped" in prompt
 
 
 def test_without_the_guide_the_prompt_is_as_before():
@@ -142,3 +148,5 @@ def test_guide_needs_the_full_view(tmp_path):
     from craftax_env.taskset import CraftaxEnvConfig
     with pytest.raises(Exception):
         CraftaxEnvConfig(trajectory_guide=True, trajectory_weight=0.5)
+    with pytest.raises(Exception):
+        CraftaxEnvConfig(trajectory_guide_strict=True, trajectory_full=True, trajectory_weight=0.5)
