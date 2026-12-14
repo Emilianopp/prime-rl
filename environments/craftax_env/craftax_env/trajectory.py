@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from collections.abc import Sequence
@@ -616,7 +617,36 @@ async def group_trajectory_verdicts(
         except Exception as exc:  # a segment is minutes of sampling: never fail it on the judge
             error = str(exc)
             logger.warning("trajectory judge failed (%s), attempt %d of %d", exc, attempt + 1, GROUP_JUDGE_RETRIES + 1)
+    wait_cap = _judge_wait_cap() if _judge_down(error) else 0.0  # a bad reply (validation error) is not waited for
+    pause, k = 60.0, 0
+    while wait_cap is None or time.time() - t0 < wait_cap:  # judge down (limits, outage): wait for it, never train without it
+        await asyncio.sleep(pause)
+        k += 1
+        try:
+            out = await _group_trajectory_once(judge, infos, gate=gate, price=price, costs=costs)
+            logger.warning("trajectory judge back after %.0f s (%d waits)", time.time() - t0, k)
+            return out, time.time() - t0, None
+        except Exception as exc:
+            error = str(exc)
+            if not _judge_down(error):
+                break
+            logger.warning("trajectory judge still failing after %.0f s, waiting (%s)", time.time() - t0, exc)
+        pause = min(600.0, pause * 2)
     return None, time.time() - t0, error
+
+
+_JUDGE_DOWN = re.compile(r"limit|quota|429|rate.?limit|timed out|timeout|connection|unavailable|overloaded|\b50[0-4]\b|temporar|network", re.I)
+
+
+def _judge_down(error: str) -> bool:
+    """The judge is down or rate-limited (wait for it), not a bad reply to this input (do not)."""
+    return bool(_JUDGE_DOWN.search(error or ""))
+
+
+def _judge_wait_cap() -> float | None:
+    """JUDGE_WAIT_S: how long a group judge call waits for a down judge (unset: no limit; 0: no wait)."""
+    v = os.environ.get("JUDGE_WAIT_S", "").strip()
+    return float(v) if v else None
 
 
 async def judge_trajectory_group(

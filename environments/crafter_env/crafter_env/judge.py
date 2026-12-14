@@ -656,6 +656,11 @@ class GroupRendezvous:
                     if cost:
                         timing["_cost"] = scale_cost(cost, 1.0 / len(members))
                     return (res["verdicts"].get(member) if verdicts else None), timing
-            if time.time() - arrived > self.timeout_s:
+            calling = os.path.exists(os.path.join(d, "leader"))  # the call is in progress (it may be waiting for a down judge)
+            if time.time() - arrived > self.timeout_s and not calling:
                 return None, {"group_wait_s": time.time() - arrived, "call_s": 0.0, "group_size": float(len(members)), "group_incomplete": 1.0}
+            try:
+                os.utime(d)  # still waiting: keep this node dir out of _sweep
+            except OSError:
+                pass
             await asyncio.sleep(self.poll_s)
