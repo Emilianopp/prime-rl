@@ -20,6 +20,7 @@ through a local HTTP CONNECT forwarder (crafter_env.socks_connect), since Claude
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import shutil
@@ -41,6 +42,7 @@ SYSTEM = (
 _STRIP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
           "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 _sem: asyncio.Semaphore | None = None
+ACCOUNT: "contextvars.ContextVar[tuple[str, str] | None]" = contextvars.ContextVar("claude_cli_account", default=None)  # (token file, config dir)
 _run_dir: str | None = None
 
 
@@ -49,9 +51,10 @@ class ClaudeCLIError(RuntimeError):
 
 
 def _token() -> str:
-    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    acct = ACCOUNT.get()
+    token = None if acct else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
     if not token:
-        path = os.path.expanduser(os.environ.get("CLAUDE_JUDGE_TOKEN_FILE", "~/.claude_judge_token"))
+        path = os.path.expanduser(acct[0] if acct else os.environ.get("CLAUDE_JUDGE_TOKEN_FILE", "~/.claude_judge_token"))
         try:
             with open(path) as f:
                 token = f.read()
@@ -63,7 +66,8 @@ def _token() -> str:
 def child_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIP}
     env["CLAUDE_CODE_OAUTH_TOKEN"] = _token()
-    env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(os.environ.get("CLAUDE_JUDGE_CONFIG_DIR", "~/.claude-judge"))
+    acct = ACCOUNT.get()
+    env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(acct[1] if acct else os.environ.get("CLAUDE_JUDGE_CONFIG_DIR", "~/.claude-judge"))
     os.makedirs(env["CLAUDE_CONFIG_DIR"], mode=0o700, exist_ok=True)
     env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
     return child_proxy_env(env)

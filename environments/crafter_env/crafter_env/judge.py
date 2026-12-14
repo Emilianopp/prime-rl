@@ -35,6 +35,7 @@ import verifiers.v1 as vf
 from pydantic import BaseModel, Field
 
 from crafter_env.capi import CrafterJudgeConfig, capi_complete
+from crafter_env import claude_cli as _claude_cli
 from crafter_env.claude_cli import claude_cli_complete
 from crafter_env.codex_cli import codex_cli_complete
 
@@ -44,6 +45,42 @@ JUDGE_BACKEND_USED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 """`backend:model` of the judge that answered the last `complete` in this task (main judge or its fallback)."""
 _LIMIT_WORDS = ("429", "rate limit", "rate_limit", "usage limit", "limit reached", "hit your limit", "quota",
                 "exceeded", "overloaded", "too many requests")
+def _fb2_cap():
+    """Calls per 5 h allowed on the third judge (~/.judge_fb2_cap), None when off (no cap file or no token file)."""
+    try:
+        if not os.path.exists(os.path.expanduser(os.environ.get("JUDGE_FALLBACK2_TOKEN_FILE", "~/.claude_judge_token2"))):
+            return None
+        return int(open(os.path.expanduser(os.environ.get("JUDGE_FALLBACK2_CAP_FILE", "~/.judge_fb2_cap"))).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _fb2_take():
+    """Book one third-judge call in the cluster-wide ledger if fewer than the cap were made in the last 5 h."""
+    import fcntl
+    cap = _fb2_cap()
+    if not cap:
+        return False
+    path = os.path.expanduser(os.environ.get("JUDGE_FALLBACK2_LEDGER", "~/.judge_fb2_ledger"))
+    now = time.time()
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        recent = [t for t in f.read().split() if _num(t) > now - 5 * 3600]
+        if len(recent) >= cap:
+            return False
+        f.seek(0); f.truncate()
+        f.write("\n".join(recent + [f"{now:.0f}"]) + "\n")
+    return True
+
+
+def _num(t):
+    try:
+        return float(t)
+    except ValueError:
+        return 0.0
+
+
 _down_until: dict[str, float] = {}  # main judge -> time before which every call goes to the fallback
 
 # --- what the judge costs ---------------------------------------------------------
@@ -224,8 +261,35 @@ class _CrafterJudge(vf.Judge[VerdictT, CrafterJudgeConfig]):
                     logger.warning("judge %s failed (%s): this call goes to the fallback %s", main, exc, fallback)
         fb_config = config.model_copy(update={"backend": fallback, "model": config.fallback_model or config.model,
                                               "fallback_backend": None})
-        response = await self._complete_on(fb_config, messages, **kw)
+        try:
+            response = await self._complete_on(fb_config, messages, **kw)
+        except Exception as exc:
+            if _fb2_cap() is None:
+                raise
+            logger.warning("judge fallback %s failed (%s): trying the third judge", fallback, exc)
+            return await self._complete_fb2(config, messages, kw, exc)
         JUDGE_BACKEND_USED.set(f"{fallback}:{fb_config.model}")
+        return response
+
+    async def _complete_fb2(self, config, messages, kw, prev_exc):
+        """Third judge (12-14): claude_cli on a second subscription token, capped per 5 h by ~/.judge_fb2_cap."""
+        if time.time() < _down_until.get("fb2", 0.0):
+            raise RuntimeError(f"third judge resting after a usage limit; fallback error: {prev_exc}")
+        if not _fb2_take():
+            raise RuntimeError(f"third judge usage limit (cap {_fb2_cap()} calls / 5 h reached); fallback error: {prev_exc}")
+        model = os.environ.get("JUDGE_FALLBACK2_MODEL", "haiku")
+        fb2 = config.model_copy(update={"backend": "claude_cli", "model": model, "fallback_backend": None})
+        token = _claude_cli.ACCOUNT.set((os.environ.get("JUDGE_FALLBACK2_TOKEN_FILE", "~/.claude_judge_token2"),
+                                         os.environ.get("JUDGE_FALLBACK2_CONFIG_DIR", "~/.claude-judge2")))
+        try:
+            response = await self._complete_on(fb2, messages, **kw)
+        except Exception as exc:
+            if any(w in str(exc).lower() for w in _LIMIT_WORDS):
+                _down_until["fb2"] = time.time() + config.fallback_cooldown_s
+            raise
+        finally:
+            _claude_cli.ACCOUNT.reset(token)
+        JUDGE_BACKEND_USED.set(f"claude_cli2:{model}")
         return response
 
 
