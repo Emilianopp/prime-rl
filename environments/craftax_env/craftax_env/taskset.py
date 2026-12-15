@@ -377,6 +377,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
     another cell (``glyph.torch_retry``): "nothing placed: you cannot place a torch on stalagmite, only on grass,
     sand or path. Try another cell." The player's feedback only; the judge's turn log keeps the game's text.
     False: the game's reason alone."""
+    water_feedback: bool = False
+    """A move that water blocked is also told how water is crossed, when the player holds stone
+    (``glyph.water_cross``): "MOVE_RIGHT: blocked by water; now facing right. Water can be crossed: PLACE_STONE on
+    it, then mine the stone." The rule is in the floor-3 guide only, and the game's text reads like a wall's. The
+    player's feedback only; the judge's turn log keeps the game's text. Needs ``action_feedback``. False: the
+    game's text alone."""
     plan_places: bool = False
     """The game corrects the places of the PLAN before the notes are handed to the next segment
     (``plan_check.fix_plan_places``): the place of a collect_* or enter_* subgoal, or of one that names a ladder,
@@ -764,6 +770,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.torch_feedback and not self.action_feedback:
             raise ValueError("torch_feedback needs action_feedback (the note is part of an action's feedback)")
+        if self.water_feedback and not self.action_feedback:
+            raise ValueError("water_feedback needs action_feedback (the note is part of an action's feedback)")
         if self.torch_feedback_none and not self.torch_feedback:
             raise ValueError("torch_feedback_none needs torch_feedback (it is the same note for a player without torches)")
         if self.trajectory_choice_weight != 1.0 and self.trajectory_weight <= 0:
@@ -1934,6 +1942,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             torch = glyph.torch_note(game, before, after_fb, cfg.torch_feedback_none) if cfg.torch_feedback else ""
                             text = game.feedback(index, before, after_fb)
                             text = glyph.torch_need(text) if cfg.torch_feedback else text
+                            if cfg.water_feedback:
+                                text = glyph.water_cross(text, after_fb["items"].get("stone", 0))
                             lines.append((glyph.torch_retry(text) if cfg.torch_retry else text) + note + torch)
                         if done:
                             break

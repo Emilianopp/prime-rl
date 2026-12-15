@@ -143,3 +143,14 @@ def test_torch_retry_says_why_and_to_try_another_cell():
                   "PLACE_PLANT: nothing placed: a sapling only goes on grass, the cell ahead is path."):
         assert glyph.torch_retry(other) == other
 
+
+
+def test_water_cross_tells_a_stone_holder_how_to_cross():
+    bump = "MOVE_RIGHT: blocked by water; now facing right."
+    assert glyph.water_cross(bump, 3) == bump + " Water can be crossed: PLACE_STONE on it, then mine the stone."
+    drank = "MOVE_LEFT: blocked by water; now facing left; drink 9→8."
+    assert glyph.water_cross(drank, 1) == drank + " " + glyph.WATER_CROSS
+    assert glyph.water_cross(bump, 0) == bump  # no stone: the game's text
+    for other in ("MOVE_UP: blocked by lava; now facing up.", "MOVE_UP: blocked by wall; now facing up.",
+                  "MOVE_UP: moved to F3 (4,5).", "DO: drank from water."):
+        assert glyph.water_cross(other, 9) == other
