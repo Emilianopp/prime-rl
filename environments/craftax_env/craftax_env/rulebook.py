@@ -123,9 +123,10 @@ def _atom(part: str, deltas: bool) -> tuple | None:
     if m := _COUNT.match(part):
         name = _count_name(m.group(1))
         return ("count", name, "=" if m.group(2) == "==" else m.group(2), int(m.group(3))) if name else None
-    if m := _DELTA.match(part):
-        name = _count_name(m.group(1))
-        return ("delta", name, m.group(2), int(m.group(3) or 1)) if name and deltas else None
+    if (m := _DELTA.match(part)) and (name := _count_name(m.group(1))):  # not "near ladder up": that is a feature
+        return ("delta", name, m.group(2), int(m.group(3) or 1)) if deltas else None
+    if (name := _count_name(part)) and name not in ("floor", "dark", "seen"):  # "bow", "no bow": at least one held
+        return ("count", name, ">=", 1)
     if m := _NEAR.match(part):
         feature = re.sub(r"\s+", " ", m.group(1).strip())
         feature = {"down ladder": "ladder down", "up ladder": "ladder up", "crafting table": "table"}.get(feature, feature)
@@ -238,6 +239,10 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
 
     if not isinstance(fields, dict):
         return None, "not an object"
+    # "sword up 1 within 16": the turns belong in "within"; taken from here when that field is missing
+    said = re.search(r"\s+within\s+(\d+)(?:\s+turns?)?\s*$", str(fields.get("done") or ""), re.I)
+    if said:
+        fields = {**fields, "done": str(fields["done"])[:said.start()], "within": fields.get("within") or int(said.group(1))}
     when, done = parse(str(fields.get("when") or "")), parse(str(fields.get("done") or ""), deltas=True)
     if when is None:
         return None, "the game cannot check 'when'"

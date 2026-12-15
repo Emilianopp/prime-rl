@@ -66,6 +66,17 @@ def test_a_rule_must_parse_and_name_an_action():
     assert rb.check_rule({**TORCH, "within": 99})[0]["within"] == 16 and rb.check_rule("PLACE_TORCH")[0] is None
 
 
+def test_the_forms_the_judge_wrote_parse():
+    """Forms Codex wrote for real groups (2026-12-14) that the first parser refused."""
+    assert rb.parse("on F2 and health<=4 and near ladder up") == [("count", "floor", "=", 2), ("count", "health", "<=", 4), ("near", "ladder up")]
+    assert rb.parse("near ladder down and no on ladder") == [("near", "ladder down"), ("not", ("flag", "on_ladder"))]
+    assert rb.parse("no bow and near chest") == [("not", ("count", "bow", ">=", 1)), ("near", "chest")]
+    assert rb.parse("near ladder") is None and rb.parse("floor up 1") is None  # either ladder; a change is for 'done'
+    rule, why = rb.check_rule({**TORCH, "done": "seen up 8 within 9 turns", "within": None})
+    assert why == "" and rule["done"] == rb.check_rule(TORCH)[0]["done"] and rule["within"] == 9
+    assert rb.check_rule({**TORCH, "done": "health down 0 within 4"})[1].startswith("'done' is true from the start")
+
+
 def test_a_rule_goes_from_trial_to_settled():
     limits = rb.Limits(probation=4, verdict_n=6, settle_n=10, trials=1)
     book = {"next": 1, "rules": []}
