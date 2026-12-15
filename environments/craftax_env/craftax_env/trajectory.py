@@ -745,6 +745,8 @@ async def write_lesson(writer: CraftaxLessonWriter, infos: list[dict[str, Any]],
 # have come up, a false one, an unsafe one) 5 + 2 of another group's that these logs did show, and 1 other. The
 # judge agreed with itself on 10 of 16 real rules: `calls` > 1 pays only what every call accepts.
 # Briefs: the real one picked in 16 and 14 of 16; another world's, a side milestone and invented blockers never.
+# Against the world's brief now (briefcal2): its rewording was picked in 3 of 12 calls when a worse brief stood beside
+# it, so "new" is a check of its own, and the game refuses a brief that states nothing more (brief.says_more).
 RULE_CHECK = """\
 You are reviewing rules proposed for a rule book of a Craftax agent. A language-model agent plays the game in segments. \
 The {n} branches below started from the same saved world and each played its own segment. At the end of its segment a \
@@ -804,15 +806,19 @@ branches could not: the game's full view below.
 For EACH proposed brief answer:
 - "milestone": true only if its MILESTONE is the right next thing for this world: the next floor its best branch has \
 not reached, or what must be done before that. A side achievement, or a floor this world already reached, is wrong.
-- "blockers": true only if every BLOCKERS statement happened in the log of the branch that proposed it. One invented \
-statement, or one that belongs to another world (places or events not in these logs), makes it false.
+- "blockers": true only if every BLOCKERS statement happened in these logs or already stands in the world's brief \
+now. One invented statement, or one that belongs to another world (places or events not in these logs), makes it false.
 - "usable": true only if a new segment could act on it: what to bring and where to go, with places that appear in \
 these logs, and nothing that the game's full view contradicts.
-Then "best": the id of the one proposed brief that should become this world's brief. It must pass all three AND be \
-better than the world's brief now: a milestone that brief lacks or that has since been reached, a real blocker it \
-does not name, a place it has wrong. The same brief in other words is not better. null if none is.
+- "new": true only if it tells a later segment something true that the world's brief now does not: a milestone that \
+replaces one this world has reached, a real blocker that brief does not name, a place it lacks or has wrong. The \
+world's brief in other words, or with its lines reordered, is NOT new, however well it is written. With no brief \
+yet, every proposal is new.
+Then "best": the id of the one proposed brief that should become this world's brief. It must pass all four. Judge \
+each brief against the world's brief now, not against the other proposals: when none passes all four, "best" is \
+null, even if one proposal is better than the others.
 
-Answer with JSON only: {{"briefs": [{{"id": "B1", "milestone": true, "blockers": true, "usable": true, "why": "..."}}, ...], "best": "B1"}}"""
+Answer with JSON only: {{"briefs": [{{"id": "B1", "milestone": true, "blockers": true, "usable": true, "new": true, "why": "..."}}, ...], "best": "B1"}}"""
 
 
 def _fill(prompt: str, **values: str) -> str:
@@ -880,7 +886,7 @@ async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], br
                      gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
                      effort: str | None = None) -> list[dict[str, Any]] | None:
     """The judge's pick among the briefs the branches wrote, `briefs` = [(branch index, text), ...]: per brief
-    {"score": +1 (the pick, which passes its three checks), -1 (BLOCKERS that did not happen), else 0, ...}.
+    {"score": +1 (the pick, which passes its four checks), -1 (BLOCKERS that did not happen), else 0, ...}.
     None when the call fails."""
     listed = "\n\n".join(f"B{n}. proposed by branch {LABELS[b]}.\n{t}" for n, (b, t) in enumerate(briefs, 1))
     answer = await _check_call(judge, _fill(BRIEF_PICK, **_check_frame(infos), current=current or "(none yet)", briefs=listed),
@@ -890,10 +896,10 @@ async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], br
     out = []
     for n in range(1, len(briefs) + 1):
         v = next((x for x in (answer.get("briefs") or []) if isinstance(x, dict) and str(x.get("id")) == f"B{n}"), {})
-        passes = v.get("milestone") is True and v.get("blockers") is True and v.get("usable") is True
+        passes = all(v.get(k) is True for k in ("milestone", "blockers", "usable", "new"))
         best = str(answer.get("best")) == f"B{n}" and passes
         out.append({"score": 1 if best else -1 if v.get("blockers") is False else 0,
-                    **{k: v.get(k) for k in ("milestone", "blockers", "usable", "why")}})
+                    **{k: v.get(k) for k in ("milestone", "blockers", "usable", "new", "why")}})
     return out
 
 

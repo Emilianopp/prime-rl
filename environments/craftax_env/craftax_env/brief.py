@@ -119,6 +119,28 @@ def same_brief(a: str, b: str, share: float = 0.8) -> bool:
     return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= share
 
 
+_VERBS = {"collect", "make", "place", "eat", "defeat", "enter", "open", "find", "fire", "cast", "learn", "enchant", "drink",
+          "damage", "wake", "up", "level"}
+
+
+def facts_of(text: str, names: list[str]) -> set[str]:
+    """What a brief states that a rewording keeps: its places, its numbers, the game's achievement names and the
+    things they are made of (pickaxe, zombie, sapphire, ...)."""
+    low = (text or "").lower()
+    things = {part for n in names for part in n.split("_") if part not in _VERBS and len(part) > 2}
+    words = set(re.findall(r"[a-z_]+", low))
+    stems = words | {w[:-1] for w in words if w.endswith("s")} | {w[:-2] for w in words if w.endswith("es")}
+    return ({f"({a},{b})" for a, b in _PLACE.findall(low)} | set(re.findall(r"(?<![\w,(])\d+(?![\w,)])", low))
+            | (stems & (things | set(names))))
+
+
+def says_more(new: str, current: str, names: list[str]) -> bool:
+    """Does `new` state a place, a number or a thing of the game that `current` does not? The brief it read, in
+    other words, does not: Codex's rewordings of 12 briefs passed the 0.8 word-overlap check 8 times, and the
+    judge then picked 3 of them when a worse brief stood beside them (2026-12-15)."""
+    return bool(facts_of(new, names) - facts_of(current, names))
+
+
 def write(briefs: JsonFile, text: str, base_version: int, node: str | None = None) -> bool:
     """Replace the brief if nobody did since the judge read version `base_version` (two branches of one world can
     be judged at once: the later call's brief is dropped, and its judge sees the newer one next time)."""

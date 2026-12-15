@@ -716,9 +716,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_weight > 0 needs a judge")
         if self.light_weight > 0 and self.segment_turns is None and self.segment_tokens is None:
             raise ValueError("light_weight needs segments: set segment_turns and/or segment_tokens")
-        if self.trajectory_light and self.trajectory_weight <= 0:
+        if self.trajectory_light and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
-        if self.trajectory_full and self.trajectory_weight <= 0:
+        if self.trajectory_full and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_full needs trajectory_weight > 0")
         if self.trajectory_guide and not self.trajectory_full:
             raise ValueError("trajectory_guide needs trajectory_full")
@@ -1154,7 +1154,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         ok, why = brief.milestone_open(brief.goal_of(text, names), reached, tuple(a for a in FLOOR_ENTRY if a))
                         if not ok:
                             res.update(state="refused", why=why)
-                        elif current and brief.same_brief(text, current):
+                        elif current and (brief.same_brief(text, current) or not brief.says_more(text, current, names)):
                             res.update(state="refused", why="the brief it read, in other words")
                         else:
                             res["text"] = text

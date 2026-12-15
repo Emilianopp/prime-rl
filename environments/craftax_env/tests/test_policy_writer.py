@@ -90,6 +90,11 @@ def test_a_brief_needs_an_open_milestone_and_new_words():
     assert "not a floor entry or a main tool" in brief.milestone_open("collect_sapling", set(), floors)[1]
     assert brief.milestone_open("make_iron_pickaxe", {"enter_dungeon"}, floors)[0] and not brief.milestone_open(None, set(), floors)[0]
     a = "MILESTONE: enter_gnomish_mines: 8 kills on F1, ladder at F1 (5,6).\nBLOCKERS: zombies at 3 HP.\nBRING: a stone sword."
+    names = glyph.achievement_names()
+    reworded = "MILESTONE: enter_gnomish_mines: the ladder at F1 (5,6) opens after 8 kills on F1.\nBLOCKERS: at 3 HP the zombies won.\nBRING: hold a stone sword."
+    assert not brief.says_more(reworded, a, names)  # the same places, numbers and things in other words
+    assert brief.says_more(a.replace("a stone sword", "a stone sword and 2 torches"), a, names)
+    assert brief.says_more(a.replace("(5,6)", "(30,12)"), a, names)
     assert brief.same_brief(a, a.replace("zombies at 3 HP", "Zombies, at 3 hp")) and not brief.same_brief(
         a, "MILESTONE: enter_gnomish_mines: the ladder is in the east room.\nBLOCKERS: I starved at 5 kills.\nBRING: food above 6.")
 
@@ -161,6 +166,12 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
     assert "plan_next" in out["trace"].info["craftax"] or "plan_next" in out  # the notes' plan was checked as a next step
     with pytest.raises(ValueError, match="needs rule_book or world_brief"):
         make(tmp_path / "bad", segment_turns=4, memory_writer="policy")
+    # the offline replay's setting: no judge in the run, its inputs kept in the episode log
+    kept_task, kept = make(tmp_path / "kept", segment_turns=4, code_facts=True, notes_judge="code", rule_book=True, world_brief=True,
+                           memory_writer="policy", trajectory_keep=True, trajectory_light=True, trajectory_full=True, trajectory_depth=True)
+    asyncio.run(kept.play_segment(kept_task, WritingPlayer("<memory>\nRULE: none\nBRIEF: keep\n</memory>")))
+    row = json.loads(open(kept.config.episode_log).read().splitlines()[-1])
+    assert row["write"]["rule"] == {"state": "none", "score": 0} and row["write"]["brief"]["state"] == "keep" and "turn_log" in row["trajectory"]
 
     # the group call: three branches, their rules and briefs
     async def grade(self, messages, *, trace=None, schema=None, parse=None, **sampling):
@@ -177,8 +188,8 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
             answer = {"rules": [{"id": "X1", "grounded": first, "evidence": "turn 2", "contradicted": False, "safe": True},
                                 {"id": "X2", "grounded": True, "evidence": "turn 1", "contradicted": False, "safe": True}]}
         else:
-            answer = {"briefs": [{"id": "B1", "milestone": True, "blockers": True, "usable": True, "why": "ok"},
-                                 {"id": "B2", "milestone": True, "blockers": False, "usable": True, "why": "no troll here"}], "best": "B1"}
+            answer = {"briefs": [{"id": "B1", "milestone": True, "blockers": True, "usable": True, "new": True, "why": "ok"},
+                                 {"id": "B2", "milestone": True, "blockers": False, "usable": True, "new": True, "why": "no troll here"}], "best": "B1"}
         return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(answer))), usage=None)
 
     monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", grade)
