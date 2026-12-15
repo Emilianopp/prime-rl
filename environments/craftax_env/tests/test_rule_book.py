@@ -75,6 +75,39 @@ def test_the_forms_the_judge_wrote_parse():
     rule, why = rb.check_rule({**TORCH, "done": "seen up 8 within 9 turns", "within": None})
     assert why == "" and rule["done"] == rb.check_rule(TORCH)[0]["done"] and rule["within"] == 9
     assert rb.check_rule({**TORCH, "done": "health down 0 within 4"})[1].startswith("'done' is true from the start")
+    assert rb.check_rule({**TORCH, "when": "health<=4 and enemy within 2", "done": "no enemy within 2"})[0]["done"] == "no enemy within 2"
+
+
+def test_a_rule_is_worth_writing_only_with_a_purpose_and_room():
+    """The write-time terms: what the consequence is for (the game's goals), and room in how the policy plays."""
+    def rule(when, done, **kw):
+        got, why = rb.check_rule({**TORCH, "when": when, "done": done, **kw})
+        assert got is not None, why
+        return got
+    for when, done, want in (
+            ("stone>=3 and no near enemy", "stone down 1", None),  # the replay's pointless control: spending alone
+            ("on F2 and dark and torches>=1", "torches down 1", None), ("on F2 and dark and torches>=1", "seen up 8", "light"),
+            ("on F0 and near tree and wood<4", "wood up 1", "supply"), ("on F2 and near iron and pickaxe>=2", "iron up 1", None),
+            ("no iron and near iron", "iron up 1", "supply"),
+            ("drink<=2 and near water", "drink up 1", "vital"), ("drink<=7 and near water", "drink up 1", None),
+            ("enemy within 1 and sword>=1", "kills up 1", "progress"), ("ladder open and on ladder", "floor up 1", "progress"),
+            ("health<=3 and near ladder up", "floor down 1", "vital"), ("near ladder up", "floor down 1", None),
+            ("wood>=3 and no near table", "near table", "station"), ("wood>=3 and no near table", "wood down 2", None),
+            ("health<=4 and enemy within 2", "no enemy within 2", "vital")):
+        got, why = rb.purpose(rule(when, done))
+        assert got == want and bool(why) == (want is None), (when, done, got, why)
+    drink = rule("drink<=2 and near water", "drink up 1", within=2)
+    thirsty = lambda d, near=True: {"counts": {**dict.fromkeys(rb.COUNTS, 0), "drink": d, "floor": 2}, "near": {"water"} if near else set(),
+                                    "enemy": None, "night": False, "asleep": False, "ladder_open": False, "ladder_seen": False, "on_ladder": False}
+    play = [[thirsty(5), thirsty(2), thirsty(2), thirsty(2), thirsty(2)],   # fired at turn 1, never drank
+            [thirsty(3, False), thirsty(2), thirsty(3)],                    # fired, drank on the next turn
+            [thirsty(9)]]
+    test = rb.backtest(drink, play)
+    assert test == {"turns": 9, "fired": 2, "done": 1}
+    assert rb.needed(test)[1].startswith("its trigger came up 2 times")
+    assert rb.needed({"turns": 5000, "fired": 40, "done": 10}) == (True, "")
+    assert "already comes unprompted" in rb.needed({"turns": 5000, "fired": 40, "done": 30})[1]
+    assert "advice, not a rule" in rb.needed({"turns": 400, "fired": 120, "done": 10})[1]
 
 
 def test_a_rule_goes_from_trial_to_settled():

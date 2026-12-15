@@ -164,6 +164,152 @@ def against_brief(game: Any, explored: np.ndarray, subgoals: list[Subgoal], brie
     return out
 
 
+# --- the plan's first subgoal as the NEXT step (`plan_next`) -------------------------------
+# on_track and on_goal ask where the plan leads, and "enter the next floor" leads there by construction: in
+# nmguide, steps 1-50 -> 251-300, plans went from 3.15 subgoals to 1.0, 99% of them one "enter ..." goal, 98.9%
+# scored 1, and the next segment reached the plan's target in 11.4% -> 0.0% of cases. The far goal now sits in the
+# world brief; the plan is paid for its FIRST subgoal being something that can be done from this state.
+_TIER = {"make_wood_sword": ("sword", 1), "make_stone_sword": ("sword", 2), "make_iron_sword": ("sword", 3),
+         "make_diamond_sword": ("sword", 4), "make_wood_pickaxe": ("pickaxe", 1), "make_stone_pickaxe": ("pickaxe", 2),
+         "make_iron_pickaxe": ("pickaxe", 3), "make_diamond_pickaxe": ("pickaxe", 4)}
+_COMPASS = {"north": (-1, 0), "south": (1, 0), "east": (0, 1), "west": (0, -1)}
+SEARCH_REACH = 16
+"""A search direction must have ground the agent has not seen within this many tiles that way."""
+_CLAUSE = re.compile(r",|;|\band\b|\bthen\b|\bbefore\b|\bafter\b|->|\+", re.IGNORECASE)
+_KILL = re.compile(r"\bkill|\bdefeat|\bfight", re.IGNORECASE)
+_LADDER = re.compile(r"\bladder|\bdescend|\bgo down|\bnext floor", re.IGNORECASE)
+
+
+def _things(s: Subgoal, names: list[str]) -> set[str]:
+    """What the subgoal's goal names, clause by clause: achievements, kills, the ladder. A subgoal is one thing:
+    "collect wood, make a sword, kill 8, search east for the ladder and descend" passed as whichever of them the
+    state allowed (63% of 721 saved states, the best constant plan of the 2026-12-15 replay)."""
+    goal = re.split(r"done when", s.text, flags=re.IGNORECASE)[0]
+    goal = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", goal)  # places and the game's own bracketed notes
+    out: set[str] = set()
+    for part in _CLAUSE.split(goal):
+        a = match_achievement(part, names)
+        if a and a.startswith("enter_") or (not a and _LADDER.search(part)):
+            out.add("ladder")
+        elif a:
+            out.add(a)
+        elif _KILL.search(part):
+            out.add("kills")
+    return out
+
+
+def _search_way(game: Any, explored: np.ndarray, s: Subgoal) -> bool:
+    """The subgoal says where its search goes, and there is unseen ground there: a compass word with unseen cells
+    within SEARCH_REACH tiles that way (a quarter of the map around the player), or a place within 3 tiles of an
+    unseen cell. "east" passed for 58% of the saved states when any direction word counted."""
+    seen = explored[game.floor]
+    r, c = (int(v) for v in game.snapshot()["pos"])
+    rows, cols = np.indices(seen.shape)
+    said = [w for w in _COMPASS if re.search(rf"\b{w}", s.text, re.IGNORECASE)]
+    if len(said) > 2:  # "north, south, east or west" is no direction
+        return False
+    for word, (dr, dc) in _COMPASS.items():
+        if word in said:
+            ahead = (rows - r) * dr + (cols - c) * dc
+            side = np.abs((rows - r) * dc) + np.abs((cols - c) * dr)
+            if (~seen & (ahead > 0) & (ahead <= SEARCH_REACH) & (side <= ahead)).any():
+                return True
+    if s.place is not None and s.place[0] == game.floor:
+        pr, pc = s.place[1], s.place[2]
+        return bool((~seen[max(0, pr - 3):pr + 4, max(0, pc - 3):pc + 4]).any())
+    return False
+
+
+def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: str | None, prep: set[str] = frozenset()
+              ) -> tuple[float, str, str]:
+    """(score, kind, why): is subgoal 1 a step that can be taken now toward `goal` (the brief's milestone)?
+
+    1 when subgoal 1 is one of (the kind returned):
+    - vital: food, drink or energy is at URGENT or less and the subgoal restores the lowest of them (then it must;
+      else 0); for drink with no water seen on the floor, with a search direction;
+    - descend: a floor entry on the way to the goal, with this floor's down-ladder seen and open and everything
+      the brief's BRING asks for in hand;
+    - kills: opening this floor's ladder, below the surface with fewer than 8 kills here;
+    - search: looking for the ladder (not seen yet) or for a feature a needed material comes from, toward a
+      direction or place that has unseen ground (`_search_way`);
+    - make: an achievement of the goal's requirement chain or of the brief's BRING list that is not held, whose
+      tools and stations are held and whose materials are in the inventory;
+    - supply: a run for a material such a step still lacks, with the tool it takes held.
+    The goal itself before its ladder is seen and open, a craft whose materials are missing, a step already
+    held, a subgoal that names more than one thing (`_things`) and one that names nothing the game knows score 0."""
+    if not subgoals:
+        return 0.0, "", "no subgoal"
+    s = subgoals[0]
+    snap = game.snapshot()
+    items, floor = snap["items"], game.floor
+    names = [a.name.lower() for a in game._rt["achievements"]]
+    things = _things(s, names)
+    if len(things) > 1:
+        return 0.0, "", f"subgoal 1 names more than one thing ({', '.join(sorted(things))}): one subgoal, one thing"
+    urgent = [v for v in ("drink", "food", "energy") if int(snap["vitals"].get(v, 9)) <= URGENT]
+    if urgent:
+        lowest = min(int(snap["vitals"][v]) for v in urgent)
+        fixed = [v for v in urgent if int(snap["vitals"][v]) == lowest and _restores(s, v)]
+        if not fixed:
+            return 0.0, "", f"{', '.join(urgent)} at {URGENT} or less: subgoal 1 must restore the lowest"
+        if fixed[0] == "drink" and not ((world._feature_mask(game, floor, "water") | world._feature_mask(game, floor, "fountain"))
+                                        & explored[floor]).any() and not _search_way(game, explored, s):
+            return 0.0, "", "no water seen on this floor: say which unseen ground the search goes to"
+        return 1.0, "vital", ""
+    if goal is None:
+        return 0.0, "", "the brief names no milestone"
+    caps = world.capabilities(game, explored)
+    entries = list(FLOOR_ENTRY[floor + 1:FLOOR_ENTRY.index(goal) + 1]) if goal in FLOOR_ENTRY else []
+    ladder = world._feature_mask(game, floor, "ladder down")
+    seen = bool((ladder & explored[floor]).any())
+    opened = floor == 0 or int(snap["kills"]) >= 8
+    directed = _search_way(game, explored, s)
+    missing = sorted(a for a in prep if not _held(a, game, world.capabilities(game, explored), items))
+    if entries:
+        if s.ladder_floor == floor and not opened:
+            return 1.0, "kills", ""
+        if "ladder" in things and (s.achievement in entries or s.thing in ("ladder down", "ladder")):
+            if seen and opened:
+                if missing:
+                    return 0.0, "", f"the brief's BRING is not in hand ({', '.join(missing)}): that comes before the descent"
+                return 1.0, "descend", ""
+            if not seen:
+                if missing:  # "search for the ladder to the east" passed on 43% of the saved states
+                    return 0.0, "", f"the brief's BRING is not in hand ({', '.join(missing)}): that comes before the ladder"
+                return (1.0, "search", "") if directed else (0.0, "", "the ladder is not seen: name a direction or place with unseen ground")
+            return 0.0, "", f"the ladder is seen but closed ({int(snap['kills'])}/8 kills): the kills come first"
+    targets = [a for a in [*sorted(prep), *([] if goal in FLOOR_ENTRY else [goal])] if not _held(a, game, caps, items)]
+    chain, mats, feats = world.requirements(game, explored, targets) if targets else ([], set(), set())
+    a = s.achievement
+    if a in chain and not a.startswith("collect_"):
+        if _held(a, game, caps, items):
+            return 0.0, "", f"{a} is already held"
+        lacks = [c for c in world.REQUIRES.get(a, ()) if c not in caps]
+        short = [k for k, n in world._cost(a).items() if items.get(k, 0) < n]
+        if lacks or short:
+            return 0.0, "", f"{a} cannot be done yet: lacks {', '.join(lacks + short)}"
+        return 1.0, "make", ""
+    wanted = {item for item, _, _ in s.items} | ({a[len("collect_"):]} if a and a.startswith("collect_") else set())
+    if wanted & mats:
+        lacks = [c for c in world.REQUIRES.get(f"collect_{sorted(wanted & mats)[0]}", ()) if c not in caps]
+        return (0.0, "", f"lacks {', '.join(lacks)} to collect it") if lacks else (1.0, "supply", "")
+    if s.thing and s.thing in feats:
+        known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
+        return (1.0, "search", "") if directed or known else (0.0, "", f"no {s.thing} seen: name a direction or place with unseen ground")
+    return 0.0, "", (f"{a} is not a step toward {goal} from here" if a else f"names nothing the game knows: {s.goal[:60]}")
+
+
+def _held(a: str, game: Any, caps: set[str], items: dict[str, int]) -> bool:
+    """The achievement's result is in hand now (an achievement unlocked before a death is not)."""
+    if a in _TIER:
+        return int(items.get(_TIER[a][0], 0)) >= _TIER[a][1]
+    if a in world.PROVIDES:
+        return world.PROVIDES[a] in caps
+    if a.startswith(("collect_", "make_torch", "make_arrow", "eat_", "place_stone", "place_torch")):
+        return False
+    return a in set(game.achievements)
+
+
 def _serves(s: Subgoal, chain: list[str], mats: set[str], feats: set[str]) -> bool:
     """A subgoal before the target serves it when it is a step of the target's requirement chain, a
     run for a material the chain still lacks, or a search for the feature that gives one."""

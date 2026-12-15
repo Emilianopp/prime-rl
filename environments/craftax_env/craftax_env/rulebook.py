@@ -240,7 +240,7 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
     if not isinstance(fields, dict):
         return None, "not an object"
     # "sword up 1 within 16": the turns belong in "within"; taken from here when that field is missing
-    said = re.search(r"\s+within\s+(\d+)(?:\s+turns?)?\s*$", str(fields.get("done") or ""), re.I)
+    said = re.search(r"(?<!enemy)\s+within\s+(\d+)(?:\s+turns?)?\s*$", str(fields.get("done") or ""), re.I)  # not "no enemy within 2"
     if said:
         fields = {**fields, "done": str(fields["done"])[:said.start()], "within": fields.get("within") or int(said.group(1))}
     when, done = parse(str(fields.get("when") or "")), parse(str(fields.get("done") or ""), deltas=True)
@@ -377,6 +377,96 @@ def signature(rule: dict[str, Any]) -> tuple:
         return ("not", kind(a[1])) if a[0] == "not" else (a[0],) if a[0] == "enemy" else (a[0], a[1])
     when = parse(rule["when"]) or []
     return (_tag(rule), tuple(sorted(map(str, {kind(a) for a in when if a[:2] != ("count", "floor")}))), rule["done"])
+
+
+MATERIALS = ("wood", "stone", "coal", "iron", "diamond", "sapphire", "ruby", "sapling")
+GEAR = ("pickaxe", "sword", "bow", "armour", "torches", "arrows", "books", "potions")
+LOW = 4
+"""A vital at this or less (of 9) is low: restoring it is a purpose."""
+
+
+def purpose(rule: dict[str, Any]) -> tuple[str | None, str]:
+    """What the rule's consequence is for, by the game's own goals: (a purpose, "") or (None, why it has none).
+
+    A rule is obeyed whatever it is worth (replay 2026-12-15: a pointless "place a stone" rule was done on 48% of
+    the occasions it was shown, 2% unshown), and segment outcomes cannot tell such a rule from a good one, so its
+    worth is read from the consequence itself. At least one part of "done" must be one of:
+
+    - progress: a tool, weapon, armour, torch, arrow, book or potion gained, a floor deeper, a kill, an
+      achievement, xp;
+    - supply: a material gained that the trigger says is short (`wood<4`, `coal=0`, `no iron`);
+    - vital: health, food, drink or energy gained while the trigger has it at LOW or less; a floor up (a retreat)
+      or no enemy near, while the trigger has health at LOW or less or an enemy near;
+    - light: new cells seen, or the view no longer dark, while the trigger is underground, dark, or has no ladder
+      seen;
+    - station: a table or furnace near that the trigger says is not near; standing on the open ladder.
+
+    Spending alone (`stone down 1`, `torches down 1`) is no purpose: the rule must name what the spending buys."""
+    when, done = parse(rule["when"]) or [], parse(rule["done"], deltas=True) or []
+    flat = [a for a in when if a[0] != "not"]
+    nots = [a[1] for a in when if a[0] == "not"]
+
+    def bounded(name: str, at_most: int | None = None) -> bool:
+        """The trigger holds the count down: `name<k`, `name<=k`, `name=k`, or `no name`."""
+        for a in flat:
+            if a[0] == "count" and a[1] == name and a[2] in ("<", "<=", "="):
+                top = a[3] - 1 if a[2] == "<" else a[3]
+                if at_most is None or top <= at_most:
+                    return True
+        return at_most is None and any(a[0] == "count" and a[1] == name and a[2] == ">=" for a in nots)
+
+    threat = any(a[0] == "enemy" for a in flat)
+    below = any(a[0] == "count" and a[1] == "floor" and (a[2] in (">=", ">") or (a[2] == "=" and a[3] >= 1)) for a in flat)
+    lost = below or any(a == ("count", "dark", ">=", 50) or (a[0] == "count" and a[1] == "dark") for a in flat) \
+        or ("flag", "ladder_seen") in nots
+    for a in done:
+        if a[0] == "delta" and a[2] == "up":
+            if a[1] in GEAR or a[1] in ("floor", "kills", "achievements", "xp"):
+                return "progress", ""
+            if a[1] in MATERIALS and bounded(a[1]):
+                return "supply", ""
+            if a[1] in ("health", "food", "drink", "energy") and bounded(a[1], LOW):
+                return "vital", ""
+            if a[1] == "seen" and lost:
+                return "light", ""
+        if a == ("delta", "floor", "down", a[3] if len(a) > 3 else 1) and (bounded("health", LOW) or threat):
+            return "vital", ""
+        if a[0] == "not" and a[1][0] == "enemy" and (threat or bounded("health", LOW)):
+            return "vital", ""
+        if a[0] == "near" and a[1] in ("table", "furnace") and ("near", a[1]) in nots:
+            return "station", ""
+        if a == ("flag", "on_ladder") and ("flag", "ladder_open") in flat:
+            return "station", ""
+        if a[0] == "count" and a[1] == "dark" and a[2] in ("<", "<=") and lost:
+            return "light", ""
+    return None, f"'done' ({rule['done']}) is nothing the game's goals need from this trigger: name what it gains"
+
+
+def backtest(rule: dict[str, Any], segments: list[list[dict[str, Any]]]) -> dict[str, int]:
+    """The rule over stored play it was never shown in: each segment is its turns' `facts`. Returns the turns
+    checked, the occasions its trigger became true, and those whose consequence came within its turns."""
+    out = {"turns": 0, "fired": 0, "done": 0}
+    for seg in segments:
+        t = Tracker([{**rule, "id": "R0", "status": "trial"}], 0.0, random.Random(0))
+        for i, now in enumerate(seg):
+            t.observe(now, i)
+        tally = t.finish()["tally"].get("R0") or {"hidden": 0, "hidden_done": 0}
+        out["turns"] += len(seg)
+        out["fired"] += tally["hidden"]
+        out["done"] += tally["hidden_done"]
+    return out
+
+
+def needed(test: dict[str, int], limits: Limits = Limits()) -> tuple[bool, str]:
+    """Is there room for the rule in how the policy plays now (`backtest`, or a hidden arm's counts)? Its situation
+    must come up, not on most turns, and its consequence must not already come most of the time."""
+    if test["fired"] < 3:
+        return False, f"its trigger came up {test['fired']} times in {test['turns']} turns of recent play"
+    if test["turns"] >= limits.rate_turns and test["fired"] > limits.max_rate * test["turns"]:
+        return False, f"its trigger fires on {test['fired']} of {test['turns']} turns: advice, not a rule"
+    if test["done"] >= limits.learned_rate * test["fired"]:
+        return False, f"its consequence already comes unprompted ({test['done']}/{test['fired']})"
+    return True, ""
 
 
 def propose(book: dict[str, Any], rule: dict[str, Any], limits: Limits, source: dict[str, Any] | None = None
