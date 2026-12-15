@@ -475,6 +475,24 @@ MATERIALS = ("wood", "stone", "coal", "iron", "diamond", "sapphire", "ruby", "sa
 GEAR = ("pickaxe", "sword", "bow", "armour", "torches", "arrows", "books", "potions")
 LOW = 4
 """A vital at this or less (of 9) is low: restoring it is a purpose."""
+MINED_WITH = {"stone": 1, "coal": 1, "iron": 2, "diamond": 3, "sapphire": 4, "ruby": 4}
+"""The pickaxe (1 wood .. 4 diamond) the game asks for a material (world.REQUIRES)."""
+PICKAXES = ("no", "a wood", "a stone", "an iron", "a diamond")
+
+
+def tool_missing(rule: dict[str, Any]) -> str:
+    """Why the consequence cannot come from the trigger as written ("" when it can): a material is mined only with
+    its pickaxe, so the trigger must say that pickaxe is held. The base model wrote `near stone and stone<1 and
+    wood>=1 | DO to mine it | stone up 1` from a segment where it happened to hold a pickaxe, and the judge found it
+    grounded and uncontradicted (2026-12-15): true in that log, false as a rule."""
+    when, done = parse(rule["when"]) or [], parse(rule["done"], deltas=True) or []
+    held = max((a[3] + (a[2] == ">") for a in when if a[0] == "count" and a[1] == "pickaxe" and a[2] in (">=", ">", "=")), default=0)
+    for a in done:
+        need = MINED_WITH.get(a[1]) if a[0] == "delta" and a[2] == "up" else None
+        if need and held < need and ("near", a[1]) in when:  # mined from the cell beside it (a chest asks no tool)
+            return (f"{a[1]} is mined only with {PICKAXES[need]} pickaxe or better: 'when' must say pickaxe>={need}, "
+                    "or the rule fails whenever it is not held")
+    return ""
 
 
 def purpose(rule: dict[str, Any]) -> tuple[str | None, str]:
@@ -497,6 +515,8 @@ def purpose(rule: dict[str, Any]) -> tuple[str | None, str]:
     when, done = parse(rule["when"]) or [], parse(rule["done"], deltas=True) or []
     flat = [a for a in when if a[0] != "not"]
     nots = [a[1] for a in when if a[0] == "not"]
+    if why := tool_missing(rule):
+        return None, why
 
     def bounded(name: str, at_most: int | None = None) -> bool:
         """The trigger holds the count down: `name<k`, `name<=k`, `name=k`, or `no name`."""

@@ -60,6 +60,7 @@ from craftax_env.segments import (
     STATE_SECTIONS,
     notes_request_state,
     read_write,
+    WRITE_EXAMPLE_BRIEF,
     WRITE_EXAMPLE_RULE,
     WRITE_RETRY,
     write_request,
@@ -1145,15 +1146,20 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                               *(str(w.get("places") or "") for w in writes)])  # and what each branch had seen by its end
             furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
             reached = set(furthest.get("achievements") or [])
+            sample_places, seen_places = set(brief._PLACE.findall(WRITE_EXAMPLE_BRIEF)), set(brief._PLACE.findall(seen))
+            played = max(int(i.get("turns") or 0) for i in infos) or cfg.segment_turns or 10 ** 6
             ask_b: list[tuple[int, str]] = []
             for b, w in enumerate(writes):
                 r = w.get("brief")
                 if not r:
                     continue
                 res = {k: r.get(k) for k in ("state", "score", "why", "text") if r.get(k) is not None}
-                if r["state"] == "candidate":
-                    text, why = brief.check_brief(r["text"], seen, cfg.world_brief_words, names=names)
-                    if text is None:  # unreadable, or a place nobody was given: counted against it; too long: nothing
+                copied = [p for p in brief._PLACE.findall(str(r.get("text") or "")) if p in sample_places and p not in seen_places]
+                if r["state"] == "candidate" and copied:  # like a rule that is the request's example: no claim of its own
+                    res.update(state="refused", why="the place of the request's example")
+                elif r["state"] == "candidate":
+                    text, why = brief.check_brief(r["text"], seen, cfg.world_brief_words, names=names, reach=brief.VIEW_REACH)
+                    if text is None:  # unreadable, or a place far from all the branches saw: counted against it; too long: nothing
                         res.update(state="refused", why=why, score=0 if why.startswith("over ") else -1)
                     else:
                         ok, why = brief.milestone_open(brief.goal_of(text, names), reached, tuple(a for a in FLOOR_ENTRY if a))
@@ -1161,8 +1167,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             res.update(state="refused", why=why)
                         elif not brief.says_enough(text, brief.goal_of(text, names) or "", names):
                             res.update(state="refused", why="says nothing beyond its milestone")
-                        elif not brief.of_this_world(text):
-                            res.update(state="refused", why="says nothing of this world: no place and no blocker")
+                        elif not brief.names_place(text):
+                            res.update(state="refused", why="names no place of this world")
+                        elif brief.turns_claimed(text) > played:
+                            res.update(state="refused", why=f"says {brief.turns_claimed(text)} turns: the segment had {played}")
                         elif current and (brief.same_brief(text, current) or not brief.says_more(text, current, names)):
                             res.update(state="refused", why="the brief it read, in other words")
                         else:
@@ -2071,6 +2079,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                     out["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
                                                     else {"state": "keep", "score": 0} if not got["brief"]
                                                     else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
+                                    if out["brief"]["state"] == "candidate":  # its form, here: the retry can mend it
+                                        _, why = brief.check_brief(got["brief"], got["brief"], 10 ** 6, names=glyph.achievement_names())
+                                        if why:
+                                            out["brief"] = {"state": "unreadable", "score": -1, "why": why, "text": got["brief"][:1200]}
                                 return out
 
                             write_info = written(content, thinking)
@@ -2088,7 +2100,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                     content, thinking, _ = reply_parts(reply, interaction.trace)
                                     if logging_turns:
                                         notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
-                                    write_info = {**written(content, thinking), "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
+                                    again_info = written(content, thinking)
+                                    for k in ("rule", "brief"):  # a part the first reply had right is kept (the retry often drops it)
+                                        if (again_info.get(k) or {}).get("state") == "unreadable" and k in write_info \
+                                                and write_info[k].get("state") != "unreadable":
+                                            again_info[k] = write_info[k]
+                                    write_info = {**again_info, "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
         trace = interaction.trace
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle

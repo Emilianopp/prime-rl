@@ -236,7 +236,7 @@ An example from a different game (its rule and places are not yours, do not copy
 </memory>
 
 Reply with <memory>...</memory> only, no <action> tag."""
-_WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 open its ladder; it is at F1 (30,12).\n"
+WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 open its ladder; it is at F1 (30,12).\n"
                         "BLOCKERS: I went down with drink 2 and no sword, and two zombies near F1 (27,15) killed me at 5 of 8 kills.\n"
                         "BRING: a stone sword, drink and food above 6, 2 torches.")
 BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
@@ -259,7 +259,7 @@ def write_request(rules: str | None, brief: dict[str, Any] | None, language: str
     if brief is not None:
         parts.append(WRITE_BRIEF.format(ask=BRIEF_ASK_NEXT if brief["text"] else BRIEF_ASK_FIRST, words=words,
                                         brief=brief["text"] or "(none yet)"))
-        example.append(_WRITE_EXAMPLE_BRIEF)
+        example.append(WRITE_EXAMPLE_BRIEF)
     return WRITE_PROMPT.format(parts="\n".join(parts), example="\n".join(example))
 
 

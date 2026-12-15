@@ -805,12 +805,20 @@ branches could not: the game's full view below.
 
 For EACH proposed brief answer:
 - "milestone": true only if its MILESTONE is the right next thing for this world: the next floor its best branch has \
-not reached, or what must be done before that. A side achievement, or a floor this world already reached, is wrong.
+not reached, or what must be done before that, AND what the line says about it (which floor, the kills so far, where \
+the ladder is) agrees with the records and the full view. A side achievement, a floor this world already reached, or \
+a line about another floor's ladder than the one its milestone needs, is wrong.
 - "blockers": true only if every BLOCKERS statement happened in these logs or already stands in the world's brief \
 now. One invented statement, or one that belongs to another world (places or events not in these logs), makes it false.
+- "contradicted": true only if these logs, the records or the full view show the OPPOSITE of something the brief \
+states, in any of its lines: a death, a kill or a loss that did not happen, a count the record has otherwise (0/8 \
+kills where the record has 3/8), a ladder, station or resource at a place where the full view has none. A statement \
+that is only not found in the logs, or a number of turns that is off, makes "blockers" false but is NOT contradicted.
 - "usable": true only if it gives a later segment something to act on beyond the milestone's name: what to hold or \
 restore before going (as these logs show the branches that got furthest, or died, were equipped) or where to go, \
-with places that appear in these logs, and nothing that the game's full view contradicts. A brief that names only \
+with places that appear in these logs, and nothing that the game's full view contradicts. The place must be of \
+something a later segment goes to or keeps away from (a ladder, water, a station, a resource, an enemy, a dead \
+end): where the branch happened to stand is not one. A brief that names only \
 the milestone, with "none" and "nothing" for the rest, is NOT usable: the agent knows the next floor is the goal. \
 Nor is advice that would fit any world (find the ladder, bring a sword and food) with no place, count or event of \
 these logs behind it.
@@ -822,7 +830,7 @@ Then "best": the id of the one proposed brief that should become this world's br
 each brief against the world's brief now, not against the other proposals: when none passes all four, "best" is \
 null, even if one proposal is better than the others.
 
-Answer with JSON only: {{"briefs": [{{"id": "B1", "milestone": true, "blockers": true, "usable": true, "new": true, "why": "..."}}, ...], "best": "B1"}}"""
+Answer with JSON only: {{"briefs": [{{"id": "B1", "milestone": true, "blockers": true, "contradicted": false, "usable": true, "new": true, "why": "..."}}, ...], "best": "B1"}}"""
 
 
 def _fill(prompt: str, **values: str) -> str:
@@ -890,7 +898,9 @@ async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], br
                      gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
                      effort: str | None = None) -> list[dict[str, Any]] | None:
     """The judge's pick among the briefs the branches wrote, `briefs` = [(branch index, text), ...]: per brief
-    {"score": +1 (the pick, which passes its four checks), -1 (BLOCKERS that did not happen), else 0, ...}.
+    {"score": +1 (the pick, which passes its four checks), -1 (it states what the logs or the full view show the
+    opposite of), else 0, ...}. A blocker that is only not found in the logs is 0: the base model's turn counts are
+    off in half of its briefs, and -1 for those made writing a brief worth -0.44 on average (2026-12-15).
     None when the call fails."""
     listed = "\n\n".join(f"B{n}. proposed by branch {LABELS[b]}.\n{t}" for n, (b, t) in enumerate(briefs, 1))
     answer = await _check_call(judge, _fill(BRIEF_PICK, **_check_frame(infos), current=current or "(none yet)", briefs=listed),
@@ -900,10 +910,10 @@ async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], br
     out = []
     for n in range(1, len(briefs) + 1):
         v = next((x for x in (answer.get("briefs") or []) if isinstance(x, dict) and str(x.get("id")) == f"B{n}"), {})
-        passes = all(v.get(k) is True for k in ("milestone", "blockers", "usable", "new"))
+        passes = all(v.get(k) is True for k in ("milestone", "blockers", "usable", "new")) and v.get("contradicted") is not True
         best = str(answer.get("best")) == f"B{n}" and passes
-        out.append({"score": 1 if best else -1 if v.get("blockers") is False else 0,
-                    **{k: v.get(k) for k in ("milestone", "blockers", "usable", "new", "why")}})
+        out.append({"score": 1 if best else -1 if v.get("contradicted") is True else 0,
+                    **{k: v.get(k) for k in ("milestone", "blockers", "contradicted", "usable", "new", "why")}})
     return out
 
 
@@ -1138,6 +1148,7 @@ def apply_trajectory(
                            **({"search_value": info.get("search_value")} if "prospect" in verdict else {}),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            **({"writes": verdict["writes"]} if "writes" in verdict and verdict["branch"] == "A" else {}),
+                           **({"written": verdict["written"]} if "written" in verdict else {}),  # memory_writer = "policy"
                            "at": time.time(), **timing, **(cost or {})})
     return score
 

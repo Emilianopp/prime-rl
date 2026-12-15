@@ -65,11 +65,19 @@ def prep_of(text: str, names: list[str]) -> set[str]:
     return out
 
 
-def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str] | None = None) -> tuple[str | None, str]:
+VIEW_REACH = 5
+"""The game shows 4 rows and 5 columns each way: a place this close to one in a branch's logs was on its screen."""
+
+
+def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str] | None = None,
+                reach: int = 0) -> tuple[str | None, str]:
     """The judge's brief -> (the text kept, "") or (None, why it is refused). Kept: its MILESTONE / BLOCKERS /
     BRING lines, in that order. Refused: no MILESTONE line, over `max_words`, or a coordinate that `seen_text`
     (the places and turn logs of the call's branches, and the brief before) does not hold; with `names`
-    (`plan_brief`: the game's achievement names), a MILESTONE that names none of them."""
+    (`plan_brief`: the game's achievement names), a MILESTONE that names none of them. `reach` (the policy's brief):
+    a place within this many cells of one `seen_text` holds counts as seen. The policy names what was on its screen
+    (a zombie, a cow, water), not only the logged places: 101 of 102 briefs refused for an "unseen" place named one
+    within 5 cells of a logged place (base model, 2026-12-15)."""
     if not isinstance(text, str) or not text.strip():
         return None, "empty"
     found: dict[str, str] = {}
@@ -85,7 +93,8 @@ def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str
     if len(kept.split()) > max_words:
         return None, f"over {max_words} words"
     known = {(int(a), int(b)) for a, b in _PLACE.findall(seen_text or "")}
-    unseen = [f"({a},{b})" for a, b in _PLACE.findall(kept) if (int(a), int(b)) not in known]
+    unseen = [f"({a},{b})" for a, b in _PLACE.findall(kept) if (int(a), int(b)) not in known
+              and not (reach and any(max(abs(int(a) - x), abs(int(b) - y)) <= reach for x, y in known))]
     if unseen:
         return None, f"names a place no branch was given: {', '.join(unseen[:3])}"
     return kept, ""
@@ -156,6 +165,23 @@ def of_this_world(text: str) -> bool:
     none. BRING: a sword and food." fits every world, and the judge paid it as a first brief in 7 of 12 groups
     (2026-12-15)."""
     return bool(_PLACE.search(text or "")) or not _NO_BLOCKER.match(_line(text, "BLOCKERS") or "none")
+
+
+def names_place(text: str) -> bool:
+    """The policy's brief names a place of this world. Without one it is what any world's brief could say, and the
+    judge still paid 3 of 23: "the ladder is not yet seen. BLOCKERS: spent too many turns exploring without finding
+    the ladder; didn't search systematically enough" (base model, 2026-12-15)."""
+    return bool(_PLACE.search(text or ""))
+
+
+_TURNS = re.compile(r"(\d+)\s*\+?\s*turns?\b", re.IGNORECASE)
+
+
+def turns_claimed(text: str) -> int:
+    """The largest number of turns the brief says something took ("stuck for 88 turns"), 0 when it says none. A
+    segment has a known number of turns: the base model claimed 41 to 100+ in 40-turn segments and the judge, told a
+    turn count that is off is no blocker, still paid 5 of them (2026-12-15)."""
+    return max((int(n) for n in _TURNS.findall(text or "")), default=0)
 
 
 def write(briefs: JsonFile, text: str, base_version: int, node: str | None = None) -> bool:

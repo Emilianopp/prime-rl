@@ -88,7 +88,7 @@ def test_a_rule_is_worth_writing_only_with_a_purpose_and_room():
             ("stone>=3 and no near enemy", "stone down 1", None),  # the replay's pointless control: spending alone
             ("on F2 and dark and torches>=1", "torches down 1", None), ("on F2 and dark and torches>=1", "seen up 8", "light"),
             ("on F0 and near tree and wood<4", "wood up 1", "supply"), ("on F2 and near iron and pickaxe>=2", "iron up 1", None),
-            ("no iron and near iron", "iron up 1", "supply"),
+            ("no iron and near iron and pickaxe>=2", "iron up 1", "supply"), ("no iron and near iron", "iron up 1", None),
             ("drink<=2 and near water", "drink up 1", "vital"), ("drink<=7 and near water", "drink up 1", None),
             ("enemy within 1 and sword>=1", "kills up 1", "progress"), ("ladder open and on ladder", "floor up 1", "progress"),
             ("health<=3 and near ladder up", "floor down 1", "vital"), ("near ladder up", "floor down 1", None),

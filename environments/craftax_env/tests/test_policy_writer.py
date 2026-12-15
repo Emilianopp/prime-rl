@@ -31,6 +31,18 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     assert (got["when"], got["done"], got["within"]) == ("drink<=3 and near water", "drink up 2", 4)
     assert rb.read_written("when health<=3 and enemy within 2 | do MOVE away | done no enemy within 2")["done"] == "no enemy within 2"
     assert rb.read_written("drink when thirsty") is None
+    from craftax_env import brief as bf
+    said = "MILESTONE: enter_gnomish_mines: the ladder is at F1 (12,14).\nBLOCKERS: a zombie at F1 (9,8).\nBRING: a sword"
+    assert bf.check_brief(said, "ladder F1 (12,14); I stood at F1 (10,12)")[0] is None  # the judge's brief: logged places only
+    assert bf.check_brief(said, "ladder F1 (12,14); I stood at F1 (10,12)", reach=bf.VIEW_REACH)[0] is not None  # on its screen
+    assert "(9,8)" in bf.check_brief(said, "ladder F1 (12,14); I stood at F1 (30,30)", reach=bf.VIEW_REACH)[1]
+    lazy = "MILESTONE: enter_dungeon: the ladder is not yet seen.\nBLOCKERS: spent too many turns exploring.\nBRING: food"
+    assert bf.of_this_world(lazy) and not bf.names_place(lazy) and bf.names_place(said)
+    assert bf.turns_claimed("stuck for 88 turns, then 100+ turns lost; turn 1041") == 100 and bf.turns_claimed(said) == 0
+    mine = {"when": "on F0 and near stone and stone<1 and wood>=1", "do": "move to the stone and DO to mine it", "done": "stone up 1", "within": 4}
+    assert "pickaxe>=1" in rb.tool_missing(mine) and rb.purpose(mine)[0] is None  # true in one log, false as a rule
+    assert rb.purpose({**mine, "when": "on F0 and near stone and stone<1 and pickaxe>=1"})[0] == "supply"
+    assert "pickaxe>=2" in rb.tool_missing({**mine, "when": "near iron and iron<1 and pickaxe>=1", "done": "iron up 1"})
     for said, read in (("HP<=3 and enemy within 6 on F1", "health<=3 and enemy within 6 and on F1"), ("drink<=2 and near water (F0)", "drink<=2 and near water and on F0"),
                        ("on F0 and near enemy within 1 and sword>=1", "on F0 and enemy within 1 and sword>=1"), ("food<=2 and near plant and no enemy", "food<=2 and near plant and no near enemy")):
         assert rb.parse(said) == rb.parse(read), said  # the policy's own ways to say a floor and an enemy
@@ -212,7 +224,7 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
                                 {"id": "X2", "grounded": True, "evidence": "turn 1", "contradicted": False, "safe": True}]}
         else:
             answer = {"briefs": [{"id": "B1", "milestone": True, "blockers": True, "usable": True, "new": True, "why": "ok"},
-                                 {"id": "B2", "milestone": True, "blockers": False, "usable": True, "new": True, "why": "no troll here"}], "best": "B1"}
+                                 {"id": "B2", "milestone": True, "blockers": False, "contradicted": True, "usable": True, "new": True, "why": "no troll here"}], "best": "B1"}
         return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(answer))), usage=None)
 
     monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", grade)
@@ -234,9 +246,9 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
     food = "when food<=3 and near plant | do Face the ripe plant and DO to eat | done food up 2 | within 4"
     wood = "when wood<1 and near tree | do Face the tree and DO | done wood up 1 | within 3"
     own = [  # A: a rule the judge wavers on + the brief it picks; B: a rule it holds + false blockers; C: none, keep
-        {"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: the ladder.\nBLOCKERS: night came at turn 30.\nBRING: a wood sword and 2 torches."}},
+        {"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: the ladder.\nBLOCKERS: night came at turn 30 near F0 (5,6).\nBRING: a wood sword and 2 torches."}},
         {"rule": rb.written_rule(DRINK.replace("drink<=3", "drink<=4"), book()),
-         "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: by the lake.\nBLOCKERS: a troll killed me.\nBRING: food above 6 and a sword."}},
+         "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: by the lake at F0 (6,6).\nBLOCKERS: a troll killed me.\nBRING: food above 6 and a sword."}},
         {"rule": {"state": "none", "score": 0}, "brief": {"state": "keep", "score": 0}}]
 
     def group(parent, writes, version=0, current=""):
