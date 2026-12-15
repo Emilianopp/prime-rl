@@ -100,6 +100,7 @@ from craftax_env.judge import (
 from craftax_env.trajectory import (
     PROSPECT_NEUTRAL,
     CraftaxLessonWriter,
+    CraftaxMemoryWriter,
     CraftaxTrajectoryJudge,
     apply_trajectory,
     condition_of,
@@ -396,10 +397,19 @@ class CraftaxEnvConfig(vf.EnvConfig):
     one book for every world of the run (``<state_dir>/rule_book``). The game checks every live rule's trigger at
     each observation and shows an active rule on the turn its trigger becomes true, on `rule_show_share` of those
     occasions; it then watches whether the rule's consequence comes within its turns. With the trajectory judge on,
-    the judge may add one rule per sibling-group call and sees which rules fired in each branch."""
+    the judge sees which rules fired in each branch, and a second call after the grades (the memory writer,
+    `judge_write_share`) may add one rule."""
     rule_show_share: float = Field(0.5, ge=0.0, le=1.0)
     """rule_book: the chance an active rule is shown on an occasion its trigger fires. The hidden occasions are
     what a rule is kept or dropped by, and where the policy is paid for acting with no rule shown."""
+    rule_form: Literal["rule", "advice", "outcome"] = "rule"
+    """rule_book: how the active rules reach the policy. "rule": the line shown on the turn the trigger becomes
+    true (the default). The other two are the replay test's comparison arms: nothing is shown at the trigger and
+    the system prompt lists every active rule once, "advice" as `When <when>: <do>`, "outcome" as its `why` line
+    (what earlier branches showed, with no instruction). The triggers are tracked the same in all three."""
+    rule_book_frozen: bool = False
+    """rule_book: read the book and never write to it: no counts, no status change (a replay test or an evaluation
+    that must show the same rules from its first segment to its last)."""
     rule_weight: float = Field(0.0, ge=0.0)
     """rule_book: weight of the `rules` reward, the share of the segment's closed occasions of active and learned
     rules whose consequence came, shown or not. No term for a segment in which none closed."""
@@ -409,6 +419,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     judge's sibling-group call may replace it. Needs trajectory_weight > 0."""
     world_brief_words: int = Field(120, ge=20)
     """world_brief: a longer brief is refused."""
+    judge_write_share: float = Field(0.25, ge=0.0, le=1.0)
+    """rule_book / world_brief: the share of graded sibling groups that get the memory writer's call (a second judge
+    call that proposes a rule and the world's brief; `trajectory.CraftaxMemoryWriter`). A group whose world has no
+    brief yet always gets it."""
+    judge_write_effort: str = "high"
+    """The Codex backend's reasoning effort for the writer's call (the grading keeps CODEX_JUDGE_EFFORT); "" for
+    the same effort."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -967,7 +984,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
                                      search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
-                                     writes=self._judge_writes if cfg.rule_book or cfg.world_brief else None)
+                                     writer=CraftaxMemoryWriter(cfg.judge) if cfg.rule_book or cfg.world_brief else None,
+                                     write_wanted=self._write_wanted, writes=self._judge_writes,
+                                     writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None)
 
     def _rule_book(self) -> rulebook.JsonFile:
         book = self.__dict__.get("_rule_book_obj")
@@ -975,8 +994,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             book = self.__dict__["_rule_book_obj"] = rulebook.open_book(self.config.state_dir)
         return book
 
+    def _write_wanted(self, infos: list[dict[str, Any]]) -> bool:
+        """Whether this graded group gets the memory writer's call: always while its world has no brief, else
+        `judge_write_share` of the groups (drawn from the node id: every branch of the group agrees)."""
+        cfg, shared = self.config, infos[0]["trajectory"]
+        if cfg.world_brief and "brief" in shared and not shared["brief"]["text"]:
+            return True
+        return random.Random(f"write:{infos[0].get('node_id')}").random() < cfg.judge_write_share
+
     def _judge_writes(self, infos: list[dict[str, Any]], proposed: dict[str, Any]) -> dict[str, Any]:
-        """What the leader of a sibling-group call does with the judge's rule and brief: check, then store. Returns
+        """What the leader of a sibling-group call does with the writer's rule and brief: check, then store. Returns
         what happened to each (the verdict's ``writes``); a refusal carries its reason."""
         cfg, out = self.config, {}
         shared = infos[0]["trajectory"]
@@ -1363,8 +1390,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         rule_tracker, rules_start, rule_lines = None, [], 0
         if segmented and cfg.rule_book:
             rules_start = rulebook.live(await asyncio.to_thread(self._rule_book().read))
-            rule_tracker = rulebook.Tracker(rules_start, cfg.rule_show_share, random.Random())
-            task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{rulebook.SYSTEM_NOTE}")
+            cued = cfg.rule_form == "rule"
+            rule_tracker = rulebook.Tracker(rules_start, cfg.rule_show_share if cued else 0.0, random.Random())
+            note = (rulebook.SYSTEM_NOTE if cfg.rule_show_share > 0 else "") if cued else rulebook.static_block(rules_start, cfg.rule_form)
+            if note:
+                task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{note}")
         # world_brief: this world's long-term goal, the same text for every branch of its tree
         brief_start = None
         if segmented and cfg.world_brief:
@@ -1804,7 +1834,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     end = "terminated_at_summary"
         trace = interaction.trace
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
-        if rules_done is not None and rules_done["tally"]:  # this segment's counts, and any rule they settle
+        if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle
             await asyncio.to_thread(self._rule_book().update,
                                     lambda doc: (None, rulebook.record(doc, rules_done["tally"], rulebook.Limits())))
         notes_masked = {"turn": 0, "mid": 0, "tokens": 0}
@@ -2061,6 +2091,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 **({"memory": {"tokens": {k: memory_tokens(v) for k, v in memory.entries.items()}, "ops": dict(memory.stats),
                                "entries": dict(memory.entries), "check": memory_checked.log()}} if memory is not None else {}),
                 **({"rules": rules.lines()} if rules is not None else {}),
+                **({"rule_book": rules_done} if rules_done is not None else {}),  # tally, occasions (shown / done), score
                 "task": "craftax",
             }
             if segmented:

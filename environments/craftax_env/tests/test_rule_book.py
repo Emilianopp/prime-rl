@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 
 from craftax_env import brief, glyph, rulebook as rb
-from craftax_env.trajectory import CraftaxTrajectoryJudge, judge_trajectory_group
+from crafter_env import codex_cli
+from craftax_env.trajectory import CraftaxMemoryWriter, CraftaxTrajectoryJudge, judge_trajectory_group
 from crafter_env.capi import CrafterJudgeConfig
 from crafter_env.judge import GroupRendezvous
 
@@ -170,6 +171,31 @@ def test_a_segment_shows_a_rule_and_pays_its_consequence(tmp_path):
         make(tmp_path / "bad", segment_turns=4, rule_weight=1.0)
 
 
+def test_the_static_forms_list_the_active_rules_once_and_show_nothing_at_the_trigger(tmp_path):
+    def played(**knobs):
+        task, env = make(tmp_path / "-".join(map(str, knobs.values())), segment_turns=3, code_facts=True, notes_judge="code",
+                         **{"rule_book": True, "rule_show_share": 1.0, **knobs})
+        rule, _ = rb.check_rule({"when": "wood<=5", "do": "DO facing a tree.", "done": "wood up 1", "why": "A cut wood and built a table."})
+        env._rule_book().update(lambda doc: (rb.propose(doc, rule, rb.Limits()), []))
+        env._rule_book().update(lambda doc: (doc["rules"][0].update(status="active"), []))
+        player = SegmentPlayer()
+        out = asyncio.run(env.play_segment(task, player))
+        return env, player, out
+
+    env, player, out = played(rule_form="advice", rule_book_frozen=True)
+    assert "ADVICE" in player.systems[0] and "- When wood<=5: DO facing a tree." in player.systems[0] and "[Rule" not in player.systems[0]
+    assert out["rules"]["shown"] == 0 and out["rules"]["tally"]["R1"]["fired"] == 1 and out["trace"].metrics["rule_lines"] == 0.0
+    assert env._rule_book().read()["rules"][0]["stats"]["fired"] == 0  # frozen: the book keeps its counts
+    env, player, out = played(rule_form="outcome")
+    assert "WHAT EARLIER GAMES SHOWED\n" in player.systems[0] and "- A cut wood and built a table." in player.systems[0]
+    assert "DO facing a tree" not in player.systems[0] and env._rule_book().read()["rules"][0]["stats"]["fired"] == 1
+    env, player, out = played(rule_show_share=0.0)
+    assert "RULES" not in player.systems[0] and "ADVICE" not in player.systems[0] and out["rules"]["shown"] == 0
+    env, player, out = played()
+    assert "RULES\n" in player.systems[0] and out["trace"].metrics["rule_lines"] == 1.0  # the occasion is still open at the end
+    assert rb.check_rule({"when": "health<=3", "do": "MOVE away from the enemy.", "done": "no near enemy"})[0] is not None
+
+
 def test_the_brief_keeps_three_lines_and_only_given_places():
     seen = "ladder down F1 (12,30)\nt4 F1 (10,28) HP7 | MOVE_UP"
     text, why = brief.check_brief("Sure.\nMILESTONE: reach F2 by the ladder at F1 (12,30).\nBRING: 2 torches, energy 6+\n"
@@ -190,10 +216,17 @@ def test_the_judge_writes_a_rule_and_the_brief_once_per_group(tmp_path, monkeypa
     async def complete(self, messages, *, trace=None, schema=None, parse=None, **sampling):
         asked.append(messages)
         grades = [{"branch": label, "worked_on": "wood", "advance": i, "choice": 3, "waste": 2} for i, label in enumerate("ABC")]
-        text = "```json\n" + json.dumps({"verdicts": grades, **reply}) + "\n```"
-        return SimpleNamespace(parsed=parse(SimpleNamespace(text=text)), usage=None)
+        text = "```json\n" + json.dumps({"verdicts": grades}) + "\n```"
+        # Codex's fault of 2026-12-14: the key of worked_on dropped from the second branch on
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=text.replace('"B", "worked_on": "wood"', '"B", "wood"'))), usage=None)
 
+    async def write(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        wrote.append((messages, codex_cli.EFFORT.get()))
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text="Here it is: " + json.dumps(reply))), usage=None)
+
+    wrote = []
     monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", complete)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", write)
 
     class Trace:
         def __init__(self, info):
@@ -217,20 +250,27 @@ def test_the_judge_writes_a_rule_and_the_brief_once_per_group(tmp_path, monkeypa
 
     async def judge(traces):
         await asyncio.gather(*(judge_trajectory_group(rendezvous, CraftaxTrajectoryJudge(CrafterJudgeConfig(model="stub")), t, weight=1.0,
-                                                      gate=None, episode_log=None, writes=env._judge_writes) for t in traces))
+                                                      gate=None, episode_log=None, writer=CraftaxMemoryWriter(CrafterJudgeConfig(model="stub")),
+                                                      write_wanted=env._write_wanted, writes=env._judge_writes, writer_effort="high")
+                               for t in traces))
         return traces
 
     first = asyncio.run(judge(group("a", 0)))
     prompt = asked[0]
     assert len(asked) == 1 and "== The rule book" in prompt and "-- rules that fired in this branch --" in prompt
-    assert "(none yet: write the first one)" in prompt and "dark = the percent" in prompt
-    assert '"rule": {"floor": 2' in prompt and '"brief": "MILESTONE' in prompt and "{" not in prompt.split("Answer with JSON only")[0]
+    assert '"rule"' not in prompt and '"brief"' not in prompt and "dark = the percent" not in prompt  # the grading call writes nothing
+    (ask, effort), = wrote  # one second call for the group, by its leader, at the writer's effort
+    assert effort == "high" and codex_cli.EFFORT.get() is None
+    assert "You do not grade" in ask and "write the first one (null is not an answer here)" in ask and "dark = the percent" in ask
+    assert "advance 1, choice 3, waste 2 (wood)" in ask and "-- rules that fired in this branch --" in ask
+    assert 'JSON only: {"rule": {"floor": 2' in ask and '"brief": "MILESTONE' in ask and "{" not in ask.split("Answer with JSON only")[0]
     book = env._rule_book().read()
     assert [(r["id"], r["status"], r["source"]["seed"]) for r in book["rules"]] == [("R1", "trial", 42)]
     assert brief.open_briefs(env.config.state_dir, 42).read()["text"].startswith("MILESTONE: open the ladder at F2 (5,6)")
     writes = first[0].info["craftax"]["trajectory_judge"]["writes"]
     assert writes["rule"]["id"] == "R1" and writes["brief"]["written"] and all("trajectory" in t.rewards for t in first)
     assert first[2].metrics["judge_rule_entered"] == 1.0 and first[2].metrics["judge_brief_written"] == 1.0
+    assert first[1].metrics["judge_write_called"] == 1.0 and first[1].info["craftax"]["trajectory_judge"]["worked_on"] == "wood"
 
     reply["brief"] = "MILESTONE: the ladder at F2 (40,41)."  # a place no branch was given; the same rule again
     second = asyncio.run(judge(group("b", 1)))
@@ -242,6 +282,17 @@ def test_the_judge_writes_a_rule_and_the_brief_once_per_group(tmp_path, monkeypa
     writes = stale[0].info["craftax"]["trajectory_judge"]["writes"]
     assert "rule" not in writes and not writes["brief"]["written"] and "newer brief" in writes["brief"]["refused"]
     assert brief.open_briefs(env.config.state_dir, 42).read()["version"] == 1
+
+    # a world that has its brief: the writer is called for `judge_write_share` of the groups only
+    told = {"trajectory": {"brief": {"text": "MILESTONE: x", "version": 1}}}
+    picked = [env._write_wanted([{**told, "node_id": f"n{i}"}]) for i in range(400)]
+    assert 60 < sum(picked) < 140 and picked == [env._write_wanted([{**told, "node_id": f"n{i}"}]) for i in range(400)]
+    assert env._write_wanted([{"node_id": "n0", "trajectory": {"brief": {"text": "", "version": 0}}}])
+    unseen = CraftaxMemoryWriter(CrafterJudgeConfig(model="stub")).build_messages(
+        infos=[{**t.info["craftax"], "trajectory": {**t.info["craftax"]["trajectory"],
+                                                    "depth": "F2; down-ladder closed, 0/8 kills, at F2 (31,12) (not seen by the agent yet)"}}
+               for t in group("d", 1)], verdicts=[{"advance": 0}] * 3)
+    assert "(31,12)" not in unseen and "its place not seen by the agent yet" in unseen
 
     shown_task, shown_env = make(tmp_path, segment_turns=3, code_facts=True, notes_judge="code", judge=CrafterJudgeConfig(model="stub"),
                                  judge_mode="group", trajectory_weight=0.5, world_brief=True)

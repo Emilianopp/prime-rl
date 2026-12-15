@@ -217,7 +217,7 @@ class Limits:
     learned_lift: float = 0.05
     learned_rate: float = 0.6
     do_chars: int = 200
-    why_chars: int = 160
+    why_chars: int = 240
     max_within: int = 16
 
 
@@ -241,7 +241,7 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
     do = re.sub(r"\s+", " ", str(fields.get("do") or "")).strip()
     if not do or len(do) > limits.do_chars:
         return None, f"'do' is empty or over {limits.do_chars} characters"
-    if not any(re.search(rf"\b{re.escape(a)}\b", do) for a in glyph.ACTION_NAMES):
+    if not any(re.search(rf"\b{re.escape(a)}\b", do) for a in (*glyph.ACTION_NAMES, "MOVE")):  # MOVE: any of the four
         return None, "'do' names no action of the game"
     floor = fields.get("floor")
     floor = int(floor) if isinstance(floor, (int, float)) or (isinstance(floor, str) and floor.strip().isdigit()) else None
@@ -281,6 +281,27 @@ and the game checked its condition on that turn. It names what to do and how you
 are yours to work out. Follow it unless what you see now makes it wrong. The same situations come up when no \
 rule is shown: act on them then too."""
 """The system prompt's paragraph when the rule book is on."""
+
+
+STATIC_HEAD = {
+    "advice": "ADVICE\nA reviewer wrote these lines from how many earlier games went. Each names a situation and what to do "
+              "in it; the steps are yours to work out. Follow a line when its situation comes up, unless what you see "
+              "then makes it wrong.",
+    "outcome": "WHAT EARLIER GAMES SHOWED\nA reviewer wrote these lines from how many earlier games went.",
+}
+
+
+def static_block(rules: list[dict[str, Any]], form: str) -> str:
+    """The active rules as one system-prompt block (`env.rule_form` "advice" / "outcome": the replay test's arms
+    against the triggered line); "" with no active rule."""
+    shown = [r for r in rules if r["status"] in PAID]
+    if not shown:
+        return ""
+    if form == "advice":
+        lines = [f"- When {r['when']}: {r['do']}" for r in shown]
+    else:
+        lines = [f"- {r['why']}" for r in shown if r.get("why")]
+    return "\n".join([STATIC_HEAD[form], *lines]) if lines else ""
 
 
 # --- the book ---------------------------------------------------------------------------------

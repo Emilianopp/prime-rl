@@ -84,13 +84,28 @@ Shown against hidden occasions of the same rule is the keep-or-drop evidence. No
 
 ## The judge
 
-Rules and the brief are written in the trajectory judge's sibling-group call (no extra call). The prompt gains the
-book's rules for the start floor with their counts, the rules that fired in each branch, the brief the branches
-read, and the two writing rubrics; the JSON gains `"rule"` and `"brief"`, either may be null. The leader of the call
-checks and stores them (`CraftaxEnv._judge_writes`); the verdict carries what happened (`writes`). A shown rule a
-branch ignored with no reason in its log counts against its `choice` grade.
+Two calls. The trajectory judge's sibling-group call grades as before; its prompt gains only the book's rules for
+the start floor with their counts, the rules that fired in each branch, and the brief the branches read. A shown
+rule a branch ignored with no reason in its log counts against its `choice` grade.
 
-A brief is replaced only if nobody wrote one since the judge read it (version check).
+Rules and the brief come from a second call, the memory writer (`trajectory.CraftaxMemoryWriter`), made by the
+leader of a graded group. It reads what the judge read, the grades, the book and the brief, and answers
+`{"rule": ... or null, "brief": ... or null}`. It is not told where a ladder the agent has not seen is. The leader
+checks and stores both (`CraftaxEnv._judge_writes`); the verdict carries what happened (`writes`).
+
+Why two calls (Codex gpt-6-luna on 67 rebuilt nmguide groups, 2026-12-14, `jobs/judgemem-1214/replay`): one call
+that graded and wrote proposed no rule in 67 groups and a brief in 14 of 43, half of them with the place of an
+unseen ladder. The writer alone, on 16 of the groups, gave a rule that passed the check in 15 (11 at medium
+effort) and a valid brief in 16. A rule is entered on weaker evidence than the first rubric asked (a contrast
+between branches, or a miss all of them share): the shown / hidden counts are what keeps or drops it.
+
+Not every group gets the writer: a group whose world has no brief yet always does, the others with chance
+`judge_write_share` (drawn from the node id). The writer runs at `judge_write_effort` on the Codex backend.
+
+A brief is replaced only if nobody wrote one since the writer read it (version check).
+
+The judge's parser puts back a `worked_on` key that Codex drops (`"branch":"B","mined stone ...","advance":0`):
+a quarter of its grading answers at medium effort failed to parse without that.
 
 ## Knobs (`env.*`)
 
@@ -101,11 +116,16 @@ A brief is replaced only if nobody wrote one since the judge read it (version ch
 | `rule_weight` | 0 | weight of the `rules` reward: share of closed occasions of active and learned rules whose consequence came |
 | `world_brief` | false | the brief in the system prompt; the judge may replace it |
 | `world_brief_words` | 120 | a longer brief is refused |
+| `judge_write_share` | 0.25 | share of graded groups that get the writer's call (always, while the world has no brief) |
+| `judge_write_effort` | high | Codex reasoning effort of the writer's call |
+| `rule_form` | rule | `advice` / `outcome`: the replay test's arms: the active rules listed once in the system prompt (as `When ...: do`, or as their `why` lines), nothing shown at the trigger |
+| `rule_book_frozen` | false | read the book, never write counts or statuses (replay tests, evaluation) |
 
 Files: `<state_dir>/rule_book/book.json` (+ `.log.jsonl`: entries and status changes) and
 `<state_dir>/world_brief/<seed>.json` (+ `.log.jsonl`). Metrics: `rules_live`, `rules_fired`, `rules_shown`,
 `rules_closed`, `rules_score`, `rule_lines`, `world_brief_version`, `judge_rule_proposed`, `judge_rule_entered`,
-`judge_brief_proposed`, `judge_brief_written`. The episode row has `rules` (every occasion).
+`judge_brief_proposed`, `judge_brief_written`, `judge_write_called`. The episode log row has `rule_book` (the tally and
+every occasion: rule, turn, shown, done).
 
 With `advantage_mode = "per_term"` give `rules` a std floor (`term_std_floor`), as for progress.
 
@@ -116,6 +136,8 @@ With `advantage_mode = "per_term"` give `rules` a std floor (`term_std_floor`), 
 - The judge writes only in the RL pipeline's group call, not in the in-env beam.
 - A rule's counts are never aged, though the policy changes under them.
 - A resumed run must carry `rule_book/` and `world_brief/` with its state dir.
-- No run yet: the writing rubrics have not met a real judge, and the job scripts do not set the knobs.
+- The writer's budget: at `judge_write_share` 0.25 it adds a quarter to the judge's calls (Codex's weekly limit
+  is what binds a run).
+- The condition language has no distance to the ladder (`near ladder` was refused twice in the first 16 rules).
 
 Tests: `environments/craftax_env/tests/test_rule_book.py`.

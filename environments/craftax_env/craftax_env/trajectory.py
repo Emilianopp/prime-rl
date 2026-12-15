@@ -139,9 +139,9 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}{brief_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}
 
-Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]{writes_json}}, \
+Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]}, \
 one verdict per branch."""
 
 TRAJECTORY_BRANCH_BLOCK = """\
@@ -418,40 +418,93 @@ RULE_RULES = """
 
 The lines "rules that fired" say which rules the game showed each branch. In choice, a shown rule the branch \
 ignored, with nothing in its log that made the rule wrong, counts as a wrong choice for those turns; following a \
-rule that did not fit the state earns nothing by itself.
-
-After the grades you may add ONE rule to the rule book, or none. Every world shares the book, so a rule must be \
-true of the game and not of this map: it names no place and no coordinate. A rule compiles what these branches \
-show into something the agent can act on without working it out again:
-- floor: the floor it is about (a number), or null for any floor.
-- when: the situation, as a condition the game can check (the language is below). Make it narrow: it should become \
-true a few times in a segment at most, at the moment the behaviour is needed.
-- do: what to do then, in one sentence that names the game's action or actions (PLACE_TORCH, SLEEP, DESCEND, ...). \
-The goal, not every step.
-- done: how the game can tell it worked, as a condition; it may use changes since the rule fired.
-- within: the turns it should take (1-16).
-- why: one line: which branches did it and how they ended, against those that did not.
-Write a rule only when the branches show the contrast: in the same situation, the branches that did it ended \
-better than those that did not. Do not repeat a rule of the book, and do not restate the game guide in general \
-words: a rule is worth adding when it says exactly when. If nothing here supports a rule, give null.
-""" + CONDITION_HELP
+rule that did not fit the state earns nothing by itself."""
 BRIEF_START = """
 
 == The world brief every branch read: the long-term goal of this world, written after an earlier call ==
 {brief}"""
-BRIEF_RULES = """
 
-Then the world brief. Every later try in THIS world (this map) reads it, so unlike a rule it may name places, \
-written exactly as the logs write them (F1 (12,30)), and only places a branch here was given or walked. Give \
-"brief": null to keep the one above, or a new one that replaces it: at most 120 words, three lines:
-MILESTONE: the next thing this world's tries should reach (the next floor, or what must be done before it), and \
+# --- the memory writer: a second call after the grades (env.rule_book / env.world_brief) -----------------------
+# One call that grades and writes proposed no rule in 67 sibling groups (Codex, 2026-12-14); the same evidence in
+# a call that only writes gave a checkable rule in 15 of 16 (jobs/judgemem-1214/replay/proto.py).
+MEMORY_PROMPT = """\
+You are reviewing how {n} branches of one Craftax game played one segment. A language-model agent plays the game \
+in segments. All branches below started from the same saved world, with the same plan and the same known places \
+in their context, and each then played its own segment. Another reviewer has graded them (the grades are under \
+each branch). You do not grade: you write what later segments should carry from these {n} branches: {asks}.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== The plan every branch was given (the agent wrote it at the end of the previous segment) ==
+PLAN:
+{plan}
+SURVIVAL:
+{survival}
+
+== Places the game gave every branch ==
+{places}
+{depth_start}{table_start}{guide_start}
+
+{branches}
+{rule_write}{brief_write}
+
+Answer with JSON only: {{answer}}"""
+MEMORY_GRADES = """
+-- the other reviewer's grades (0-3 each) --
+{grades}"""
+RULE_WRITE = """
+
+RULE. The rule book is shared by every world, so a rule must be true of the game and not of this map: it names no \
+place and no coordinate. The game shows a rule to the agent on the turn its trigger becomes true, in one line, and \
+the agent then works out the steps itself. A rule is a hypothesis the game tests: it shows the rule on a share of \
+the occasions, hides it on the rest, and keeps the rule only if its consequence comes more often when shown. So \
+propose one whenever these branches point at one:
+- a contrast: in the same situation some branches did something and ended better than those that did not; or
+- a shared miss: the branches were in a situation where the game guide or the game's own numbers say what to do \
+(torches held in the dark and none placed, drink low beside water, standing next to an open ladder, a tool the \
+inventory could already make) and none or few of them did it.
+Give "rule": null only when the branches show neither, or the book below already has the rule (the same \
+situation and behaviour in other words is the same rule).
+- floor: the floor it is about (a number), or null for any floor.
+- when: the situation, as a condition the game can check (the language is below). Make it narrow: it should become \
+true a few times in a segment at most, at the moment the behaviour is needed.
+- do: what to do then, in one sentence that names the game's action or actions (PLACE_TORCH, SLEEP, DESCEND, ...). \
+The goal, not every step, and something to do, not something to avoid.
+- done: how the game can tell it worked, as a condition; it may use changes since the rule fired.
+- within: the turns it should take (1-16).
+- why: one sentence of at most 35 words of what these branches showed: who did it and how they ended, or that \
+none did and what it cost. It names no place.
+
+== The rule book so far: this floor's rules, with what the game counted ==
+{rules}
+""" + CONDITION_HELP
+BRIEF_WRITE = """
+
+WORLD BRIEF. Every later segment in THIS world (this map) reads it at its start and plans toward it. Unlike a rule \
+it may name places, written exactly as the logs write them (F1 (12,30)), and only places a branch here stood on or \
+was told by the game: a ladder the agent has not seen has no place to give. At most {words} words, three lines:
+MILESTONE: the next thing this world's segments should reach (the next floor, or what must be done before it), and \
 where, if a branch knows.
 BLOCKERS: what stopped or killed these branches on the way to it, as facts of what happened.
 BRING: what to hold or restore before going for it (tools, torches, vitals), from how the branches that got \
 furthest were equipped.
-Replace it only when these branches show something the brief lacks, or contradict it."""
-RULE_JSON = ', "rule": {"floor": 2, "when": "...", "do": "...", "done": "...", "within": 6, "why": "..."} or null'
-BRIEF_JSON = ', "brief": "MILESTONE: ...\\nBLOCKERS: ...\\nBRING: ..." or null'
+
+== The world brief every branch read ==
+{brief}
+{ask}"""
+BRIEF_FIRST = "There is no brief yet: write the first one (null is not an answer here)."
+BRIEF_NEXT = ('Give "brief": null to keep it, or a new one that replaces it. Replace it only when these branches show '
+              "something the brief lacks, or contradict it.")
+RULE_JSON = '"rule": {"floor": 2, "when": "...", "do": "...", "done": "...", "within": 6, "why": "..."} or null'
+BRIEF_JSON = '"brief": "MILESTONE: ...\\nBLOCKERS: ...\\nBRING: ..." or null'
+_UNSEEN_PLACE = re.compile(r",? at F\d+ \(\d+,\d+\) \(not seen by the agent yet\)")
+"""The judge is told where an unseen ladder is; the writer is not (it writes what the agent will read)."""
+_BARE_WORK = re.compile(r'("branch"\s*:\s*"[A-Za-z]"\s*,\s*)("(?:[^"\\]|\\.)*"\s*,)')
+"""An answer that dropped the key of worked_on ("branch":"B","mined stone ...","advance":0): seen in a quarter of
+Codex's answers at medium effort (2026-12-14). The key is put back before the JSON is read."""
 
 
 class BranchTrajectoryVerdict(BaseModel):
@@ -467,8 +520,6 @@ class BranchTrajectoryVerdict(BaseModel):
 
 class GroupTrajectoryVerdict(BaseModel):
     verdicts: list[BranchTrajectoryVerdict]
-    rule: Any = None  # env.rule_book: the judge's proposal, checked by rulebook.check_rule (a bad one never fails the grades)
-    brief: Any = None  # env.world_brief: the replacement brief, checked by brief.check_brief
 
 
 def turn_log_text(rows: list[tuple[int, str, int, str]]) -> str:
@@ -539,23 +590,8 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
     prompt = TRAJECTORY_PROMPT
 
     def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
-        blocks = []
-        light = _light_shown(infos)
         grades = judge_grades(infos)
         guided = "guide" in grades
-        for label, info in zip(LABELS, infos):
-            t = info["trajectory"]
-            events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
-            blocks.append(TRAJECTORY_BRANCH_BLOCK.format(
-                label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
-                events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
-                steps=info.get("turns_lost_of") or "?",
-                lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
-                status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
-                record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t),
-                guide_end=GUIDE_END.format(check=t["guide_check"]) if guided and t.get("guide_check") else "",
-                rules_end=RULES_END.format(fired=t.get("rules_fired") or "(no rule fired)") if "rules" in infos[0]["trajectory"] else ""))
         shared = infos[0]["trajectory"]
         depth, table = shared.get("depth"), shared.get("table")
         ruled, briefed = "rules" in shared, "brief" in shared
@@ -567,17 +603,81 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             depth_rules=(DEPTH_RULES_GUIDE if guided else DEPTH_RULES) if depth else "",
             guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
             guide_rules=(GUIDE_RULES_STRICT if shared.get("guide_strict") else GUIDE_RULES) if guided else "",
-            condition_rules=CONDITION_RULES if shared.get("condition") else "", light_rules=LIGHT_RULES if light else "",
+            condition_rules=CONDITION_RULES if shared.get("condition") else "",
+            light_rules=LIGHT_RULES if _light_shown(infos) else "",
             table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
             rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "", rule_rules=RULE_RULES if ruled else "",
-            brief_start=BRIEF_START.format(brief=shared["brief"]["text"] or "(none yet: write the first one)") if briefed else "",
-            brief_rules=BRIEF_RULES if briefed else "",
-            writes_json=(RULE_JSON if ruled else "") + (BRIEF_JSON if briefed else ""),
-            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(blocks))
+            brief_start=BRIEF_START.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
+            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(_branch_blocks(infos)))
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
         found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
-        return GroupTrajectoryVerdict.model_validate_json(found.group(0) if found else response.text)
+        text = _BARE_WORK.sub(r'\1"worked_on":\2', found.group(0) if found else response.text)
+        return GroupTrajectoryVerdict.model_validate_json(text)
+
+
+def _branch_blocks(infos: list[dict[str, Any]]) -> list[str]:
+    """What each branch did, as the trajectory judge and the memory writer read it."""
+    light, guided, ruled = _light_shown(infos), "guide" in judge_grades(infos), "rules" in infos[0]["trajectory"]
+    blocks = []
+    for label, info in zip(LABELS, infos):
+        t = info["trajectory"]
+        events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
+        blocks.append(TRAJECTORY_BRANCH_BLOCK.format(
+            label=label, turns=info.get("turns", "?"), turn_log=t["turn_log"] or "(no turn was played)",
+            events="\n".join(events) or "(none)", lost=info.get("turns_lost_total", 0),
+            steps=info.get("turns_lost_of") or "?",
+            lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
+            status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
+            record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
+            condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t),
+            guide_end=GUIDE_END.format(check=t["guide_check"]) if guided and t.get("guide_check") else "",
+            rules_end=RULES_END.format(fired=t.get("rules_fired") or "(no rule fired)") if ruled else ""))
+    return blocks
+
+
+class MemoryWrites(BaseModel):
+    """The memory writer's answer; both parts are checked by the game before anything is stored."""
+
+    rule: Any = None
+    brief: Any = None
+
+
+class CraftaxMemoryWriter(_CrafterJudge[MemoryWrites]):
+    """Not a grader: after the grades of a sibling group, one call that may add a rule to the rule book
+    (`env.rule_book`) and rewrite the world's brief (`env.world_brief`). It reads what the trajectory judge read,
+    less the place of a ladder the agent has not seen, and the grades."""
+
+    prompt = MEMORY_PROMPT
+
+    def build_messages(self, *, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], words: int = 120,
+                       **_: Any) -> str:
+        grades = judge_grades(infos)
+        guided = "guide" in grades
+        shared = infos[0]["trajectory"]
+        depth, table = shared.get("depth"), shared.get("table")
+        ruled, briefed = "rules" in shared, "brief" in shared
+        blocks = [block + MEMORY_GRADES.format(grades=", ".join(f"{g} {v.get(g)}" for g in grades if v.get(g) is not None)
+                                               + f" ({v.get('worked_on') or ''})")
+                  for block, v in zip(_branch_blocks(infos), verdicts)]
+        text = super().build_messages(
+            n=len(infos), asks=" and ".join(["at most one RULE for the rule book"] * ruled + ["the WORLD BRIEF"] * briefed),
+            guide=CF_GUIDE_TOLD + FULL_GUIDE_TOLD if guided else CF_GUIDE + (FULL_GUIDE if table else ""),
+            record_before=infos[0].get("record_before") or "(not recorded)",
+            plan=shared["plan"], survival=shared["survival"], places=shared["places"],
+            depth_start=DEPTH_START.format(depth=depth) if depth else "",
+            table_start=TABLE_START.format(table=table) if table else "",
+            guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
+            branches="\n\n".join(blocks),
+            rule_write=RULE_WRITE.format(rules=shared["rules"]) if ruled else "",
+            brief_write=BRIEF_WRITE.format(words=words, brief=shared["brief"]["text"] or "(none yet)",
+                                           ask=BRIEF_NEXT if shared["brief"]["text"] else BRIEF_FIRST) if briefed else "",
+            answer=", ".join([RULE_JSON] * ruled + [BRIEF_JSON] * briefed))
+        return _UNSEEN_PLACE.sub(", its place not seen by the agent yet", text)
+
+    def parse(self, response: Any) -> MemoryWrites:
+        found = re.search(r"\{.*\}", response.text, re.S)
+        return MemoryWrites.model_validate_json(found.group(0) if found else response.text)
 
 
 class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
@@ -628,6 +728,31 @@ async def write_lesson(writer: CraftaxLessonWriter, infos: list[dict[str, Any]],
     return (response.parsed or "")[:max_chars] or None
 
 
+async def write_memory(writer: CraftaxMemoryWriter, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], *,
+                       gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
+                       words: int = 120, effort: str | None = None) -> dict[str, Any] | None:
+    """What the writer proposes from a graded sibling group ({"rule": ..., "brief": ...}, either absent or None);
+    None when the call fails (the branches keep their grades). `effort`: the Codex backend's reasoning effort for
+    this call."""
+    from crafter_env import codex_cli
+
+    token = codex_cli.EFFORT.set(effort) if effort else None
+    try:
+        async with gate or _null():
+            response = await writer.complete(writer.build_messages(infos=infos, verdicts=verdicts, words=words),
+                                             parse=writer.parse)
+    except Exception as exc:  # the grades are in: never lose them to this call
+        logger.warning("memory writer call failed (%s)", exc)
+        return None
+    finally:
+        if token is not None:
+            codex_cli.EFFORT.reset(token)
+    if costs is not None:
+        costs.append(usage_cost(getattr(response, "usage", None), writer.config.model, price,
+                                backend=getattr(writer.config, "backend", "openai")))
+    return {k: v for k in ("rule", "brief") if (v := getattr(response.parsed, k, None)) is not None}
+
+
 async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict[str, Any]], *,
                                  gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None,
                                  costs: list | None) -> list[dict[str, Any]]:
@@ -651,9 +776,6 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
             raise RuntimeError(f"trajectory verdict for branch {label} lacks {[g for g, x in got.items() if x is None]}")
         out.append({"score": trajectory_score([got[g] for g in reward_grades(got)]), **got, "worked_on": v.worked_on,
                     "branch": label, "failed": False, "judge_backend": used, "judge_fallback": fell_back})
-    proposed = {k: v for k in ("rule", "brief") if (v := getattr(response.parsed, k, None)) is not None}
-    if proposed:  # the leader hands them to `writes` (judge_trajectory_group); never stored as they came
-        out[0]["_proposed"] = proposed
     return out
 
 
@@ -723,11 +845,17 @@ async def judge_trajectory_group(
     condition_weight: float = 0.0,
     search_weight: float = 0.0,
     choice_weight: float = 1.0,
+    writer: CraftaxMemoryWriter | None = None,
+    write_wanted: Callable[[list[dict[str, Any]]], bool] | None = None,
     writes: Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
+    writer_words: int = 120,
+    writer_effort: str | None = None,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
-    an archived saved game (not of a new world) also get the lesson written from them, the same for all."""
+    an archived saved game (not of a new world) also get the lesson written from them, the same for all. With
+    `writer`, the groups `write_wanted` picks get a second call that proposes a rule and the world's brief; `writes`
+    checks and stores them."""
     info = trace.info.get("craftax") or {}
     key, member = str(info.get("group_key") or info.get("parent")), str(info.get("node_id"))
 
@@ -738,15 +866,16 @@ async def judge_trajectory_group(
             text = await write_lesson(lesson, infos, gate=gate, price=price, costs=costs, max_chars=lesson_max_chars)
             if text:
                 out = [{**verdict, "lesson": text} for verdict in out]
-        if out is not None:
-            proposed = out[0].pop("_proposed", None)
-            if writes is not None:  # the rule book and the world brief: checked and stored once, by the call's leader
-                try:
-                    done = await asyncio.to_thread(writes, infos, proposed or {})
-                except Exception as exc:  # the grades are in: never lose them to a write
-                    logger.warning("judge writes failed (%s)", exc)
-                    done = {"error": str(exc)}
-                out = [{**verdict, "writes": done} for verdict in out]
+        if out is not None and writer is not None and writes is not None and (write_wanted is None or write_wanted(infos)):
+            # the rule book and the world brief: a second call, then checked and stored once, by the call's leader
+            proposed = await write_memory(writer, infos, out, gate=gate, price=price, costs=costs, words=writer_words,
+                                          effort=writer_effort)
+            try:
+                done = {"error": "the writer call failed"} if proposed is None else await asyncio.to_thread(writes, infos, proposed)
+            except Exception as exc:  # the grades are in: never lose them to a write
+                logger.warning("judge writes failed (%s)", exc)
+                done = {"error": str(exc)}
+            out = [{**verdict, "writes": done} for verdict in out]
         cost = {k: sum(c.get(k, 0.0) for c in costs) for k in costs[0]} if costs else None  # both calls
         return out, call_s, err, cost
 
@@ -802,7 +931,9 @@ def apply_trajectory(
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
     })
-    if "writes" in verdict:  # what the call's leader did with the judge's rule and brief (the same for every branch)
+    if "rules" in (info.get("trajectory") or {}) or "brief" in (info.get("trajectory") or {}):
+        trace.record_metrics({"judge_write_called": float("writes" in verdict)})  # the writer's second call ran for this group
+    if "writes" in verdict:  # what the call's leader did with the writer's rule and brief (the same for every branch)
         w = verdict["writes"]
         trace.record_metrics({"judge_rule_proposed": float("rule" in w), "judge_rule_entered": float(bool((w.get("rule") or {}).get("id"))),
                               "judge_brief_proposed": float("brief" in w), "judge_brief_written": float(bool((w.get("brief") or {}).get("written")))})

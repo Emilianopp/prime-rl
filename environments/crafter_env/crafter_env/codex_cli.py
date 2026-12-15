@@ -16,6 +16,7 @@ Behind a SOCKS-only judge tunnel the child goes through crafter_env.socks_connec
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import shutil
@@ -44,6 +45,11 @@ _run_dir: str | None = None
 
 class CodexCLIError(RuntimeError):
     """Sanitized failure of a headless Codex call, safe for judge logs."""
+
+
+EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar("codex_judge_effort", default=None)
+"""Reasoning effort of the calls made in this context (a writer call that should think longer than the grading);
+None: CODEX_JUDGE_EFFORT."""
 
 
 def child_env() -> dict[str, str]:
@@ -91,7 +97,7 @@ async def run_codex(prompt: str, model: str, *, effort: str | None = None, timeo
         _run_dir = tempfile.mkdtemp(prefix="codex-judge-")
         with open(os.path.join(_run_dir, "instructions.md"), "w") as f:
             f.write(INSTRUCTIONS)
-    effort = effort or os.environ.get("CODEX_JUDGE_EFFORT", "medium")
+    effort = effort or EFFORT.get() or os.environ.get("CODEX_JUDGE_EFFORT", "medium")
     async with _sem:
         proc = await asyncio.create_subprocess_exec(
             *command(model, effort, _run_dir), cwd=_run_dir, env=child_env(), stdin=asyncio.subprocess.PIPE,
