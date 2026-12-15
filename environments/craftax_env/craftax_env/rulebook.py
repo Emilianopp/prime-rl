@@ -216,6 +216,11 @@ class Limits:
     `learned_rate` of the time unshown, else retired."""
     learned_lift: float = 0.05
     learned_rate: float = 0.6
+    window: int = 144
+    """The policy changes under the counts: when a rule's shown or hidden occasions reach this, its four occasion
+    counts are halved, so the older half of what was counted weighs half."""
+    relapse: float = 0.15
+    """A learned rule whose consequence, with nothing shown, falls this far below `learned_rate` is active again."""
     do_chars: int = 200
     why_chars: int = 240
     max_within: int = 16
@@ -238,6 +243,8 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
         return None, "the game cannot check 'when'"
     if done is None:
         return None, "the game cannot check 'done'"
+    if any(a[0] == "delta" and a[3] <= 0 for a in done):
+        return None, "'done' is true from the start (a change of 0)"
     do = re.sub(r"\s+", " ", str(fields.get("do") or "")).strip()
     if not do or len(do) > limits.do_chars:
         return None, f"'do' is empty or over {limits.do_chars} characters"
@@ -357,12 +364,22 @@ def live(book: dict[str, Any], floor: int | None = None) -> list[dict[str, Any]]
     return [r for r in book["rules"] if r["status"] in LIVE and (floor is None or _tag(r) in (None, floor))]
 
 
+def signature(rule: dict[str, Any]) -> tuple:
+    """What makes two rules the same rule: the floor, what the trigger looks at (its thresholds aside) and the
+    consequence. `drink<=2 and near water` and `drink<=4 and near water`, both done at `drink up 1`, are one rule:
+    the writer re-proposed such pairs in 6 of its first 28 rules."""
+    def kind(a: tuple) -> tuple:
+        return ("not", kind(a[1])) if a[0] == "not" else (a[0],) if a[0] == "enemy" else (a[0], a[1])
+    when = parse(rule["when"]) or []
+    return (_tag(rule), tuple(sorted(map(str, {kind(a) for a in when if a[:2] != ("count", "floor")}))), rule["done"])
+
+
 def propose(book: dict[str, Any], rule: dict[str, Any], limits: Limits, source: dict[str, Any] | None = None
             ) -> tuple[str | None, str]:
-    """Enter a checked rule (check_rule) as a trial: (its id, "") or (None, why not). A rule whose trigger and
-    consequence the book already has, live or retired, is not entered twice."""
+    """Enter a checked rule (check_rule) as a trial: (its id, "") or (None, why not). A rule the book already
+    has, live or retired, is not entered twice (`signature`)."""
     for old in book["rules"]:
-        if (old["when"], old["done"], _tag(old)) == (rule["when"], rule["done"], _tag(rule)):
+        if signature(old) == signature(rule):
             return None, f"the book has it as {old['id']} ({old['status']})"
     if sum(r["status"] == "trial" and _tag(r) == _tag(rule) for r in book["rules"]) >= limits.trials:
         return None, "the trial list of that floor is full"
@@ -383,6 +400,8 @@ def _settle(rule: dict[str, Any], limits: Limits) -> tuple[str, str] | None:
     if s["turns"] >= limits.dead_turns and s["fired"] < 3:
         return "retired", f"fired {s['fired']} times in {s['turns']} turns"
     hidden_rate = s["hidden_done"] / s["hidden"] if s["hidden"] else 0.0
+    if rule["status"] == "learned" and s["hidden"] >= limits.verdict_n and hidden_rate < limits.learned_rate - limits.relapse:
+        return "active", f"no longer done without it ({s['hidden_done']}/{s['hidden']} with nothing shown)"
     if rule["status"] == "trial" and s["hidden"] >= limits.probation:
         if hidden_rate >= limits.anyway:
             return "retired", f"its consequence comes anyway ({s['hidden_done']}/{s['hidden']} with nothing shown)"
@@ -410,6 +429,10 @@ def record(book: dict[str, Any], tallies: dict[str, dict[str, int]], limits: Lim
     for rule in book["rules"]:
         settled = _settle(rule, limits)
         if settled is None:
+            s = rule["stats"]
+            if max(s["shown"], s["hidden"]) >= limits.window:  # after the verdict on the full counts
+                for k in ("shown", "shown_done", "hidden", "hidden_done"):
+                    s[k] //= 2
             continue
         status, why = settled
         if status == "active" and sum(r["status"] == "active" and _tag(r) == _tag(rule) for r in book["rules"]) >= limits.per_floor:

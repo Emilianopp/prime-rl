@@ -57,6 +57,8 @@ from craftax_env.segments import (
     plan_prompt_no_direction,
     PLAN_SECTIONS,
     SECTIONS,
+    STATE_SECTIONS,
+    notes_request_state,
     event_log,
     continuation_prompt,
     extract_notes,
@@ -419,6 +421,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     judge's sibling-group call may replace it. Needs trajectory_weight > 0."""
     world_brief_words: int = Field(120, ge=20)
     """world_brief: a longer brief is refused."""
+    notes_state: bool = False
+    """rule_book: the notes are PLAN and STATE (segments.notes_request_state): the policy writes no `if ... then`
+    SURVIVAL rules any more (the rule book holds the rules, and the game shows them when they apply); STATE is what
+    only this branch knows (work left half done, what failed here, why it left the plan)."""
+    plan_brief: bool = False
+    """world_brief: the plan check holds the PLAN to the brief (plan_check.against_brief). The notes reward's
+    on_track becomes on_goal, whether the first subgoal works toward the achievement the brief's MILESTONE names,
+    and a plan that leaves food, drink or energy at 2 or less out of subgoal 1 keeps half. The writer's brief
+    must then name an achievement in its MILESTONE."""
     judge_write_share: float = Field(0.25, ge=0.0, le=1.0)
     """rule_book / world_brief: the share of graded sibling groups that get the memory writer's call (a second judge
     call that proposes a rule and the world's brief; `trajectory.CraftaxMemoryWriter`). A group whose world has no
@@ -688,6 +699,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.rule_book and not (self.state_dir and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("rule_book needs segments and state_dir (the book is a file under it)")
+        if self.notes_state and not (self.rule_book and self.code_facts):
+            raise ValueError("notes_state needs rule_book and code_facts (the rules leave the notes for the rule book)")
+        if self.plan_brief and not (self.world_brief and self.code_facts):
+            raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
         if self.rule_weight > 0 and not self.rule_book:
             raise ValueError("rule_weight > 0 needs rule_book")
         if self.world_brief and not (self.state_dir and self.trajectory_weight > 0):
@@ -1021,7 +1036,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if cfg.world_brief and proposed.get("brief") is not None and "brief" in shared:
             seen = "\n".join([shared["places"], shared["brief"]["text"], str(infos[0].get("record_before") or ""),
                               *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos)])
-            text, why = brief.check_brief(proposed["brief"], seen, cfg.world_brief_words)
+            text, why = brief.check_brief(proposed["brief"], seen, cfg.world_brief_words,
+                                          names=glyph.achievement_names() if cfg.plan_brief else None)
             written = text is not None and brief.write(brief.open_briefs(cfg.state_dir, int(shared["seed"])), text,
                                                        int(shared["brief"]["version"]), node)
             out["brief"] = {"written": bool(written), "refused": why or ("" if written else "a newer brief was written meanwhile"),
@@ -1360,6 +1376,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             assert marked in plan_prompt
             plan_prompt = plan_prompt.replace(marked, "Subgoal 1 is one of the OPEN GOALS, whichever you can reach best, unless")
         plan_retry = PLAN_RETRY if findings else PLAN_RETRY_NO_FINDINGS
+        if cfg.notes_state:
+            plan_prompt, plan_retry = notes_request_state(plan_prompt), notes_request_state(plan_retry)
         if memory is not None:
             plan_prompt = with_memory_request(plan_prompt, lessons_only=cfg.code_rules)
         # code_rules: what this lineage confirmed so far, inherited from the parent's save
@@ -1451,7 +1469,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             traj_rows = []
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
-                          "survival": "\n".join(parent_notes["SURVIVAL"]) or "(none)",
+                          "survival": "\n".join(parent_notes["STATE" if cfg.notes_state else "SURVIVAL"]) or "(none)",
+                          **({"notes_state": True} if cfg.notes_state else {}),
                           "places": world.known_places(game, explored), "next_step": world.next_step(game, stations, explored)}
             if cfg.trajectory_depth:
                 traj_start["depth"] = world.depth_status(game, explored)
@@ -1898,8 +1917,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      "unchecked": claims.unchecked},
             }
             if cfg.code_facts:
-                check = check_plan(game, explored, sections["PLAN"], view=view)
-                judge_inputs.update({"plan_feasible": check.feasible, "plan_on_path": check.on_path,
+                check = check_plan(game, explored, sections["PLAN"], view=view,
+                                   brief=brief_start["text"] if cfg.plan_brief and brief_start and brief_start["text"] else None)
+                judge_inputs.update({"plan_on_goal": check.on_goal, "plan_goal": check.goal, "plan_vital_first": check.vital_first,
+                                     "plan_feasible": check.feasible, "plan_on_path": check.on_path,
                                      "plan_on_track": check.on_track, "plan_target": check.target,
                                      "critical_path": check.critical, "plan_check": check.text(),
                                      "notes_judge": cfg.notes_judge, "judge_weight": cfg.judge_weight,
@@ -1982,7 +2003,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "notes_retried": float(notes_retried),
                     "plan_places_fixed": float(len(plan_fixes)),
                     **{f"notes_retry_{r}": float(notes_retried and retry_reason == r) for r in NOTES_RETRY_REASONS},
-                    "notes_format": notes_format(sections, PLAN_SECTIONS if cfg.code_facts else SECTIONS),
+                    "notes_format": notes_format(sections, STATE_SECTIONS if cfg.notes_state else PLAN_SECTIONS if cfg.code_facts else SECTIONS),
                     "explored_cells": float(explored.sum()),
                     "lit_new_below": float(int(explored[1:].sum()) - lit_below_start),
                     "dark_uncovered": float(dark_uncovered),
@@ -2101,6 +2122,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "notes", "record", "notes_retry_reason", "record_before", "map_ascii", "nearest", "next_step",
                     "map_claims", "map_check", "map_claim_counts", "actions_hist", "forfeit_kinds", "adherence_digest",
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
+                    "plan_on_goal", "plan_goal", "plan_vital_first",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
                     "search_value_code", "notes_written", "plan_places_fixed",

@@ -168,6 +168,37 @@ asked above, with places as KNOWN PLACES writes them. Do not output an <action> 
 
 PLAN_RETRY_NO_FINDINGS = PLAN_RETRY.replace("the headers FINDINGS, PLAN and SURVIVAL", "the headers PLAN and SURVIVAL")
 
+STATE_SECTIONS = ("FINDINGS", "PLAN", "STATE")
+"""The notes' sections under `notes_state`."""
+_STATE = (
+    ("(in PLAN k or SURVIVAL k)", "(in PLAN k)"),
+    (" or as a SURVIVAL rule, and name where at the end.", ", and name where at the end."),
+    ("SURVIVAL: one or two rules, each `if <vital or condition> then <what to do, where>`, with places from KNOWN PLACES.",
+     "STATE: one or two lines of what only this branch knows and the game's record will not show: work left half "
+     "done and where, what you tried here that did not work, why you left the plan. Places from KNOWN PLACES. No "
+     "general rules (`if ... then ...`): the game shows the rules that apply as [Rule ...] lines when their "
+     'situation comes up. "none" is a normal answer.'),
+    ("-> be at the table by dusk (in SURVIVAL 2)", "-> be at the table by dusk (in PLAN 2)"),
+    ("SURVIVAL:\nif drink < 4 then drink at the water F0 (27,26)\n"
+     "if it is night then wall in with stone next to the table F0 (25,30) and sleep",
+     "STATE:\nthe wall west of the table F0 (25,30) is half built: 3 more stone close it\n"
+     "the iron at F0 (14,36) is behind water: I tried the west side only"),
+    ("the headers FINDINGS, PLAN and SURVIVAL", "the headers FINDINGS, PLAN and STATE"),
+    ("the headers PLAN and SURVIVAL", "the headers PLAN and STATE"),
+)
+
+
+def notes_request_state(prompt: str) -> str:
+    """A notes request (or its retry) with STATE in SURVIVAL's place (`notes_state`): the policy no longer writes
+    `if ... then ...` rules, the judge's rule book holds those and the game shows them when they apply; the notes
+    keep what only this branch knows. 38% of the SURVIVAL rules of the 2026-11-29 audit were durable rules of the
+    game, the same in every world."""
+    for old, new in _STATE:
+        prompt = prompt.replace(old, new)
+    if "SURVIVAL" in prompt or "STATE" not in prompt:
+        raise ValueError("notes_request_state: the notes request changed, update _STATE")
+    return prompt
+
 
 # --- the player's memory in the tree (player.memory, 2026-11-12) ------------------------
 # The split: memory holds what only the model can write and what should outlive one segment
@@ -392,10 +423,12 @@ direction and distance from you. Do not output an <action> tag."""
 NOTES_MIN_CHARS = 80
 NOTES_RETRY_REASONS = ("action", "no_notes_tag", "short")
 SECTIONS = ("MAP", "FINDINGS", "PLAN", "SURVIVAL")
+ALL_SECTIONS = (*SECTIONS, "STATE")
+"""Every header the notes parser knows: STATE takes SURVIVAL's place under `notes_state`."""
 
 _NOTES = re.compile(r"<notes>\s*(.*?)\s*(?:</notes>|$)", re.DOTALL | re.IGNORECASE)
 _ACTION = re.compile(r"<\s*action\s*>.*?<\s*/\s*action\s*>", re.DOTALL | re.IGNORECASE)
-_HEADER = re.compile(r"^\s*(?:#+\s*|\*\*)?(MAP|FINDINGS|PLAN|SURVIVAL)\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE)
+_HEADER = re.compile(r"^\s*(?:#+\s*|\*\*)?(MAP|FINDINGS|PLAN|SURVIVAL|STATE)\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE)
 
 
 # --- the system prompt -----------------------------------------------------------------
@@ -578,7 +611,7 @@ def parse_notes(notes: str) -> dict[str, list[str]]:
     """The four sections of the notes, line by line (headers case-insensitive, markdown
     decoration tolerated; text before the first header goes under ""; a missing section is
     an empty list)."""
-    out: dict[str, list[str]] = {"": [], **{s: [] for s in SECTIONS}}
+    out: dict[str, list[str]] = {"": [], **{s: [] for s in ALL_SECTIONS}}
     current = ""
     for raw in (notes or "").splitlines():
         m = _HEADER.match(raw)

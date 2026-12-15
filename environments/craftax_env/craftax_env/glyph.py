@@ -551,6 +551,13 @@ def _failed_build(name: str, before: dict) -> str:
     return f"nothing placed: the cell ahead ({block}) can't take it; {PLACE_CELLS[name]}"
 
 
+def achievement_names() -> list[str]:
+    """The game's achievement names, lower case (collect_wood, ..., enter_graveyard), in the game's order."""
+    from craftax.craftax.constants import Achievement
+
+    return [a.name.lower() for a in Achievement]
+
+
 class CraftaxGame:
     dark_info = False  # env.dark_info: the game says which cells of the view have no light and what a torch lit
     torch_hint = False  # env.torch_hint: on a mostly dark view the unlit line names the torches held and PLACE_TORCH

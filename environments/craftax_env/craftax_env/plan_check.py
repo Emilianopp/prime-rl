@@ -42,6 +42,10 @@ class PlanCheck:
     on_track: float = 0.0
     target: str | None = None  # the first subgoal's achievement not yet unlocked (what the plan is for)
     target_n: int | None = None
+    goal: str | None = None  # plan_brief: the achievement the world brief's MILESTONE names, if this lineage lacks it
+    on_goal: float | None = None  # plan_brief: 1 / 0.5 / 0 as the first / only the second / no subgoal works toward it
+    urgent: list[str] = field(default_factory=list)  # plan_brief: food / drink / energy at URGENT or less
+    vital_first: float | None = None  # plan_brief: with an urgent vital, 1 if subgoal 1 restores one of them
 
     def text(self) -> str:
         head = (f"critical path (next tech step and what it lacks, prerequisites first): {', '.join(self.critical) or 'none'}; "
@@ -50,6 +54,11 @@ class PlanCheck:
                 + (f"new achievement the plan reaches: {self.target} (subgoal {self.target_n}), "
                    f"{'every' if self.on_track == 1 else 'not every'} subgoal before it serves it"
                    if self.target else "the plan reaches no achievement this lineage lacks"))
+        if self.goal is not None:
+            head += (f"; the world brief's milestone: {self.goal}, worked toward by "
+                     f"{'subgoal 1' if self.on_goal == 1 else 'the second subgoal only' if self.on_goal == 0.5 else 'no early subgoal'}")
+        if self.urgent:
+            head += f"; urgent {', '.join(self.urgent)}: subgoal 1 {'restores it' if self.vital_first else 'does not restore it'}"
         return "\n".join([head, *self.lines])
 
 
@@ -65,7 +74,10 @@ def _on_path(s: Subgoal, achs: list[str], mats: set[str], feats: set[str]) -> bo
     return bool(s.thing and s.thing in feats)
 
 
-def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tuple[int, int, int] | None = None) -> PlanCheck:
+def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tuple[int, int, int] | None = None,
+               brief: str | None = None) -> PlanCheck:
+    """`brief` (plan_brief): the world brief's text; the plan is then also checked against its MILESTONE and the
+    urgent vitals (`against_brief`)."""
     names = [a.name.lower() for a in game._rt["achievements"]]
     subgoals = parse_plan(plan_lines, names, game.floor, view=view)
     achs, _, _ = world.critical_path(game, explored, steps=1)
@@ -97,7 +109,59 @@ def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tup
         on_path = 0.0
     on_track, target, target_n = _on_track(game, explored, subgoals, have)
     return PlanCheck(feasible=ok / named if named else None, on_path=on_path, critical=achs, lines=lines,
-                     on_track=on_track, target=target, target_n=target_n)
+                     on_track=on_track, target=target, target_n=target_n,
+                     **(against_brief(game, explored, subgoals, brief, names) if brief is not None else {}))
+
+
+# --- the plan against the world brief (`plan_brief`) ---------------------------------------
+# The plans of the guided runs collapsed to one "enter the next floor" subgoal, which is on track by
+# construction. Against the brief a plan has something to be right about: the judge names the world's next
+# milestone after reading eight branches, and the plan is this branch's next steps toward it from where it stands.
+URGENT = 2
+"""A vital (food, drink, energy) at this or less comes before the milestone."""
+_VITAL_FIX = {"drink": (("collect_drink",), r"\b(?:drink|water|fountain)\b"),
+              "food": (("eat_cow", "eat_plant", "eat_bat", "eat_snail"), r"\b(?:eat|food|cow|snail|bat|plant)\b"),
+              "energy": (("wake_up",), r"\b(?:sleep|rest|energy)\b")}
+
+
+def _restores(s: Subgoal, vital: str) -> bool:
+    names, words = _VITAL_FIX[vital]
+    return s.achievement in names or bool(re.search(words, s.goal.lower()))
+
+
+def against_brief(game: Any, explored: np.ndarray, subgoals: list[Subgoal], brief_text: str, names: list[str]) -> dict[str, Any]:
+    """The PlanCheck fields of `plan_brief`.
+
+    - urgent / vital_first: food, drink or energy at URGENT or less at the end of the segment must be subgoal 1
+      (the notes request says a vital comes first); that subgoal is then set aside for the rest.
+    - goal / on_goal: the achievement the brief's MILESTONE names (brief.goal_of), if this lineage lacks it. A
+      subgoal works toward it when it is the goal, a step, material run or search of its requirement chain
+      (world.requirements), an earlier floor on the way down to it, the kills that open this floor's ladder, or
+      something the brief's BRING line asks to hold (brief.prep_of). 1 if the first subgoal does, 0.5 if only the
+      second. None (the brief names no achievement, or this lineage has it): the notes reward keeps on_track."""
+    from craftax_env import brief as brief_mod
+
+    vitals = game.snapshot()["vitals"]
+    urgent = [v for v in ("drink", "food", "energy") if int(vitals.get(v, 9)) <= URGENT]
+    out: dict[str, Any] = {"urgent": urgent}
+    rest = subgoals
+    if urgent:
+        fixed = bool(subgoals) and any(_restores(subgoals[0], v) for v in urgent)
+        out["vital_first"] = float(fixed)
+        rest = subgoals[1:] if fixed else subgoals
+    goal = brief_mod.goal_of(brief_text, names)
+    if goal is None or goal in game.achievements:
+        return out
+    chain, mats, feats = world.requirements(game, explored, [goal])
+    floors = FLOOR_ENTRY[game.floor + 1:FLOOR_ENTRY.index(goal) + 1] if goal in FLOOR_ENTRY else ()
+    prep = brief_mod.prep_of(brief_text, names)
+
+    def toward(s: Subgoal) -> bool:
+        return (_serves(s, chain, mats, feats) or s.achievement in floors or s.achievement in prep
+                or (bool(floors) and s.ladder_floor == game.floor))
+
+    out.update(goal=goal, on_goal=1.0 if rest and toward(rest[0]) else 0.5 if len(rest) > 1 and toward(rest[1]) else 0.0)
+    return out
 
 
 def _serves(s: Subgoal, chain: list[str], mats: set[str], feats: set[str]) -> bool:
@@ -143,7 +207,7 @@ def plan_track_score(feasible: float | None, on_track: float) -> float:
 # said "enter_sewers at F2 (47,17) south", a place no ladder was ever seen at (the ladder is at F2 (21,18), 20
 # rows north); the child reads the plan and the place is copied down the lineage.
 
-_PLAN_HEADER = re.compile(r"^\s*(?:#+\s*|\*\*)?(MAP|FINDINGS|PLAN|SURVIVAL)\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE)
+_PLAN_HEADER = re.compile(r"^\s*(?:#+\s*|\*\*)?(MAP|FINDINGS|PLAN|SURVIVAL|STATE)\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE)
 """segments._HEADER: a section header of the notes."""
 _TAGGED_PLACE = re.compile(r"\b(?:at|@)\s+(?:the\s+)?(?:(?:down|up)[- ]?ladder\s+|ladder\s+)?(F\s*(\d+)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\))", re.IGNORECASE)
 """The place field of a subgoal, `<achievement> at <place>`: a place after "from", "toward" or "near" is where a

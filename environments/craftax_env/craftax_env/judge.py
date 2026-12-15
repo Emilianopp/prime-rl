@@ -522,7 +522,13 @@ decided the lower half of every group)."""
 def _track_plan(info: dict[str, Any]) -> float:
     from craftax_env.plan_check import plan_track_score
 
-    return plan_track_score(info.get("plan_feasible"), float(info.get("plan_on_track") or 0.0))
+    # plan_brief: the brief's milestone takes on_track's place when the brief names one this lineage lacks, and a
+    # plan that leaves an urgent vital out of subgoal 1 keeps half
+    track = info.get("plan_on_goal")
+    track = float(info.get("plan_on_track") or 0.0) if track is None else float(track)
+    if info.get("plan_vital_first") == 0.0:
+        track *= 0.5
+    return plan_track_score(info.get("plan_feasible"), track)
 
 
 def rank_verdict(info: dict[str, Any], parsed: RankBranchVerdict, n: int, rationale: str = "", **extra: Any) -> dict[str, Any]:

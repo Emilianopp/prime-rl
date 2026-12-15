@@ -36,10 +36,40 @@ def open_briefs(state_dir: str, seed: int) -> JsonFile:
     return JsonFile(os.path.join(state_dir, "world_brief", f"{seed}.json"), lambda: {"text": "", "version": 0})
 
 
-def check_brief(text: Any, seen_text: str, max_words: int = 120) -> tuple[str | None, str]:
+def _line(text: str, name: str) -> str:
+    m = re.search(rf"^{name}:\s*(.+)$", text or "", re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def goal_of(text: str, names: list[str]) -> str | None:
+    """The achievement the MILESTONE line names, by its game name (enter_sewers); the first one written. None when
+    it names none: the plan check then has no milestone to hold a plan to."""
+    line = _line(text, "MILESTONE").lower()
+    found = [(m.start(), n) for n in names if (m := re.search(rf"(?<![a-z_]){re.escape(n)}(?![a-z_])", line))]
+    return min(found)[1] if found else None
+
+
+def prep_of(text: str, names: list[str]) -> set[str]:
+    """The achievements the BRING line asks for: a game name, or the thing a make_ or collect_ name gives
+    ("stone sword", "torches", "coal"). The longest thing is read first and taken out of the line, so a stone
+    sword asks for no stone."""
+    line = " " + re.sub(r"[^a-z0-9_]+", " ", _line(text, "BRING").lower()) + " "
+    out = {n for n in names if f" {n} " in line}
+    things = sorted(((n.partition("_")[2].replace("_", " "), n) for n in names if n.startswith(("make_", "collect_"))),
+                    key=lambda t: (-len(t[0]), t[1].startswith("collect_")))
+    for thing, n in things:
+        found = re.search(rf" {re.escape(thing)}(?:s|es)? ", line)
+        if found:
+            out.add(n)
+            line = line[:found.start()] + " " + line[found.end():]
+    return out
+
+
+def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str] | None = None) -> tuple[str | None, str]:
     """The judge's brief -> (the text kept, "") or (None, why it is refused). Kept: its MILESTONE / BLOCKERS /
     BRING lines, in that order. Refused: no MILESTONE line, over `max_words`, or a coordinate that `seen_text`
-    (the places and turn logs of the call's branches, and the brief before) does not hold."""
+    (the places and turn logs of the call's branches, and the brief before) does not hold; with `names`
+    (`plan_brief`: the game's achievement names), a MILESTONE that names none of them."""
     if not isinstance(text, str) or not text.strip():
         return None, "empty"
     found: dict[str, str] = {}
@@ -50,6 +80,8 @@ def check_brief(text: Any, seen_text: str, max_words: int = 120) -> tuple[str | 
     if "MILESTONE" not in found:
         return None, "no MILESTONE line"
     kept = "\n".join(f"{k}: {found[k]}" for k in LINES if k in found)
+    if names is not None and goal_of(kept, names) is None:
+        return None, "the MILESTONE names no achievement of the game"
     if len(kept.split()) > max_words:
         return None, f"over {max_words} words"
     known = {(int(a), int(b)) for a, b in _PLACE.findall(seen_text or "")}

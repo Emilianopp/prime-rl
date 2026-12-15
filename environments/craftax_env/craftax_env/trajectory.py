@@ -486,8 +486,9 @@ BRIEF_WRITE = """
 WORLD BRIEF. Every later segment in THIS world (this map) reads it at its start and plans toward it. Unlike a rule \
 it may name places, written exactly as the logs write them (F1 (12,30)), and only places a branch here stood on or \
 was told by the game: a ladder the agent has not seen has no place to give. At most {words} words, three lines:
-MILESTONE: the next thing this world's segments should reach (the next floor, or what must be done before it), and \
-where, if a branch knows.
+MILESTONE: the next thing this world's segments should reach (the next floor, or what must be done before it). \
+Begin it with the game's name of that achievement (enter_gnomish_mines, enter_sewers, make_iron_pickaxe, ...), then \
+say what it takes and where, if a branch knows.
 BLOCKERS: what stopped or killed these branches on the way to it, as facts of what happened.
 BRING: what to hold or restore before going for it (tools, torches, vitals), from how the branches that got \
 furthest were equipped.
@@ -500,6 +501,14 @@ BRIEF_NEXT = ('Give "brief": null to keep it, or a new one that replaces it. Rep
               "something the brief lacks, or contradict it.")
 RULE_JSON = '"rule": {"floor": 2, "when": "...", "do": "...", "done": "...", "within": 6, "why": "..."} or null'
 BRIEF_JSON = '"brief": "MILESTONE: ...\\nBLOCKERS: ...\\nBRING: ..." or null'
+_STATE_LABEL = ("\nSURVIVAL:\n", "\nSTATE (what the branch wrote down as known only to it):\n")
+"""env.notes_state: the notes' second section is STATE, shown where the prompts show SURVIVAL."""
+
+
+def _notes_label(shared: dict[str, Any]) -> tuple[str, str]:
+    return _STATE_LABEL if shared.get("notes_state") else ("\nSURVIVAL:\n", "\nSURVIVAL:\n")
+
+
 _UNSEEN_PLACE = re.compile(r",? at F\d+ \(\d+,\d+\) \(not seen by the agent yet\)")
 """The judge is told where an unseen ladder is; the writer is not (it writes what the agent will read)."""
 _BARE_WORK = re.compile(r'("branch"\s*:\s*"[A-Za-z]"\s*,\s*)("(?:[^"\\]|\\.)*"\s*,)')
@@ -608,7 +617,8 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
             rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "", rule_rules=RULE_RULES if ruled else "",
             brief_start=BRIEF_START.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
-            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(_branch_blocks(infos)))
+            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(_branch_blocks(infos))
+        ).replace(*_notes_label(shared), 1)
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
         found = re.search(r"\{.*\}", response.text, re.S)  # the JSON object, whatever fence or prose surrounds it
@@ -673,7 +683,7 @@ class CraftaxMemoryWriter(_CrafterJudge[MemoryWrites]):
             brief_write=BRIEF_WRITE.format(words=words, brief=shared["brief"]["text"] or "(none yet)",
                                            ask=BRIEF_NEXT if shared["brief"]["text"] else BRIEF_FIRST) if briefed else "",
             answer=", ".join([RULE_JSON] * ruled + [BRIEF_JSON] * briefed))
-        return _UNSEEN_PLACE.sub(", its place not seen by the agent yet", text)
+        return _UNSEEN_PLACE.sub(", its place not seen by the agent yet", text).replace(*_notes_label(shared), 1)
 
     def parse(self, response: Any) -> MemoryWrites:
         found = re.search(r"\{.*\}", response.text, re.S)

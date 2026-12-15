@@ -92,6 +92,11 @@ def test_a_rule_goes_from_trial_to_settled():
     anyway = {"next": 2, "rules": [{**rule, "id": "R1", "status": "trial", "stats": {**dict.fromkeys(rb._STATS, 0), "hidden": 10, "hidden_done": 10}}]}
     assert "comes anyway" in rb.record(anyway, {}, limits)[0]["why"]
     assert rb.live(learned, 2) and not rb.live(learned, 1) and rb.live(learned)  # a floor tag, and no tag asked
+    # the counts age: at `window` occasions they are halved; a learned rule the policy stops doing is active again
+    aged = {"next": 2, "rules": [{**rule, "id": "R1", "status": "active", "stats": {**dict.fromkeys(rb._STATS, 0), "shown": 19, "shown_done": 16, "hidden": 9, "hidden_done": 2}}]}
+    assert rb.record(aged, {"R1": {"shown": 1, "shown_done": 1}}, rb.Limits(window=20, verdict_n=50)) == []
+    assert [aged["rules"][0]["stats"][k] for k in ("shown", "shown_done", "hidden", "hidden_done")] == [10, 8, 4, 1]
+    assert learned["rules"][0]["status"] == "learned" and rb.record(learned, {"R1": {"hidden": 10, "hidden_done": 0}}, limits)[0]["to"] == "active"
 
 
 def _rule(rid, status="active", **kw):
@@ -194,6 +199,14 @@ def test_the_static_forms_list_the_active_rules_once_and_show_nothing_at_the_tri
     env, player, out = played()
     assert "RULES\n" in player.systems[0] and out["trace"].metrics["rule_lines"] == 1.0  # the occasion is still open at the end
     assert rb.check_rule({"when": "health<=3", "do": "MOVE away from the enemy.", "done": "no near enemy"})[0] is not None
+
+    def sig(when, done="drink up 1", floor=0):
+        return rb.signature(rb.check_rule({"floor": floor, "when": when, "do": "DO", "done": done})[0])
+
+    assert sig("on F0 and near water and drink<=2") == sig("drink<=4 and near water")  # thresholds and the floor atom aside
+    assert sig("drink<=2 and near water") != sig("drink<=2 and near fountain") != sig("drink<=2")
+    assert sig("drink<=2", floor=1) != sig("drink<=2") != sig("drink<=2", done="drink up 2") and sig("enemy within 1") == sig("enemy within 6")
+    assert sig("no near enemy and health<=3") != sig("near enemy and health<=3")
 
 
 def test_the_brief_keeps_three_lines_and_only_given_places():
@@ -301,3 +314,62 @@ def test_the_judge_writes_a_rule_and_the_brief_once_per_group(tmp_path, monkeypa
     seed = int(shown_task.data.info["seed"])
     assert out["trace"].metrics["world_brief_version"] == float(brief.open_briefs(shown_env.config.state_dir, seed).read()["version"])
     assert ("WORLD BRIEF" in player.systems[0]) == (seed == 42)
+
+
+def test_the_notes_keep_state_and_the_plan_is_held_to_the_brief(tmp_path):
+    from craftax_env import segments
+    from craftax_env.plan_check import check_plan
+    from craftax_env.trajectory import CraftaxMemoryWriter as Writer
+
+    for asked in (segments.PLAN_PROMPT, segments.PLAN_PROMPT_NO_FINDINGS, segments.PLAN_RETRY, segments.PLAN_RETRY_NO_FINDINGS,
+                  segments.plan_prompt_no_direction(segments.PLAN_PROMPT)):
+        text = segments.notes_request_state(asked)
+        assert "SURVIVAL" not in text and "STATE" in text
+    assert "STATE: one or two lines of what only this branch knows" in segments.notes_request_state(segments.PLAN_PROMPT)
+    notes = segments.parse_notes("PLAN:\n1. collect_wood at F0 (3,4) - done when Wood:2\nSTATE:\nthe wall is half built")
+    assert notes["STATE"] == ["the wall is half built"] and notes["SURVIVAL"] == [] and segments.notes_format(notes, ("PLAN", "STATE")) == 1.0
+
+    names = glyph.achievement_names()
+    text = ("MILESTONE: enter_gnomish_mines: open F1's ladder (8 kills), then go down at F1 (5,6).\nBLOCKERS: orcs at 3 HP.\n"
+            "BRING: a stone sword, 2 torches and coal.")
+    assert brief.goal_of(text, names) == "enter_gnomish_mines" and brief.goal_of("MILESTONE: go deeper", names) is None
+    assert brief.prep_of(text, names) == {"make_stone_sword", "make_torch", "collect_coal"}
+    assert brief.check_brief("MILESTONE: go deeper", "", names=names) == (None, "the MILESTONE names no achievement of the game")
+    assert brief.check_brief(text, "F1 (5,6)", names=names)[0] == text
+
+    game = glyph.CraftaxGame(7, None)
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    explored[0] |= game.visible()[1]
+
+    def held(*plan):
+        return check_plan(game, explored, list(plan), brief=text)
+
+    down = held("1. enter_dungeon at the ladder - done when the HUD shows Floor: 1", "2. collect_wood - done when Wood:2")
+    assert (down.goal, down.on_goal, down.urgent, down.vital_first) == ("enter_gnomish_mines", 1.0, [], None)  # a floor on the way
+    assert held("1. make_torch at the table - done when Torch:1").on_goal == 1.0  # what the brief says to bring
+    aside = held("1. collect_sapling - done when Sapling:1", "2. make_stone_sword at the table - done when a stone sword")
+    assert aside.on_goal == 0.5 and "milestone: enter_gnomish_mines, worked toward by the second subgoal only" in aside.text()
+    assert held("1. collect_sapling - done when Sapling:1").on_goal == 0.0
+    assert check_plan(game, explored, ["1. collect_sapling - done when Sapling:1"]).on_goal is None  # no brief: on_track decides
+    game.state = game.state.replace(player_drink=game.state.player_drink * 0 + 1)
+    dry = held("1. enter_dungeon at the ladder - done when Floor: 1")
+    assert dry.urgent == ["drink"] and dry.vital_first == 0.0 and dry.on_goal == 1.0
+    wet = held("1. collect_drink at the water - done when Drink:9", "2. enter_dungeon at the ladder - done when Floor: 1")
+    assert wet.vital_first == 1.0 and wet.on_goal == 1.0 and "urgent drink: subgoal 1 restores it" in wet.text()
+
+    from craftax_env.judge import _track_plan
+    assert _track_plan({"plan_feasible": 1.0, "plan_on_track": 1.0, "plan_on_goal": 0.0}) == 0.5
+    assert _track_plan({"plan_feasible": 1.0, "plan_on_track": 1.0, "plan_on_goal": None, "plan_vital_first": 0.0}) == 0.75
+    assert _track_plan({"plan_feasible": 1.0, "plan_on_track": 1.0}) == 1.0
+
+    with pytest.raises(ValueError, match="notes_state needs rule_book"):
+        make(tmp_path / "a", segment_turns=3, code_facts=True, notes_judge="code", notes_state=True)
+    task, env = make(tmp_path / "b", segment_turns=3, code_facts=True, notes_judge="code", rule_book=True, notes_state=True)
+    player = SegmentPlayer()
+    out = asyncio.run(env.play_segment(task, player))
+    asked = [m for m in player.received if "END OF SEGMENT" in str(m) or "Your notes for the next segment" in str(m)]
+    assert asked and all("SURVIVAL" not in str(m) for m in asked) and any("STATE: one or two lines" in str(m) for m in asked)
+    shared = {"turn_log": "t0", "record_end": "end", "plan": "1. x", "survival": "the wall is half built", "places": "P", "next_step": "n",
+              "notes_state": True}
+    told = Writer(CrafterJudgeConfig(model="stub")).build_messages(infos=[{"node_id": "a", "trajectory": shared}], verdicts=[{}])
+    assert "\nSTATE (what the branch wrote down as known only to it):\nthe wall is half built" in told and "\nSURVIVAL:\n" not in told
