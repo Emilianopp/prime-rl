@@ -196,7 +196,8 @@ _STATE = (
 WRITE_EXAMPLE_RULE = "when energy<=2 and no near enemy and near table | do SLEEP beside the table | done energy up 2 | within 12"
 """The request's example: a rule written as it is, in any wording of its numbers, earns nothing."""
 WRITE_RULE = """\
-RULE: one rule of this game, true in EVERY world (so it names no place), or "none". One line:
+RULE: ONE rule of this game, true in EVERY world (so it names no place), or "none". One line, and only the \
+first RULE line is read:
 `when <situation> | do <what to do, naming the game's ACTION> | done <what the game will show> | within <turns>`
 - <situation> and <what the game will show> are conditions the game can check, in the language below. The \
 situation is the moment the behaviour is needed: narrow, true a few times in a segment at most.
@@ -241,6 +242,9 @@ _WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 o
 BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
 BRIEF_ASK_NEXT = ("Rewrite it only when this segment showed something it lacks or gets wrong: its milestone was "
                   "reached, a blocker it does not name, a place it has wrong.")
+WRITE_RETRY = """\
+MEMORY, still: the game could not read your {part}: {why}. Write the memory reply again inside <memory>...</memory>, in \
+the form asked above ("none" and "keep" are allowed). No <action> tag."""
 _MEMORY = re.compile(r"<memory>(.*?)(?:</memory>|\Z)", re.DOTALL | re.IGNORECASE)
 _NONE = re.compile(r"^\W*(?:none|no rule|keep|n/?a|nothing)\W*$", re.IGNORECASE)
 

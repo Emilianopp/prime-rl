@@ -61,6 +61,7 @@ from craftax_env.segments import (
     notes_request_state,
     read_write,
     WRITE_EXAMPLE_RULE,
+    WRITE_RETRY,
     write_request,
     event_log,
     continuation_prompt,
@@ -453,6 +454,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     write_judge_calls: int = Field(2, ge=1, le=3)
     """memory_writer = "policy": how many times the judge is asked about the written rules; +1 needs every call
     (the judge agreed with itself on 10 of 16 real rules, 2026-12-15)."""
+    write_retry: bool = True
+    """memory_writer = "policy": a memory reply the game cannot read (-1) gets one more try with the reason; the
+    second reply is the one scored. 13% of the base model's first replies were unreadable (2026-12-15)."""
     write_max_tokens: int = Field(1024, ge=64)
     """memory_writer = "policy": the memory reply's cap."""
     trajectory_keep: bool = False
@@ -2056,15 +2060,34 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             content, thinking, _ = reply_parts(reply, interaction.trace)
                             if logging_turns:
                                 notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
-                            got = read_write(content, thinking)
-                            write_info = {"asked": {"rule": ask_rule, "brief": ask_brief}, "raw": (content or "")[:2000],
-                                          "from": sampled_before_write}
-                            if ask_rule:
-                                write_info["rule"] = rulebook.written_rule(got["rule"], book_start, WRITE_EXAMPLE_RULE)
-                            if ask_brief:
-                                write_info["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
-                                                       else {"state": "keep", "score": 0} if not got["brief"]
-                                                       else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
+                            def written(content: str | None, thinking: str | None) -> dict[str, Any]:
+                                got = read_write(content, thinking)
+                                out = {"asked": {"rule": ask_rule, "brief": ask_brief}, "raw": (content or "")[:2000],
+                                       "from": sampled_before_write}
+                                if ask_rule:
+                                    out["rule"] = rulebook.written_rule(got["rule"], book_start, WRITE_EXAMPLE_RULE)
+                                if ask_brief:
+                                    out["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
+                                                    else {"state": "keep", "score": 0} if not got["brief"]
+                                                    else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
+                                return out
+
+                            write_info = written(content, thinking)
+                            unread = [(k.upper(), write_info[k].get("why", "")) for k in ("rule", "brief")
+                                      if (write_info.get(k) or {}).get("state") == "unreadable"]
+                            limit = cfg.player.max_total_tokens
+                            room = None if limit is None else limit - interaction.trace.num_total_tokens - 512
+                            if cfg.write_retry and unread and (room is None or room >= 256):
+                                again = WRITE_RETRY.format(part=unread[0][0], why=unread[0][1])
+                                async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                                    reply = await interaction.turn(again)
+                                if reply.terminated:
+                                    end = "terminated_at_summary"
+                                else:
+                                    content, thinking, _ = reply_parts(reply, interaction.trace)
+                                    if logging_turns:
+                                        notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
+                                    write_info = {**written(content, thinking), "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
         trace = interaction.trace
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle

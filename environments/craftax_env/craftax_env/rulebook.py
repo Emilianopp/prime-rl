@@ -139,7 +139,13 @@ def parse(text: str, deltas: bool = False) -> list[tuple] | None:
     """``underground and dark>=50 and no near enemy`` -> its atoms; None when any part is not something the game
     can check (the rule is then refused: a trigger the game cannot check would never fire). `deltas`: allow the
     "<count> up <n>" parts of a rule's consequence."""
-    parts = [p.strip() for p in re.split(r"\s+and\s+|\s*[,;&]\s*", (text or "").strip().lower()) if p.strip()]
+    text = (text or "").strip().lower()
+    # how the policy wrote floors and enemies (2026-12-15): "enemy within 6 on F1", "drink<=2 (F0)", "near enemy within 2"
+    text = re.sub(r"\(\s*(f\d)\s*\)", r" and on \1", text)
+    text = re.sub(r"(?<!and)(?<!^)\s+on (f\d)\b", r" and on \1", text)
+    text = re.sub(r"\bnear (?:an? )?enemy within\b", "enemy within", text)
+    text = re.sub(r"\b(no|not) enemy(?! within)\b", r"\1 near enemy", text)
+    parts = [p.strip() for p in re.split(r"\s+and\s+|\s*[,;&]\s*", text) if p.strip()]
     out: list[tuple] = []
     for p in parts:
         negated = re.match(r"^(?:no|not)\s+(.+)$", p)

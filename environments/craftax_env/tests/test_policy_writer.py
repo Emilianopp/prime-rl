@@ -31,6 +31,10 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     assert (got["when"], got["done"], got["within"]) == ("drink<=3 and near water", "drink up 2", 4)
     assert rb.read_written("when health<=3 and enemy within 2 | do MOVE away | done no enemy within 2")["done"] == "no enemy within 2"
     assert rb.read_written("drink when thirsty") is None
+    for said, read in (("HP<=3 and enemy within 6 on F1", "health<=3 and enemy within 6 and on F1"), ("drink<=2 and near water (F0)", "drink<=2 and near water and on F0"),
+                       ("on F0 and near enemy within 1 and sword>=1", "on F0 and enemy within 1 and sword>=1"), ("food<=2 and near plant and no enemy", "food<=2 and near plant and no near enemy")):
+        assert rb.parse(said) == rb.parse(read), said  # the policy's own ways to say a floor and an enemy
+    assert rb.parse("food<=2 or drink<=2") is None and rb.parse("no enemy within 2") == rb.parse("not enemy within 2")
     w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731
     assert w(None)["score"] == -1 and w("") == {"state": "none", "score": 0}
     assert (w("always drink water")["state"], w("always drink water")["score"]) == ("unreadable", -1)
@@ -178,6 +182,11 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
     assert "plan_next" in out["trace"].info["craftax"] or "plan_next" in out  # the notes' plan was checked as a next step
     with pytest.raises(ValueError, match="needs rule_book or world_brief"):
         make(tmp_path / "bad", segment_turns=4, memory_writer="policy")
+    retry_task, retry_env = make(tmp_path / "retry", **cfg)
+    stubborn = WritingPlayer("I think drinking is good.")
+    again = asyncio.run(retry_env.play_segment(retry_task, stubborn))
+    assert stubborn.received[-1].startswith("MEMORY, still: the game could not read your RULE: no RULE part")
+    assert again["write"]["rule"]["score"] == -1 and again["write"]["retried"] == ["no RULE part", "no BRIEF part"]
     # the offline replay's setting: no judge in the run, its inputs kept in the episode log
     kept_task, kept = make(tmp_path / "kept", segment_turns=4, code_facts=True, notes_judge="code", rule_book=True, world_brief=True,
                            memory_writer="policy", trajectory_keep=True, trajectory_light=True, trajectory_full=True, trajectory_depth=True)
