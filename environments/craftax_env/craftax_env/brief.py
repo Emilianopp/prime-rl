@@ -141,6 +141,23 @@ def says_more(new: str, current: str, names: list[str]) -> bool:
     return bool(facts_of(new, names) - facts_of(current, names))
 
 
+def says_enough(text: str, goal: str, names: list[str], least: int = 2) -> bool:
+    """Beyond its milestone's name, does the brief state at least `least` places, numbers or things of the game?
+    "MILESTONE: enter_gnomish_mines. BLOCKERS: none. BRING: nothing." was the cheapest first brief of a world, and
+    the judge paid it in 6 of 11 groups when no other brief stood beside it (2026-12-15)."""
+    return len(facts_of(text, names) - facts_of(goal, names)) >= least
+
+
+_NO_BLOCKER = re.compile(r"^\W*(?:none|nothing|n/?a|no blockers?|not? (?:any|known)|unknown)\b[^a-z0-9]*$", re.IGNORECASE)
+
+
+def of_this_world(text: str) -> bool:
+    """The brief says something of THIS world: a place, or a blocker that happened. "Find the ladder down. BLOCKERS:
+    none. BRING: a sword and food." fits every world, and the judge paid it as a first brief in 7 of 12 groups
+    (2026-12-15)."""
+    return bool(_PLACE.search(text or "")) or not _NO_BLOCKER.match(_line(text, "BLOCKERS") or "none")
+
+
 def write(briefs: JsonFile, text: str, base_version: int, node: str | None = None) -> bool:
     """Replace the brief if nobody did since the judge read version `base_version` (two branches of one world can
     be judged at once: the later call's brief is dropped, and its judge sees the newer one next time)."""

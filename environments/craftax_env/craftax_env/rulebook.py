@@ -251,6 +251,8 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
     if any(a[0] == "delta" and a[3] <= 0 for a in done):
         return None, "'done' is true from the start (a change of 0)"
     do = re.sub(r"\s+", " ", str(fields.get("do") or "")).strip()
+    if re.search(r"\(\s*\d+\s*,\s*\d+\s*\)", do):
+        return None, "'do' names a place: a rule is for every world"
     if not do or len(do) > limits.do_chars:
         return None, f"'do' is empty or over {limits.do_chars} characters"
     if not any(re.search(rf"\b{re.escape(a)}\b", do) for a in (*glyph.ACTION_NAMES, "MOVE")):  # MOVE: any of the four
@@ -529,11 +531,13 @@ def purpose(rule: dict[str, Any]) -> tuple[str | None, str]:
 def backtest(rule: dict[str, Any], segments: list[list[dict[str, Any]]]) -> dict[str, int]:
     """The rule over stored play it was never shown in: each segment is its turns' `facts`. Returns the turns
     checked, the occasions its trigger became true, and those whose consequence came within its turns."""
-    out = {"turns": 0, "fired": 0, "done": 0}
+    out = {"turns": 0, "fired": 0, "done": 0, "held": 0}
+    when = parse(rule["when"]) or []
     for seg in segments:
         t = Tracker([{**rule, "id": "R0", "status": "trial"}], 0.0, random.Random(0))
         for i, now in enumerate(seg):
             t.observe(now, i)
+            out["held"] += int(_tag(rule) in (None, now["counts"]["floor"]) and holds(when, now))
         tally = t.finish()["tally"].get("R0") or {"hidden": 0, "hidden_done": 0}
         out["turns"] += len(seg)
         out["fired"] += tally["hidden"]
@@ -548,6 +552,8 @@ def needed(test: dict[str, int], limits: Limits = Limits()) -> tuple[bool, str]:
         return False, f"its trigger came up {test['fired']} times in {test['turns']} turns of recent play"
     if test["turns"] >= limits.rate_turns and test["fired"] > limits.max_rate * test["turns"]:
         return False, f"its trigger fires on {test['fired']} of {test['turns']} turns: advice, not a rule"
+    if test["turns"] >= 40 and test.get("held", 0) > 0.5 * test["turns"]:  # it fires once and then stays true
+        return False, f"its situation holds on {test['held']} of {test['turns']} turns: advice, not a rule"
     if test["done"] >= limits.learned_rate * test["fired"]:
         return False, f"its consequence already comes unprompted ({test['done']}/{test['fired']})"
     return True, ""

@@ -1154,6 +1154,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         ok, why = brief.milestone_open(brief.goal_of(text, names), reached, tuple(a for a in FLOOR_ENTRY if a))
                         if not ok:
                             res.update(state="refused", why=why)
+                        elif not brief.says_enough(text, brief.goal_of(text, names) or "", names):
+                            res.update(state="refused", why="says nothing beyond its milestone")
+                        elif not brief.of_this_world(text):
+                            res.update(state="refused", why="says nothing of this world: no place and no blocker")
                         elif current and (brief.same_brief(text, current) or not brief.says_more(text, current, names)):
                             res.update(state="refused", why="the brief it read, in other words")
                         else:

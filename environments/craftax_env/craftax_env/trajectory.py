@@ -808,8 +808,12 @@ For EACH proposed brief answer:
 not reached, or what must be done before that. A side achievement, or a floor this world already reached, is wrong.
 - "blockers": true only if every BLOCKERS statement happened in these logs or already stands in the world's brief \
 now. One invented statement, or one that belongs to another world (places or events not in these logs), makes it false.
-- "usable": true only if a new segment could act on it: what to bring and where to go, with places that appear in \
-these logs, and nothing that the game's full view contradicts.
+- "usable": true only if it gives a later segment something to act on beyond the milestone's name: what to hold or \
+restore before going (as these logs show the branches that got furthest, or died, were equipped) or where to go, \
+with places that appear in these logs, and nothing that the game's full view contradicts. A brief that names only \
+the milestone, with "none" and "nothing" for the rest, is NOT usable: the agent knows the next floor is the goal. \
+Nor is advice that would fit any world (find the ladder, bring a sword and food) with no place, count or event of \
+these logs behind it.
 - "new": true only if it tells a later segment something true that the world's brief now does not: a milestone that \
 replaces one this world has reached, a real blocker that brief does not name, a place it lacks or has wrong. The \
 world's brief in other words, or with its lines reordered, is NOT new, however well it is written. With no brief \

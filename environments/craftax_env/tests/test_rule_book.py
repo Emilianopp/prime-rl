@@ -103,7 +103,7 @@ def test_a_rule_is_worth_writing_only_with_a_purpose_and_room():
             [thirsty(3, False), thirsty(2), thirsty(3)],                    # fired, drank on the next turn
             [thirsty(9)]]
     test = rb.backtest(drink, play)
-    assert test == {"turns": 9, "fired": 2, "done": 1}
+    assert test == {"turns": 9, "fired": 2, "done": 1, "held": 5}
     assert rb.needed(test)[1].startswith("its trigger came up 2 times")
     assert rb.needed({"turns": 5000, "fired": 40, "done": 10}) == (True, "")
     assert "already comes unprompted" in rb.needed({"turns": 5000, "fired": 40, "done": 30})[1]

@@ -40,6 +40,13 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     good = w(DRINK)
     assert (good["state"], good["score"], good["purpose"]) == ("candidate", 0, "vital") and good["rule"]["within"] == 4
     assert w(segments.WRITE_EXAMPLE_RULE)["why"] == "the request's example"
+    placed = w("when drink<=3 | do Go to the water at F0 (27,26) and DO | done drink up 2")
+    assert (placed["state"], placed["score"]) == ("refused", 0) and "names a place" in placed["why"]
+    always = rb.check_rule(rb.read_written("when health>=1 | do PLACE_TORCH | done seen up 8 | within 6"))[0]
+    seg = [{"counts": {**dict.fromkeys(rb.COUNTS, 0), "health": 9, "seen": 10 * i, "floor": 1}, "near": [], "enemy": None, "night": False,
+            "asleep": False, "ladder_open": False, "ladder_seen": False, "on_ladder": False} for i in range(40)]
+    test = rb.backtest(always, [seg, seg, seg, seg])
+    assert test["held"] == 160 and "holds on 160 of 160 turns: advice" in rb.needed({**test, "fired": 4, "done": 0})[1]
     assert w("when energy<=1 and near table and no near enemy | do SLEEP | done energy up 3 | within 9")["why"] == "the request's example"
     assert "no purpose" in w("when stone>=3 and no near enemy | do PLACE_STONE | done stone down 1 | within 2")["why"] or \
         w("when stone>=3 and no near enemy | do PLACE_STONE | done stone down 1 | within 2")["state"] == "refused"
@@ -95,6 +102,11 @@ def test_a_brief_needs_an_open_milestone_and_new_words():
     assert not brief.says_more(reworded, a, names)  # the same places, numbers and things in other words
     assert brief.says_more(a.replace("a stone sword", "a stone sword and 2 torches"), a, names)
     assert brief.says_more(a.replace("(5,6)", "(30,12)"), a, names)
+    assert not brief.says_enough("MILESTONE: enter_gnomish_mines.\nBLOCKERS: none.\nBRING: nothing.", "enter_gnomish_mines", names)
+    assert brief.says_enough(a, "enter_gnomish_mines", names)
+    generic = "MILESTONE: enter_gnomish_mines: find the ladder down.\nBLOCKERS: none.\nBRING: a sword and food."
+    assert not brief.of_this_world(generic)
+    assert brief.of_this_world(a) and brief.of_this_world(generic.replace("the ladder down", "the ladder at F1 (5,6)"))
     assert brief.same_brief(a, a.replace("zombies at 3 HP", "Zombies, at 3 hp")) and not brief.same_brief(
         a, "MILESTONE: enter_gnomish_mines: the ladder is in the east room.\nBLOCKERS: I starved at 5 kills.\nBRING: food above 6.")
 
@@ -207,13 +219,13 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
 
     thirsty = [{"counts": {**dict.fromkeys(rb.COUNTS, 0), "health": 9, "food": 9, "energy": 9, "drink": d, "floor": 0},
                 "near": ["water"] if d <= 3 else [], "enemy": None, "night": False, "asleep": False, "ladder_open": False,
-                "ladder_seen": False, "on_ladder": False} for d in (5, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3)]  # thirsty by water, not drinking
+                "ladder_seen": False, "on_ladder": False} for d in [5] * 10 + [3] * 6 + [5] * 10 + [3] * 8 + [5] * 6]  # twice thirsty by water, not drinking
     food = "when food<=3 and near plant | do Face the ripe plant and DO to eat | done food up 2 | within 4"
     wood = "when wood<1 and near tree | do Face the tree and DO | done wood up 1 | within 3"
     own = [  # A: a rule the judge wavers on + the brief it picks; B: a rule it holds + false blockers; C: none, keep
-        {"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: the ladder.\nBLOCKERS: none.\nBRING: a sword."}},
+        {"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: the ladder.\nBLOCKERS: night came at turn 30.\nBRING: a wood sword and 2 torches."}},
         {"rule": rb.written_rule(DRINK.replace("drink<=3", "drink<=4"), book()),
-         "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: by the lake.\nBLOCKERS: a troll killed me.\nBRING: food."}},
+         "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: by the lake.\nBLOCKERS: a troll killed me.\nBRING: food above 6 and a sword."}},
         {"rule": {"state": "none", "score": 0}, "brief": {"state": "keep", "score": 0}}]
 
     def group(parent, writes, version=0, current=""):
