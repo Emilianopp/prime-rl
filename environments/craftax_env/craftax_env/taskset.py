@@ -22,6 +22,7 @@ import gc
 import json
 import logging
 import os
+import random
 import time
 import uuid
 from collections import Counter
@@ -70,7 +71,7 @@ from craftax_env.segments import (
     with_memory_request,
     with_notes_protocol,
 )
-from craftax_env import guide, guide_check, turn_log, world
+from craftax_env import brief, guide, guide_check, rulebook, turn_log, world
 from craftax_env.adherence import AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan, fix_plan_places
@@ -390,6 +391,24 @@ class CraftaxEnvConfig(vf.EnvConfig):
     floor_guide_every: int = 16
     """floor_guide: how many turns apart the guide of a floor the system prompt does not hold is shown again. Keep it
     below the eviction window's max_turns (r20-1 in the runs) so one copy is always live."""
+    rule_book: bool = False
+    """The rule book (rulebook.py, docs/craftax-judge-memory.md): rules the judge compiled from sibling branches,
+    one book for every world of the run (``<state_dir>/rule_book``). The game checks every live rule's trigger at
+    each observation and shows an active rule on the turn its trigger becomes true, on `rule_show_share` of those
+    occasions; it then watches whether the rule's consequence comes within its turns. With the trajectory judge on,
+    the judge may add one rule per sibling-group call and sees which rules fired in each branch."""
+    rule_show_share: float = Field(0.5, ge=0.0, le=1.0)
+    """rule_book: the chance an active rule is shown on an occasion its trigger fires. The hidden occasions are
+    what a rule is kept or dropped by, and where the policy is paid for acting with no rule shown."""
+    rule_weight: float = Field(0.0, ge=0.0)
+    """rule_book: weight of the `rules` reward, the share of the segment's closed occasions of active and learned
+    rules whose consequence came, shown or not. No term for a segment in which none closed."""
+    world_brief: bool = False
+    """The world brief (brief.py): the judge's MILESTONE / BLOCKERS / BRING lines for one world, shared by every
+    branch of its tree (``<state_dir>/world_brief/<seed>.json``) and read in the system prompt. The trajectory
+    judge's sibling-group call may replace it. Needs trajectory_weight > 0."""
+    world_brief_words: int = Field(120, ge=20)
+    """world_brief: a longer brief is refused."""
     exploration_aid: bool = False
     """Show GlyphBench's [Exploration Aid] (navigation.py: visits, recent route, frontiers, last-seen
     features on this floor, computed from the observations) after every observation, as its Pro harness
@@ -650,6 +669,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_guide_strict needs trajectory_guide")
         if self.judge_search_weight > 0 and not self.trajectory_full:
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
+        if self.rule_book and not (self.state_dir and (self.segment_turns is not None or self.segment_tokens is not None)):
+            raise ValueError("rule_book needs segments and state_dir (the book is a file under it)")
+        if self.rule_weight > 0 and not self.rule_book:
+            raise ValueError("rule_weight > 0 needs rule_book")
+        if self.world_brief and not (self.state_dir and self.trajectory_weight > 0):
+            raise ValueError("world_brief needs state_dir and trajectory_weight > 0 (the trajectory judge writes it)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
         if self.torch_feedback and not self.action_feedback:
@@ -941,7 +966,40 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
-                                     search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight)
+                                     search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
+                                     writes=self._judge_writes if cfg.rule_book or cfg.world_brief else None)
+
+    def _rule_book(self) -> rulebook.JsonFile:
+        book = self.__dict__.get("_rule_book_obj")
+        if book is None:
+            book = self.__dict__["_rule_book_obj"] = rulebook.open_book(self.config.state_dir)
+        return book
+
+    def _judge_writes(self, infos: list[dict[str, Any]], proposed: dict[str, Any]) -> dict[str, Any]:
+        """What the leader of a sibling-group call does with the judge's rule and brief: check, then store. Returns
+        what happened to each (the verdict's ``writes``); a refusal carries its reason."""
+        cfg, out = self.config, {}
+        shared = infos[0]["trajectory"]
+        node = str(infos[0].get("node_id"))
+        if cfg.rule_book and proposed.get("rule") is not None:
+            limits = rulebook.Limits()
+            rule, why = rulebook.check_rule(proposed["rule"], limits)
+            rid = None
+            if rule is not None:
+                def enter(doc: dict[str, Any]) -> tuple[tuple[str | None, str], list[dict[str, Any]]]:
+                    got = rulebook.propose(doc, rule, limits, {"seed": shared.get("seed"), "node": node})
+                    return got, [{"rule": got[0], "entered": rule}] if got[0] else []
+                rid, why = self._rule_book().update(enter)
+            out["rule"] = {"id": rid, "refused": why, "proposed": proposed["rule"]}
+        if cfg.world_brief and proposed.get("brief") is not None and "brief" in shared:
+            seen = "\n".join([shared["places"], shared["brief"]["text"], str(infos[0].get("record_before") or ""),
+                              *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos)])
+            text, why = brief.check_brief(proposed["brief"], seen, cfg.world_brief_words)
+            written = text is not None and brief.write(brief.open_briefs(cfg.state_dir, int(shared["seed"])), text,
+                                                       int(shared["brief"]["version"]), node)
+            out["brief"] = {"written": bool(written), "refused": why or ("" if written else "a newer brief was written meanwhile"),
+                            "proposed": proposed["brief"]}
+        return out
 
     def _judged(self, result: dict[str, Any]) -> None:
         trace = result["trace"]
@@ -1301,6 +1359,28 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if cfg.floor_guide and (section := guide.floor_guide_section(game.floor)):
             task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{section}")
         floor_noted: dict[str, Any] = {"floor": None, "turn": 0, "at": 0, "shown": 0}
+        # rule_book: the live rules as this segment starts (a rule entered meanwhile waits for the next segment)
+        rule_tracker, rules_start, rule_lines = None, [], 0
+        if segmented and cfg.rule_book:
+            rules_start = rulebook.live(await asyncio.to_thread(self._rule_book().read))
+            rule_tracker = rulebook.Tracker(rules_start, cfg.rule_show_share, random.Random())
+            task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{rulebook.SYSTEM_NOTE}")
+        # world_brief: this world's long-term goal, the same text for every branch of its tree
+        brief_start = None
+        if segmented and cfg.world_brief:
+            brief_start = await asyncio.to_thread(brief.open_briefs(cfg.state_dir, seed).read)
+            if brief_start["text"]:
+                task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{brief.BLOCK.format(text=brief_start['text'])}")
+
+        def rules_fire(reply: int) -> list[str]:
+            """rule_book: the rules whose trigger just became true and that this branch is shown, added to the
+            game's message (what the next observation carries)."""
+            if rule_tracker is None:
+                return []
+            lines = rule_tracker.observe(rulebook.facts(game, explored), reply)
+            if lines:
+                game.message = " ".join([game.message, *lines]).strip()
+            return lines
 
         def aid() -> str | None:
             blocks = [exploration_aid(nav, game.floor) if nav is not None and cfg.exploration_aid else None]
@@ -1353,9 +1433,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if cfg.trajectory_guide_strict:
                     traj_start["guide_strict"] = True
                 guide_track = {"floor": game.floor, "start": guide_check.state(game), "descents": [], "sleeps": []}
+            if rule_tracker is not None:
+                traj_start["rules"] = "\n".join(rulebook.rule_row(r) for r in rules_start
+                                                if r.get("floor") in (None, game.floor)) or "(none yet)"
+            if brief_start is not None:
+                traj_start["brief"] = {"text": brief_start["text"], "version": int(brief_start["version"])}
+            traj_start["seed"] = seed
             traj_cells = int(explored.sum())
             traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply
             traj_torches = 0
+        rule_lines += len(await asyncio.to_thread(rules_fire, 0))
         opening = await asyncio.to_thread(glyph.user_turn, game, reasoning, max_actions, True, example, aid(), show_visible)
         total, done, end = 0.0, False, "terminated"  # terminated: the run stopped answering
         forfeits: Counter[str] = Counter()
@@ -1591,6 +1678,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     at = await asyncio.to_thread(game.respawn, cfg.death_inventory, safe_radius)
                     # a hostile within 8 tiles of the respawn cell, whatever the strategy (as crafter-env logs it)
                     deaths.append({**where, "respawn": list(at), "respawn_hostile": game.hostile_near(at, 8)})
+                    if rule_tracker is not None:
+                        rule_tracker.died(turns)
                     if segmented:
                         timeline.add(where["turn"], f"died at {glyph.place(where['floor'], where['pos'])}; respawned at {glyph.place(0, at)}")
                     if adherence is not None:
@@ -1639,6 +1728,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     break
                 if nav is not None:
                     await asyncio.to_thread(observe_game, nav, game)
+                shown_rules = await asyncio.to_thread(rules_fire, turns)
+                if shown_rules:
+                    rule_lines += len(shown_rules)
+                    if turn_rows:
+                        turn_rows[-1]["rules"] = shown_rules
                 observation = await asyncio.to_thread(glyph.user_turn, game, reasoning, max_actions, True, example, aid(), show_visible)
                 # The cut comes before the next action is sampled: the last observation goes
                 # to the model with the notes request instead.
@@ -1709,6 +1803,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if reply.terminated:
                     end = "terminated_at_summary"
         trace = interaction.trace
+        rules_done = rule_tracker.finish() if rule_tracker is not None else None
+        if rules_done is not None and rules_done["tally"]:  # this segment's counts, and any rule they settle
+            await asyncio.to_thread(self._rule_book().update,
+                                    lambda doc: (None, rulebook.record(doc, rules_done["tally"], rulebook.Limits())))
         notes_masked = {"turn": 0, "mid": 0, "tokens": 0}
         if segmented and not cfg.train_on_notes:
             notes_masked = mask_notes_from_loss(trace, sampled_before_notes if sampled_before_notes is not None else 10**9)
@@ -1800,6 +1898,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 trace.record_reward("light", float(dark_uncovered), cfg.light_weight)
             if cfg.memory_weight > 0 and memory_checked is not None:
                 trace.record_reward("memory", memory_checked.score, cfg.memory_weight)
+            if cfg.rule_weight > 0 and rules_done is not None and rules_done["score"] is not None:
+                trace.record_reward("rules", rules_done["score"], cfg.rule_weight)
         else:
             reward = score / glyph.MAX_RETURN - cfg.death_penalty * len(deaths)
             trace.record_reward(f"craftax_{cfg.reward}", reward, 1.0)
@@ -1809,6 +1909,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "total_env_reward": total,
                 "achievement_score": game.achievement_score,
                 "deaths": float(len(deaths)),
+                **({"rules_live": float(len(rules_start)), "rules_fired": float(sum(t["fired"] for t in rules_done["tally"].values())),
+                    "rules_shown": float(rules_done["shown"]), "rule_lines": float(rule_lines),
+                    "rules_closed": float(len(rules_done["occasions"])),
+                    **({"rules_score": float(rules_done["score"])} if rules_done["score"] is not None else {})}
+                   if rules_done is not None else {}),
+                **({"world_brief_version": float(brief_start["version"])} if brief_start is not None else {}),
                 "forfeits": float(sum(forfeits.values())),
                 "first_try_forfeits": float(sum(first_try.values())),
                 "forfeit_penalized": float(forfeit_penalized),
@@ -1857,6 +1963,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             }
         )
         info = {
+            **({"rules": rules_done} if rules_done is not None else {}),
             "achievements": achievements,
             "unlocked_at": unlocked_at,
             "turns": turns,
@@ -1907,6 +2014,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 record_end = record or game_record(game, stations=stations, record_stations=cfg.record_stations, depth=depth,
                                                    first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory)
                 info["trajectory"] = {**traj_start, "turn_log": turn_log_text(traj_rows), "record_end": record_end}
+                if rules_done is not None:
+                    info["trajectory"]["rules_fired"] = rulebook.fired_text(rules_done["occasions"], {r["id"]: r for r in rules_start})
                 if cfg.trajectory_condition > 0:
                     info["trajectory"]["condition"] = condition_of(game.snapshot(), len(deaths) + ended_dead)
                 if cfg.trajectory_light and traj_light:
