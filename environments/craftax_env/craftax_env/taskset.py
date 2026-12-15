@@ -1141,7 +1141,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             names = glyph.achievement_names()
             current = shared["brief"]["text"]
             seen = "\n".join([shared["places"], current, str(infos[0].get("record_before") or ""),
-                              *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos)])
+                              *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos),
+                              *(str(w.get("places") or "") for w in writes)])  # and what each branch had seen by its end
             furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
             reached = set(furthest.get("achievements") or [])
             ask_b: list[tuple[int, str]] = []
@@ -2258,7 +2259,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             }
         )
         if write_info is not None:
-            write_info.update(facts=seg_facts, achievements=sorted(game.achievements), floor=int(game.floor))
+            # places: the KNOWN PLACES and event log its notes turn showed (what a brief of this branch may name)
+            write_info.update(facts=seg_facts, achievements=sorted(game.achievements), floor=int(game.floor), places=facts or "")
         info = {
             **({"rules": rules_done} if rules_done is not None else {}),
             **({"write": write_info} if write_info is not None else {}),

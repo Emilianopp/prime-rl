@@ -121,7 +121,9 @@ def test_the_plan_is_paid_for_its_next_step():
     explored[0] |= game.visible()[1]
     step = lambda *plan, **kw: check_plan(game, explored, list(plan), next_check=True, **kw)  # noqa: E731
     far = step("1. enter_dungeon at the ladder - done when the HUD shows Floor: 1")
-    assert far.next == 0.0 and "not seen" in far.next_why  # the collapsed plan: the ladder is not even seen
+    assert far.next == 0.0 and "comes before the ladder" in far.next_why  # the collapsed plan: no kit, the ladder not even seen
+    wood = step("1. collect_wood from the trees - done when Wood:4")
+    assert (wood.next, wood.next_kind) == (1.0, "supply")  # the first step of the F0 kit
     assert step("1. collect wood, make a pickaxe, kill 8 and descend the ladder - done when Floor: 1").next == 0.0  # one thing
     assert "subgoal 1 as the next step: no" in far.text()
     game.state = game.state.replace(player_drink=game.state.player_drink * 0 + 1)

@@ -120,7 +120,10 @@ def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tup
         from craftax_env import brief as brief_mod
 
         goal = extra.get("goal") or (FLOOR_ENTRY[game.floor + 1] if game.floor + 1 < len(FLOOR_ENTRY) else None)
-        score, kind, why = next_step(game, explored, subgoals, goal, brief_mod.prep_of(brief, names) if brief else set())
+        prep = brief_mod.prep_of(brief, names) if brief else set()
+        if game.floor == 0:  # the F0 guide's kit for going down, whatever the brief says (guide_check.f0_kit)
+            prep = prep | F0_KIT
+        score, kind, why = next_step(game, explored, subgoals, goal, prep)
         extra.update(next=score, next_kind=kind, next_why=why)
     return PlanCheck(feasible=ok / named if named else None, on_path=on_path, critical=achs, lines=lines,
                      on_track=on_track, target=target, target_n=target_n, **extra)
@@ -186,6 +189,9 @@ _TIER = {"make_wood_sword": ("sword", 1), "make_stone_sword": ("sword", 2), "mak
          "make_diamond_sword": ("sword", 4), "make_wood_pickaxe": ("pickaxe", 1), "make_stone_pickaxe": ("pickaxe", 2),
          "make_iron_pickaxe": ("pickaxe", 3), "make_diamond_pickaxe": ("pickaxe", 4)}
 _COMPASS = {"north": (-1, 0), "south": (1, 0), "east": (0, 1), "west": (0, -1)}
+F0_KIT = frozenset({"make_stone_pickaxe", "make_stone_sword"})
+"""On the surface these come before the ladder: without them "collect wood" and "make a pickaxe" were no step toward
+enter_dungeon (23% and 15% of the base model's plans on the 95 saves, 2026-12-15) and only the descent was."""
 SEARCH_REACH = 16
 """A search direction must have ground the agent has not seen within this many tiles that way."""
 _CLAUSE = re.compile(r",|;|\band\b|\bthen\b|\bbefore\b|\bafter\b|->|\+", re.IGNORECASE)
@@ -284,11 +290,11 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
         if "ladder" in things and (s.achievement in entries or s.thing in ("ladder down", "ladder")):
             if seen and opened:
                 if missing:
-                    return 0.0, "", f"the brief's BRING is not in hand ({', '.join(missing)}): that comes before the descent"
+                    return 0.0, "", f"what to hold first is not in hand ({', '.join(missing)}): that comes before the descent"
                 return 1.0, "descend", ""
             if not seen:
                 if missing:  # "search for the ladder to the east" passed on 43% of the saved states
-                    return 0.0, "", f"the brief's BRING is not in hand ({', '.join(missing)}): that comes before the ladder"
+                    return 0.0, "", f"what to hold first is not in hand ({', '.join(missing)}): that comes before the ladder"
                 return (1.0, "search", "") if directed else (0.0, "", "the ladder is not seen: name a direction or place with unseen ground")
             return 0.0, "", f"the ladder is seen but closed ({int(snap['kills'])}/8 kills): the kills come first"
     targets = [a for a in [*sorted(prep), *([] if goal in FLOOR_ENTRY else [goal])] if not _held(a, game, caps, items)]
