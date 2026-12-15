@@ -1266,6 +1266,19 @@ def torch_retry(text: str) -> str:
     return f"{text} Try another cell."
 
 
+WATER_CROSS = "Water can be crossed: PLACE_STONE on it, then mine the stone."
+_WATER_BUMP = re.compile(r"^MOVE_[A-Z]+: blocked by water; ")
+
+
+def water_cross(text: str, stone: int) -> str:
+    """env.water_feedback: the feedback of a move that water blocked also says how water is crossed, when the player
+    holds stone. The game's text reads like a wall's ("blocked by water; now facing right"): on floor 3 a trained
+    player faced water with ~30 stone in hand on 1,956 turns and placed a stone on 19 of them, and walked into the
+    water 887 times (Lynx wmguide40 40162-64, 2026-12-15). A player with no stone, and other feedback, get the
+    game's text as it is. Lava is left alone."""
+    return f"{text} {WATER_CROSS}" if stone > 0 and _WATER_BUMP.match(text) else text
+
+
 def oracle_ladder_line(game: CraftaxGame) -> str | None:
     """env.oracle_ladder (test only): where this floor's down-ladder is and whether it is open (None: no down-ladder)."""
     import craftax.craftax.constants as C
