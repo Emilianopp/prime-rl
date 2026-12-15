@@ -948,6 +948,7 @@ def apply_trajectory(
                            "judge_backend": verdict.get("judge_backend"),
                            **({"search_value": info.get("search_value")} if "prospect" in verdict else {}),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
+                           **({"writes": verdict["writes"]} if "writes" in verdict and verdict["branch"] == "A" else {}),
                            "at": time.time(), **timing, **(cost or {})})
     return score
 
