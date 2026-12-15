@@ -118,6 +118,8 @@ a quarter of its grading answers at medium effort failed to parse without that.
 | `world_brief_words` | 120 | a longer brief is refused |
 | `judge_write_share` | 0.25 | share of graded groups that get the writer's call (always, while the world has no brief) |
 | `judge_write_effort` | high | Codex reasoning effort of the writer's call |
+| `notes_state` | false | the notes are PLAN + STATE: no SURVIVAL rules from the policy; STATE is what only this branch knows |
+| `plan_brief` | false | the code plan check holds the plan to the brief's MILESTONE and to urgent vitals; the notes reward uses it |
 | `rule_form` | rule | `advice` / `outcome`: the replay test's arms: the active rules listed once in the system prompt (as `When ...: do`, or as their `why` lines), nothing shown at the trigger |
 | `rule_book_frozen` | false | read the book, never write counts or statuses (replay tests, evaluation) |
 
@@ -129,15 +131,42 @@ every occasion: rule, turn, shown, done).
 
 With `advantage_mode = "per_term"` give `rules` a std floor (`term_std_floor`), as for progress.
 
+## The notes (`notes_state`, `plan_brief`)
+
+With the rule book on, the policy stops writing rules. The notes request asks for PLAN and STATE
+(`segments.notes_request_state`): STATE is one or two lines of what only this branch knows and the game's record
+will not show (work left half done, what failed here, why it left the plan). The judge and the writer read it
+where they read SURVIVAL before.
+
+The brief gives the plan something to be right about. The writer begins MILESTONE with the game's name of the
+achievement (`enter_sewers: ...`); under `plan_brief` a brief that names none is refused. At the notes turn the
+code plan check (`plan_check.against_brief`) adds:
+
+- `on_goal`: 1 if the first subgoal works toward that achievement, 0.5 if only the second does, else 0. Working
+  toward it: the achievement itself, a step, material run or search of its requirement chain, an earlier floor on
+  the way down, the kills that open this floor's ladder, or something the BRING line asks to hold.
+- `vital_first`: with food, drink or energy at 2 or less, whether subgoal 1 restores one of them (that subgoal is
+  then set aside for `on_goal`).
+
+The notes reward's code half becomes mean(feasible, on_goal), halved in its second part when an urgent vital is
+left out; with no goal in the brief, or one this lineage already has, it stays mean(feasible, on_track).
+
+## A rule's counts age
+
+At `Limits.window` (144) shown or hidden occasions a rule's four occasion counts are halved, so the older half
+weighs half. A learned rule whose consequence, unshown, falls 0.15 below `learned_rate` is active again. `propose`
+refuses a rule with the floor, trigger kinds and consequence of one the book has (`signature`: thresholds
+aside), and a consequence that is a change of 0.
+
 ## Not built yet
 
-- The notes keep their PLAN + SURVIVAL form. Moving durable SURVIVAL rules to the book and checking the PLAN
-  against the brief at write time are the next steps on the notes side.
-- The judge writes only in the RL pipeline's group call, not in the in-env beam.
-- A rule's counts are never aged, though the policy changes under them.
-- A resumed run must carry `rule_book/` and `world_brief/` with its state dir.
+- The judge's writer runs only in the RL pipeline's group call, not in the in-env beam.
 - The writer's budget: at `judge_write_share` 0.25 it adds a quarter to the judge's calls (Codex's weekly limit
   is what binds a run).
-- The condition language has no distance to the ladder (`near ladder` was refused twice in the first 16 rules).
+- The condition language has no distance to the ladder (`near ladder` was refused in 6 of 42 proposals).
+- `rules` uses the default std floor of the per-term advantage (0.1): its values are shares of a few occasions.
+- No training run yet. Job knobs (Mila `craftax.eval.mila.sbatch`): RULE_BOOK, RULE_SHOW_SHARE, RULE_WEIGHT,
+  WORLD_BRIEF, JUDGE_WRITE_SHARE, JUDGE_WRITE_EFFORT, NOTES_STATE, PLAN_BRIEF; a resume copies `states/rule_book`
+  and `states/world_brief`.
 
 Tests: `environments/craftax_env/tests/test_rule_book.py`.
