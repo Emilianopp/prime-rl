@@ -379,6 +379,90 @@ def signature(rule: dict[str, Any]) -> tuple:
     return (_tag(rule), tuple(sorted(map(str, {kind(a) for a in when if a[:2] != ("count", "floor")}))), rule["done"])
 
 
+def _kinds(cond: list[tuple]) -> frozenset:
+    """What a condition looks at, its numbers and the floor aside."""
+    def kind(a: tuple) -> tuple:
+        return ("not", kind(a[1])) if a[0] == "not" else (a[0],) if a[0] == "enemy" else (a[0], a[1])
+    return frozenset(map(str, (kind(a) for a in cond if a[:2] != ("count", "floor"))))
+
+
+def _results(done: list[tuple]) -> frozenset:
+    """What a consequence asks for: each count and which way it goes, as a change or as a level (`drink up 2` and
+    `drink>=6` are one result, `floor up 1` and `floor down 1` are two); the other atoms as `_kinds` reads them."""
+    out = set()
+    for a in done:
+        if a[0] == "delta":
+            out.add((a[1], a[2]))
+        elif a[0] == "count":
+            out.add((a[1], "up" if a[2] in (">=", ">") else "down" if a[2] in ("<=", "<") else "="))
+        else:
+            out |= _kinds([a])
+    return frozenset(out)
+
+
+def same_rule(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """`signature` made loose, for a WRITER that is paid for a new rule (`memory_writer = "policy"`): the same rule
+    is also one whose consequence asks for the same things (`_results`: `drink up 1`, `drink up 3`, `drink>=6`) and
+    whose trigger is the other's with parts added or dropped, on any floor. The policy-written lines of wmguide40
+    were paid above the sibling mean for a line the list already held in other words (steps 1-50 -> 151-200:
+    "supported, already said" 12% -> 25% of the lines, "supported and new" 3.3% -> 1.5%)."""
+    if signature(a) == signature(b):
+        return True
+    done_a, done_b = _results(parse(a["done"], deltas=True) or []), _results(parse(b["done"], deltas=True) or [])
+    when_a, when_b = _kinds(parse(a["when"]) or []), _kinds(parse(b["when"]) or [])
+    return done_a == done_b and (when_a <= when_b or when_b <= when_a)
+
+
+_WRITTEN = re.compile(r"^\s*(?:\d+[.)]\s*)?when\b[:\s]+(?P<when>.+?)\s*[|;,]?\s*(?:->\s*)?\bdo\b[:\s]+(?P<do>.+?)\s*[|;,]?\s*"
+                      r"(?:->\s*)?\bdone\b(?:\s+when\b)?[:\s]+(?P<done>.+?)\s*$", re.IGNORECASE)
+_WITHIN = re.compile(r"\s*[|;,]?\s*(?<!enemy)\s+within\b[:\s]*(\d+)(?:\s+(?:turns?|replies))?\s*\.?\s*$", re.IGNORECASE)
+
+
+def read_written(line: str) -> dict[str, Any] | None:
+    """The policy's one-line rule (`when <situation> | do <what> | done <what the game shows> | within <turns>`)
+    as the fields `check_rule` takes; None when the line has not the three parts. The floor is said in the
+    situation ("on F2"), so the rule itself carries no floor tag."""
+    line = re.sub(r"\s+", " ", (line or "").replace("`", "")).strip()
+    within = None
+    said = _WITHIN.search(line)
+    if said:
+        within, line = int(said.group(1)), line[:said.start()]
+    m = _WRITTEN.match(line)
+    if not m:
+        return None
+    return {"floor": None, "when": m.group("when").strip(" |;,"), "do": m.group("do").strip(" |;,"),
+            "done": m.group("done").strip(" |;,."), "within": within, "why": ""}
+
+
+def written_rule(line: str | None, book: dict[str, Any], example: str = "") -> dict[str, Any]:
+    """What one branch can tell of the rule its policy wrote (`memory_writer = "policy"`): {"state", "score", ...}.
+    unreadable (-1): no RULE part, not the three-part line, or a situation or result the game cannot check;
+    none (0): "none"; refused (0): the request's example, a rule the book has (`same_rule`), a `do` that names no
+    action, or a result with no purpose; candidate (0 so far): its "rule" goes on to the group's checks."""
+    if line is None:
+        return {"state": "unreadable", "score": -1, "why": "no RULE part"}
+    if not line:
+        return {"state": "none", "score": 0}
+    shown = line[:300]
+    fields = read_written(line)
+    if fields is None:
+        return {"state": "unreadable", "score": -1, "why": "not `when ... | do ... | done ...`", "line": shown}
+    rule, why = check_rule(fields)
+    if rule is None:
+        return {"state": "refused" if why.startswith("'do'") else "unreadable", "score": 0 if why.startswith("'do'") else -1,
+                "why": why, "line": shown}
+    sample = check_rule(read_written(example) or {})[0] if example else None
+    if sample is not None and same_rule(rule, sample):
+        return {"state": "refused", "score": 0, "why": "the request's example", "line": shown}
+    old = known_as(book, rule, loose=True)
+    if old is not None:
+        return {"state": "refused", "score": 0, "why": f"the book has it as {old['id']} ({old['status']})", "line": shown}
+    kind, why = purpose(rule)
+    if kind is None:
+        return {"state": "refused", "score": 0, "why": why, "line": shown}
+    return {"state": "candidate", "score": 0, "rule": rule, "purpose": kind, "line": shown}
+
+
 MATERIALS = ("wood", "stone", "coal", "iron", "diamond", "sapphire", "ruby", "sapling")
 GEAR = ("pickaxe", "sword", "bow", "armour", "torches", "arrows", "books", "potions")
 LOW = 4
@@ -469,15 +553,26 @@ def needed(test: dict[str, int], limits: Limits = Limits()) -> tuple[bool, str]:
     return True, ""
 
 
-def propose(book: dict[str, Any], rule: dict[str, Any], limits: Limits, source: dict[str, Any] | None = None
-            ) -> tuple[str | None, str]:
+def known_as(book: dict[str, Any], rule: dict[str, Any], loose: bool = False) -> dict[str, Any] | None:
+    """The rule of the book, live or retired, that `rule` repeats (`signature`; `loose`: `same_rule`), or None."""
+    same = same_rule if loose else (lambda a, b: signature(a) == signature(b))
+    return next((old for old in book["rules"] if same(old, rule)), None)
+
+
+def propose(book: dict[str, Any], rule: dict[str, Any], limits: Limits, source: dict[str, Any] | None = None,
+            loose: bool = False, displace: bool = False) -> tuple[str | None, str]:
     """Enter a checked rule (check_rule) as a trial: (its id, "") or (None, why not). A rule the book already
-    has, live or retired, is not entered twice (`signature`)."""
-    for old in book["rules"]:
-        if signature(old) == signature(rule):
-            return None, f"the book has it as {old['id']} ({old['status']})"
-    if sum(r["status"] == "trial" and _tag(r) == _tag(rule) for r in book["rules"]) >= limits.trials:
-        return None, "the trial list of that floor is full"
+    has, live or retired, is not entered twice (`known_as`). `displace` (the policy writes, and a rule that earned
+    its +1 always enters): a full trial list retires its trial with the fewest occasions, the oldest first."""
+    old = known_as(book, rule, loose)
+    if old is not None:
+        return None, f"the book has it as {old['id']} ({old['status']})"
+    trials = [r for r in book["rules"] if r["status"] == "trial" and _tag(r) == _tag(rule)]
+    if len(trials) >= limits.trials:
+        if not displace:
+            return None, "the trial list of that floor is full"
+        out = min(trials, key=lambda r: (r["stats"].get("shown", 0) + r["stats"].get("hidden", 0), r.get("born", 0.0)))
+        out.update(status="retired", why="displaced by a newer rule before it was tried enough")
     rid = f"R{book['next']}"
     book["next"] += 1
     book["rules"].append({**rule, "id": rid, "status": "trial", "stats": dict.fromkeys(_STATS, 0),

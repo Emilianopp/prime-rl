@@ -524,6 +524,8 @@ def _track_plan(info: dict[str, Any]) -> float:
 
     # plan_brief: the brief's milestone takes on_track's place when the brief names one this lineage lacks, and a
     # plan that leaves an urgent vital out of subgoal 1 keeps half
+    if info.get("plan_next") is not None:  # plan_next: subgoal 1 is a step that can be taken now, and nothing else
+        return float(info["plan_next"])
     track = info.get("plan_on_goal")
     track = float(info.get("plan_on_track") or 0.0) if track is None else float(track)
     if info.get("plan_vital_first") == 0.0:

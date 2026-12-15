@@ -25,13 +25,19 @@ class GRPOAlgorithm(Algorithm):
         self.advantage_mode = config.advantage_mode
         self.term_std_floor = dict(config.term_std_floor)
         self.default_term_std_floor = config.default_term_std_floor
+        self.absolute_terms = set(config.absolute_terms)
 
     def per_term_contributions(self, traces: list[vf.Trace]) -> list[dict[str, float]]:
-        """``advantage_mode = "per_term"``: per trace, each reward term's w_t (r_t - mean) / max(std, floor_t)."""
+        """``advantage_mode = "per_term"``: per trace, each reward term's w_t (r_t - mean) / max(std, floor_t); a
+        term of ``absolute_terms`` gives w_t r_t."""
         contributions: list[dict[str, float]] = [{} for _ in traces]
         names = sorted({name for trace in traces for name, r in trace.rewards.items() if r is not None})
         for name in names:
             present = [(i, trace.rewards[name]) for i, trace in enumerate(traces) if trace.rewards.get(name) is not None]
+            if name in self.absolute_terms:  # not compared within the group: w_t r_t
+                for i, r in present:
+                    contributions[i][name] = float(r.weight) * float(r.score)
+                continue
             if len(present) < 2:
                 continue
             scores = [float(r.score) for _, r in present]

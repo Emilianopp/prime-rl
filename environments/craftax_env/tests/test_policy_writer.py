@@ -1,0 +1,251 @@
+"""memory_writer = "policy" (2026-12-15): the playing model writes the rule and the brief in one more reply; the game
+and the judge check them, only a +1 enters, and the reply is paid by the ``write`` term on its own."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from craftax_env import brief, glyph, rulebook as rb, segments
+from craftax_env.adherence import FLOOR_ENTRY
+from craftax_env.plan_check import check_plan
+from craftax_env.trajectory import CraftaxMemoryWriter, CraftaxTrajectoryJudge, judge_trajectory_group
+from crafter_env.capi import CrafterJudgeConfig
+from crafter_env.judge import GroupRendezvous
+
+from test_segments import ACTIONS, NOTES, FakeTrace, make
+
+DRINK = "when drink<=3 and near water | do Face the water and DO to drink | done drink up 2 | within 4"
+
+
+def book(*lines):
+    rules = [{**rb.check_rule(rb.read_written(line))[0], "id": f"R{n}", "status": "active", "stats": dict.fromkeys(rb._STATS, 0)}
+             for n, line in enumerate(lines, 1)]
+    return {"next": len(rules) + 1, "rules": rules}
+
+
+def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
+    got = rb.read_written("1. When drink<=3 and near water, do: face the water and DO, done when drink up 2 within 4 turns.")
+    assert (got["when"], got["done"], got["within"]) == ("drink<=3 and near water", "drink up 2", 4)
+    assert rb.read_written("when health<=3 and enemy within 2 | do MOVE away | done no enemy within 2")["done"] == "no enemy within 2"
+    assert rb.read_written("drink when thirsty") is None
+    w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731
+    assert w(None)["score"] == -1 and w("") == {"state": "none", "score": 0}
+    assert (w("always drink water")["state"], w("always drink water")["score"]) == ("unreadable", -1)
+    assert w("when thirsty | do DO | done happy")["score"] == -1  # a situation the game cannot check
+    assert (w("when drink<=3 and near water | do drink it | done drink up 2")["state"],
+            w("when drink<=3 and near water | do drink it | done drink up 2")["score"]) == ("refused", 0)  # no action named
+    good = w(DRINK)
+    assert (good["state"], good["score"], good["purpose"]) == ("candidate", 0, "vital") and good["rule"]["within"] == 4
+    assert w(segments.WRITE_EXAMPLE_RULE)["why"] == "the request's example"
+    assert w("when energy<=1 and near table and no near enemy | do SLEEP | done energy up 3 | within 9")["why"] == "the request's example"
+    assert "no purpose" in w("when stone>=3 and no near enemy | do PLACE_STONE | done stone down 1 | within 2")["why"] or \
+        w("when stone>=3 and no near enemy | do PLACE_STONE | done stone down 1 | within 2")["state"] == "refused"
+
+
+def test_a_repeat_in_other_numbers_words_or_floors_is_not_new():
+    old = book(DRINK)
+    for line in ("when drink<=5 and near water | do DO at the water | done drink up 1 | within 2",      # other numbers
+                 "when on F1 and drink<=3 and near water | do DO at the water | done drink up 2",       # a floor added
+                 "when drink<=3 and near water and no near enemy | do DO at the water | done drink up 2",  # a part added
+                 "when near water and drink<=2 | do Walk to the water, face it, DO | done drink up 4 | within 9",
+                 "when drink<=3 and near water | do DO at the water | done drink>=6 | within 6"):          # the result as a level
+        got = rb.written_rule(line, old)
+        assert got["state"] == "refused" and "the book has it as R1" in got["why"], line
+    for line in ("when drink<=3 and near fountain | do DO at the fountain | done drink up 2",           # another source
+                 "when food<=3 and near water | do DO on a plant | done food up 2"):                     # another vital
+        assert rb.written_rule(line, old)["state"] == "candidate", line
+    up = rb.check_rule(rb.read_written("when health<=3 and near ladder up | do Go to the ladder up and ASCEND | done floor down 1"))[0]
+    down = rb.check_rule(rb.read_written("when health<=3 and near ladder up | do DESCEND instead | done floor up 1"))[0]
+    assert not rb.same_rule(up, down)  # the other way is another rule
+    full = book(*[f"when wood<{n} and near tree | do DO | done wood up 1" for n in (1,)])
+    limits = rb.Limits(trials=1)
+    full["rules"][0]["status"] = "trial"
+    rule = rb.check_rule(rb.read_written(DRINK))[0]
+    assert rb.propose(full, rule, limits) == (None, "the trial list of that floor is full")
+    rid, _ = rb.propose(full, rule, limits, loose=True, displace=True)  # a rule that earned its +1 always enters
+    assert rid == "R2" and [r["status"] for r in full["rules"]] == ["retired", "trial"]
+
+
+def test_the_memory_reply_is_read():
+    reply = "<memory>\nRULE: " + DRINK + "\nBRIEF:\nMILESTONE: enter_dungeon: the ladder is at F0 (3,4).\nBLOCKERS: none.\nBRING: a sword.\n</memory>"
+    got = segments.read_write(reply)
+    assert got["rule"] == DRINK and got["brief"].startswith("MILESTONE: enter_dungeon") and got["brief"].count("\n") == 2
+    assert segments.read_write("<memory>\nRULE: none\nBRIEF: keep\n</memory>") == {"rule": "", "brief": ""}
+    assert segments.read_write("<memory>RULE: none</memory>") == {"rule": "", "brief": None}
+    assert segments.read_write("I will drink.") == {"rule": None, "brief": None}
+    assert segments.read_write("", "RULE: none\nBRIEF: keep") == {"rule": "", "brief": ""}  # the answer left in the thinking
+    asked = segments.write_request("(none yet)", {"text": ""}, rb.CONDITION_HELP)
+    assert "RULE BOOK now" in asked and "There is no brief yet" in asked and "dark = the percent" in asked and "{" not in asked
+    only_rule = segments.write_request("R1 ...", None, rb.CONDITION_HELP)
+    assert "BRIEF" not in only_rule and "RULE: when energy<=2" in only_rule
+
+
+def test_a_brief_needs_an_open_milestone_and_new_words():
+    floors = tuple(a for a in FLOOR_ENTRY if a)
+    assert brief.milestone_open("enter_gnomish_mines", {"enter_dungeon"}, floors) == (True, "")
+    assert brief.milestone_open("enter_dungeon", {"enter_dungeon"}, floors)[1] == "this world has reached enter_dungeon"
+    assert "not a floor entry or a main tool" in brief.milestone_open("collect_sapling", set(), floors)[1]
+    assert brief.milestone_open("make_iron_pickaxe", {"enter_dungeon"}, floors)[0] and not brief.milestone_open(None, set(), floors)[0]
+    a = "MILESTONE: enter_gnomish_mines: 8 kills on F1, ladder at F1 (5,6).\nBLOCKERS: zombies at 3 HP.\nBRING: a stone sword."
+    assert brief.same_brief(a, a.replace("zombies at 3 HP", "Zombies, at 3 hp")) and not brief.same_brief(
+        a, "MILESTONE: enter_gnomish_mines: the ladder is in the east room.\nBLOCKERS: I starved at 5 kills.\nBRING: food above 6.")
+
+
+def test_the_plan_is_paid_for_its_next_step():
+    game = glyph.CraftaxGame(7, None)
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    explored[0] |= game.visible()[1]
+    step = lambda *plan, **kw: check_plan(game, explored, list(plan), next_check=True, **kw)  # noqa: E731
+    far = step("1. enter_dungeon at the ladder - done when the HUD shows Floor: 1")
+    assert far.next == 0.0 and "not seen" in far.next_why  # the collapsed plan: the ladder is not even seen
+    assert step("1. collect wood, make a pickaxe, kill 8 and descend the ladder - done when Floor: 1").next == 0.0  # one thing
+    assert "subgoal 1 as the next step: no" in far.text()
+    game.state = game.state.replace(player_drink=game.state.player_drink * 0 + 1)
+    dry = step("1. enter_dungeon at the ladder - done when Floor: 1")
+    assert dry.next == 0.0 and "drink" in dry.next_why
+    from craftax_env.judge import _track_plan
+    assert _track_plan({"plan_next": 1.0, "plan_feasible": 0.0, "plan_on_track": 0.0}) == 1.0
+    assert _track_plan({"plan_next": 0.0, "plan_feasible": 1.0, "plan_on_track": 1.0, "plan_on_goal": 1.0}) == 0.0
+
+
+class WritingPlayer:
+    """Scripted: actions, the notes, then the memory reply it was given."""
+
+    def __init__(self, memory):
+        self.received, self.systems, self.memory = [], [], memory
+
+    def interaction(self, task):
+        from contextlib import asynccontextmanager
+
+        player = self
+
+        @asynccontextmanager
+        async def run():
+            player.systems.append(task.data.system_prompt)
+            trace = FakeTrace(f"seg{len(player.systems)}")
+
+            class Interaction:
+                def __init__(self):
+                    self.trace, self.n = trace, 0
+
+                async def turn(self, message=None):
+                    player.received.append(message)
+                    if message.startswith("MEMORY."):
+                        reply = player.memory
+                    elif message.startswith("END OF SEGMENT"):
+                        reply = NOTES
+                    else:
+                        reply = ACTIONS[self.n % len(ACTIONS)]
+                        self.n += 1
+                    return SimpleNamespace(last_reply=reply, terminated=False)
+
+            yield Interaction()
+
+        return run()
+
+
+def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_path, monkeypatch):
+    cfg = dict(segment_turns=4, code_facts=True, notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group",
+               trajectory_weight=0.5, rule_book=True, world_brief=True, memory_writer="policy", plan_brief=True, plan_next=True)
+    task, env = make(tmp_path, **cfg)
+    player = WritingPlayer("<memory>\nRULE: " + DRINK + "\nBRIEF:\nMILESTONE: enter_dungeon: find the ladder.\nBLOCKERS: none.\nBRING: a wood sword.\n</memory>")
+    out = asyncio.run(env.play_segment(task, player))
+    ask = player.received[-1]
+    assert ask.startswith("MEMORY.") and "RULE BOOK now" in ask and "There is no brief yet" in ask
+    wrote = out["write"]
+    assert wrote["rule"]["state"] == "candidate" and wrote["brief"]["state"] == "candidate" and len(wrote["facts"]) >= 4
+    assert json.dumps(wrote["facts"]) and wrote["asked"] == {"rule": True, "brief": True}
+    assert "plan_next" in out["trace"].info["craftax"] or "plan_next" in out  # the notes' plan was checked as a next step
+    with pytest.raises(ValueError, match="needs rule_book or world_brief"):
+        make(tmp_path / "bad", segment_turns=4, memory_writer="policy")
+
+    # the group call: three branches, their rules and briefs
+    async def grade(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        grades = [{"branch": label, "worked_on": "wood", "advance": i, "choice": 3, "waste": 2} for i, label in enumerate("ABC")]
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps({"verdicts": grades}))), usage=None)
+
+    checks = []
+
+    async def check(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        checks.append(messages)
+        if "== The proposed rules ==" in messages:
+            # the judge wavers on X1 between its two calls, and holds X2
+            first = sum("== The proposed rules ==" in m for m in checks) == 1
+            answer = {"rules": [{"id": "X1", "grounded": first, "evidence": "turn 2", "contradicted": False, "safe": True},
+                                {"id": "X2", "grounded": True, "evidence": "turn 1", "contradicted": False, "safe": True}]}
+        else:
+            answer = {"briefs": [{"id": "B1", "milestone": True, "blockers": True, "usable": True, "why": "ok"},
+                                 {"id": "B2", "milestone": True, "blockers": False, "usable": True, "why": "no troll here"}], "best": "B1"}
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(answer))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", grade)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", check)
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+
+        def record_reward(self, name, score, weight):
+            self.rewards[name], self.weights[name] = score, weight
+
+        def record_metrics(self, metrics):
+            self.metrics.update(metrics)
+
+    thirsty = [{"counts": {**dict.fromkeys(rb.COUNTS, 0), "health": 9, "food": 9, "energy": 9, "drink": d, "floor": 0},
+                "near": ["water"] if d <= 3 else [], "enemy": None, "night": False, "asleep": False, "ladder_open": False,
+                "ladder_seen": False, "on_ladder": False} for d in (5, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3)]  # thirsty by water, not drinking
+    food = "when food<=3 and near plant | do Face the ripe plant and DO to eat | done food up 2 | within 4"
+    wood = "when wood<1 and near tree | do Face the tree and DO | done wood up 1 | within 3"
+    own = [  # A: a rule the judge wavers on + the brief it picks; B: a rule it holds + false blockers; C: none, keep
+        {"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: the ladder.\nBLOCKERS: none.\nBRING: a sword."}},
+        {"rule": rb.written_rule(DRINK.replace("drink<=3", "drink<=4"), book()),
+         "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon: by the lake.\nBLOCKERS: a troll killed me.\nBRING: food."}},
+        {"rule": {"state": "none", "score": 0}, "brief": {"state": "keep", "score": 0}}]
+
+    def group(parent, writes, version=0, current=""):
+        shared = {"turn_log": "t0 F0 (5,6) HP9 | MOVE_LEFT: moved", "record_end": "GAME RECORD end", "plan": "1. goal", "survival": "1. x",
+                  "places": "KNOWN PLACES", "next_step": "enter_dungeon", "seed": 42, "rules": "(none yet)",
+                  "brief": {"text": current, "version": version}}
+        return [Trace({"node_id": f"{parent}-{i}", "parent": parent, "group_key": parent, "depth": 3, "record_before": "start", "turns": 3,
+                       "trajectory": {**shared, "rules_fired": "(no rule fired)"},
+                       "write": {**w, "facts": thirsty, "achievements": [], "floor": 0, "nodes": [], "asked": {"rule": True, "brief": True}}})
+                for i, w in enumerate(writes)]
+
+    rendezvous = GroupRendezvous(str(tmp_path / "groups"), size=3, timeout_s=30, poll_s=0.05)
+
+    async def judge(traces):
+        async def one(t):
+            await judge_trajectory_group(rendezvous, CraftaxTrajectoryJudge(CrafterJudgeConfig(model="stub")), t, weight=1.0, gate=None,
+                                         episode_log=None, written=env._check_writes)
+            env._pay_write(t)
+        await asyncio.gather(*(one(t) for t in traces))
+        return traces
+
+    a, b, c = asyncio.run(judge(group("a", own)))
+    rule_asks = [m for m in checks if "== The proposed rules ==" in m]
+    assert len(rule_asks) == 2 and "X1. proposed by branch A. when: drink<=3 and near water" in rule_asks[0]  # asked twice
+    wa, wb, wc = (t.info["craftax"]["written"] for t in (a, b, c))
+    assert wa["rule"]["score"] == 0 and wa["rule"]["state"] == "judged"  # the two calls disagreed: not paid
+    assert wb["rule"]["score"] == 1 and wb["rule"]["id"] == "R1"        # both accepted: +1 and in the book
+    assert [(r["id"], r["status"], r["source"]["by"]) for r in env._rule_book().read()["rules"]] == [("R1", "trial", "policy")]
+    assert wa["brief"]["score"] == 1 and wb["brief"]["score"] == -1  # the pick; blockers that did not happen
+    assert brief.open_briefs(env.config.state_dir, 42).read()["text"].startswith("MILESTONE: enter_dungeon: the ladder.")
+    assert (a.rewards["write"], b.rewards["write"], c.rewards["write"]) == (1.0, 0.0, 0.0) and a.weights["write"] == 0.5
+    assert wc["rule"]["state"] == "none" and wc["brief"]["state"] == "keep" and c.metrics["write_rule_none"] == 1.0
+
+    # the next saved game: the book has the rule (in other numbers), the world has the brief
+    n = len(checks)
+    again = [{"rule": rb.written_rule(DRINK, book()), "brief": {"state": "candidate", "score": 0, "text": brief.open_briefs(env.config.state_dir, 42).read()["text"]}},
+             {"rule": rb.written_rule(food, book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: collect_sapling.\nBLOCKERS: none.\nBRING: none."}},
+             {"rule": rb.written_rule("drink a lot", book()), "brief": {"state": "candidate", "score": 0, "text": "MILESTONE: enter_dungeon at F0 (60,61)."}}]
+    current = brief.open_briefs(env.config.state_dir, 42).read()
+    d, e, f = asyncio.run(judge(group("b", again, current["version"], current["text"])))
+    wd, we, wf = (t.info["craftax"]["written"] for t in (d, e, f))
+    assert "the book has it as R1" in wd["rule"]["why"] and wd["brief"]["why"] == "the brief it read, in other words"
+    assert "its trigger came up 0 times" in we["rule"]["why"] and "not a floor entry" in we["brief"]["why"]  # no room; a side milestone
+    assert wf["rule"]["score"] == -1 and wf["brief"]["score"] == -1 and "names a place" in wf["brief"]["why"]
+    assert len(checks) == n  # nothing was left for the judge
+    assert (d.rewards["write"], e.rewards["write"], f.rewards["write"]) == (0.0, 0.0, -2.0)

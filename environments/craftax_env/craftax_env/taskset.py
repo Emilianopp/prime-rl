@@ -59,6 +59,9 @@ from craftax_env.segments import (
     SECTIONS,
     STATE_SECTIONS,
     notes_request_state,
+    read_write,
+    WRITE_EXAMPLE_RULE,
+    write_request,
     event_log,
     continuation_prompt,
     extract_notes,
@@ -435,6 +438,32 @@ class CraftaxEnvConfig(vf.EnvConfig):
     call that proposes a rule and the world's brief; `trajectory.CraftaxMemoryWriter`). A group whose world has no
     brief yet always gets it."""
     judge_write_effort: str = "high"
+    memory_writer: Literal["judge", "policy"] = "judge"
+    """rule_book / world_brief: who writes them. ``policy`` (2026-12-15): the playing model, in one more reply after
+    its notes (segments.write_request): at most one RULE for the book and, on `judge_write_share` of the saved games
+    (always while the world has none), the world's BRIEF. The game checks each (a rule: readable, new by
+    rulebook.same_rule, with a purpose, with room in recent play; a brief: its places, an open milestone, not the
+    brief it read) and the judge checks what passes against the full view (trajectory.check_rules / pick_brief).
+    Only a line that earns +1 enters. The reply is paid by the ``write`` term, the sum of its two scores, which
+    is not compared within the sibling group (the algorithm's ``absolute_terms``): "none" and "keep" are 0
+    whatever the siblings wrote. In wmguide40 a line that repeated the list scored 0 and sat above a group mean
+    pulled down by false lines, and repeats grew from 12% to 25% of the lines."""
+    write_weight: float = Field(0.5, ge=0.0)
+    """memory_writer = "policy": the weight of the ``write`` term."""
+    write_judge_calls: int = Field(2, ge=1, le=3)
+    """memory_writer = "policy": how many times the judge is asked about the written rules; +1 needs every call
+    (the judge agreed with itself on 10 of 16 real rules, 2026-12-15)."""
+    write_max_tokens: int = Field(1024, ge=64)
+    """memory_writer = "policy": the memory reply's cap."""
+    trajectory_keep: bool = False
+    """The trajectory judge's inputs (the turn log, the start and end records) are made and written to the episode
+    log with no judge in the run: an offline replay grades them later (and checks what `memory_writer = "policy"`
+    wrote)."""
+    plan_next: bool = False
+    """code_facts: the notes' plan score is whether subgoal 1 is a step that can be taken now toward the brief's
+    milestone (plan_check.next_step), and nothing else. The on_track / on_goal scores paid a plan for where it
+    leads: nmguide's plans became one "enter the next floor" subgoal (98.9% scored 1) that the next segment
+    reached in 0.0% of cases."""
     """The Codex backend's reasoning effort for the writer's call (the grading keeps CODEX_JUDGE_EFFORT); "" for
     the same effort."""
     exploration_aid: bool = False
@@ -703,9 +732,14 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("notes_state needs rule_book and code_facts (the rules leave the notes for the rule book)")
         if self.plan_brief and not (self.world_brief and self.code_facts):
             raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
+        if self.memory_writer == "policy" and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
+            raise ValueError('memory_writer = "policy" needs rule_book or world_brief, and trajectory_weight > 0 (the judge checks '
+                             "what is written) or trajectory_keep (an offline replay does)")
+        if self.plan_next and not self.code_facts:
+            raise ValueError("plan_next needs code_facts (the code plan check)")
         if self.rule_weight > 0 and not self.rule_book:
             raise ValueError("rule_weight > 0 needs rule_book")
-        if self.world_brief and not (self.state_dir and self.trajectory_weight > 0):
+        if self.world_brief and not (self.state_dir and (self.trajectory_weight > 0 or self.trajectory_keep)):
             raise ValueError("world_brief needs state_dir and trajectory_weight > 0 (the trajectory judge writes it)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
@@ -999,9 +1033,149 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
                                      search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
-                                     writer=CraftaxMemoryWriter(cfg.judge) if cfg.rule_book or cfg.world_brief else None,
+                                     writer=(CraftaxMemoryWriter(cfg.judge) if (cfg.rule_book or cfg.world_brief)
+                                             and cfg.memory_writer == "judge" else None),
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
-                                     writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None)
+                                     writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
+                                     written=self._check_writes if cfg.memory_writer == "policy" else None)
+        self._pay_write(trace)
+
+    def _pay_write(self, trace: Any) -> None:
+        """memory_writer = "policy": the ``write`` term of a branch whose memory reply the group call scored, sent to
+        that reply's tokens only (no term when the reply was not asked or the call gave no verdict)."""
+        cfg = self.config
+        info = trace.info.get("craftax") or {}
+        wrote, verdict = info.get("write"), (info.get("trajectory_judge") or {}).get("written")
+        if cfg.memory_writer != "policy" or not wrote or "write_score" in info:
+            return
+        if not verdict:  # no group verdict (a lone branch, a failed call): what this branch's own checks said
+            verdict = {k: {x: v for x, v in wrote[k].items() if x != "rule"} for k in ("rule", "brief") if wrote.get(k)}
+            verdict["score"] = float(sum(int(v.get("score") or 0) for v in verdict.values()))
+            verdict["unjudged"] = True
+        info["write_score"] = float(verdict["score"])
+        info["written"] = verdict
+        trace.record_reward("write", float(verdict["score"]), cfg.write_weight)
+        if wrote.get("nodes"):
+            request_term_routing(trace, {"write": list(wrote["nodes"])})
+        parts = {k: (verdict.get(k) or {}) for k in ("rule", "brief")}
+        trace.record_metrics({"write_score": float(verdict["score"]),
+                              **{f"write_{k}_{name}": float(parts[k].get("score") == v)
+                                 for k in parts for name, v in (("plus", 1), ("minus", -1))},
+                              "write_rule_none": float(parts["rule"].get("state") == "none"),
+                              "write_brief_keep": float(parts["brief"].get("state") == "keep")})
+        trace.info["craftax"] = info
+
+    async def _check_writes(self, infos: list[dict[str, Any]], *, gate: Any, price: Any, costs: list | None
+                            ) -> list[dict[str, Any]] | None:
+        """memory_writer = "policy": the leader of a sibling-group call scores what each branch wrote. Per branch
+        {"rule": {...}, "brief": {...}, "score": the two scores added}; None when no branch was asked."""
+        from craftax_env.adherence import FLOOR_ENTRY
+        from craftax_env.trajectory import check_rules, pick_brief
+
+        cfg, shared = self.config, infos[0]["trajectory"]
+        writes = [i.get("write") or {} for i in infos]
+        if not any(writes):
+            return None
+        judge, limits, node = CraftaxMemoryWriter(cfg.judge), rulebook.Limits(), str(infos[0].get("node_id"))
+        out: list[dict[str, Any]] = [{} for _ in infos]
+        effort = cfg.judge_write_effort or None
+
+        # the rules: what the game can tell first, then the judge on what is left
+        if cfg.rule_book:
+            book = await asyncio.to_thread(self._rule_book().read)
+            recent = rulebook.JsonFile(os.path.join(cfg.state_dir, "rule_book", "recent_facts.json"), lambda: {"segments": []})
+            own = [w["facts"] for w in writes if w.get("facts")]
+            segments = own + (await asyncio.to_thread(recent.read))["segments"]
+            ask: list[tuple[int, dict[str, Any]]] = []
+            for b, w in enumerate(writes):
+                r = w.get("rule")
+                if not r:
+                    continue
+                res = {k: r.get(k) for k in ("state", "score", "why", "line", "rule") if r.get(k) is not None}
+                if r["state"] == "candidate":
+                    old = rulebook.known_as(book, r["rule"], loose=True)
+                    test = rulebook.backtest(r["rule"], segments)
+                    ok, why = rulebook.needed(test, limits)
+                    res["test"] = test
+                    if old is not None:
+                        res.update(state="refused", why=f"the book has it as {old['id']} ({old['status']})")
+                    elif not ok:
+                        res.update(state="refused", why=why)
+                    else:
+                        ask.append((b, r["rule"]))
+                out[b]["rule"] = res
+            if own:  # the recent play a later rule is tested on: the last 48 segments
+                await asyncio.to_thread(recent.update, lambda doc: (doc.update(segments=(own + doc["segments"])[:48]), []))
+            if ask:
+                said = await check_rules(judge, infos, ask, gate=gate, price=price, costs=costs,
+                                         calls=cfg.write_judge_calls, effort=effort)
+                entered: list[tuple[dict[str, Any], str]] = []  # this call's own entries: a sibling's same rule keeps its +1
+                for n, (b, rule) in enumerate(ask):
+                    res = out[b]["rule"]
+                    if said is None:
+                        res.update(state="unjudged", why="the judge's check failed")
+                        continue
+                    res.update(state="judged", score=said[n]["score"], calls=said[n]["calls"])
+                    if said[n]["score"] == 1:
+                        twin = next((rid for other, rid in entered if rulebook.same_rule(other, rule)), None)
+                        if twin is None:
+                            def enter(doc: dict[str, Any], rule: dict[str, Any] = rule) -> tuple[tuple[str | None, str], list[dict[str, Any]]]:
+                                got = rulebook.propose(doc, rule, limits, {"seed": shared.get("seed"), "node": node, "by": "policy"},
+                                                       loose=True, displace=True)
+                                return got, [{"rule": got[0], "entered": rule, "by": "policy"}] if got[0] else []
+                            rid, why = await asyncio.to_thread(self._rule_book().update, enter)
+                            if rid is None:  # entered by another group meanwhile: only what enters is paid
+                                res.update(score=0, state="refused", why=why)
+                            else:
+                                entered.append((rule, rid))
+                                res["id"] = rid
+                        else:
+                            res["id"] = twin
+
+        # the brief: the game's checks, then the judge's pick among what is left
+        if cfg.world_brief and "brief" in shared:
+            names = glyph.achievement_names()
+            current = shared["brief"]["text"]
+            seen = "\n".join([shared["places"], current, str(infos[0].get("record_before") or ""),
+                              *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos)])
+            furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
+            reached = set(furthest.get("achievements") or [])
+            ask_b: list[tuple[int, str]] = []
+            for b, w in enumerate(writes):
+                r = w.get("brief")
+                if not r:
+                    continue
+                res = {k: r.get(k) for k in ("state", "score", "why", "text") if r.get(k) is not None}
+                if r["state"] == "candidate":
+                    text, why = brief.check_brief(r["text"], seen, cfg.world_brief_words, names=names)
+                    if text is None:  # unreadable, or a place nobody was given: counted against it; too long: nothing
+                        res.update(state="refused", why=why, score=0 if why.startswith("over ") else -1)
+                    else:
+                        ok, why = brief.milestone_open(brief.goal_of(text, names), reached, tuple(a for a in FLOOR_ENTRY if a))
+                        if not ok:
+                            res.update(state="refused", why=why)
+                        elif current and brief.same_brief(text, current):
+                            res.update(state="refused", why="the brief it read, in other words")
+                        else:
+                            res["text"] = text
+                            ask_b.append((b, text))
+                out[b]["brief"] = res
+            if ask_b:
+                said = await pick_brief(judge, infos, ask_b, current, gate=gate, price=price, costs=costs, effort=effort)
+                for n, (b, text) in enumerate(ask_b):
+                    res = out[b]["brief"]
+                    if said is None:
+                        res.update(state="unjudged", why="the judge's check failed")
+                        continue
+                    res.update(state="judged", **said[n])
+                    if said[n]["score"] == 1:
+                        done = await asyncio.to_thread(brief.write, brief.open_briefs(cfg.state_dir, int(shared["seed"])), text,
+                                                       int(shared["brief"]["version"]), node)
+                        if not done:  # another saved game of this world wrote one meanwhile
+                            res.update(score=0, state="refused", why="a newer brief was written meanwhile")
+        for res in out:
+            res["score"] = float(sum(int((res.get(k) or {}).get("score") or 0) for k in ("rule", "brief")))
+        return out
 
     def _rule_book(self) -> rulebook.JsonFile:
         book = self.__dict__.get("_rule_book_obj")
@@ -1406,8 +1580,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         floor_noted: dict[str, Any] = {"floor": None, "turn": 0, "at": 0, "shown": 0}
         # rule_book: the live rules as this segment starts (a rule entered meanwhile waits for the next segment)
         rule_tracker, rules_start, rule_lines = None, [], 0
+        seg_facts: list[dict[str, Any]] = []
+        book_start: dict[str, Any] = {"rules": []}
         if segmented and cfg.rule_book:
-            rules_start = rulebook.live(await asyncio.to_thread(self._rule_book().read))
+            book_start = await asyncio.to_thread(self._rule_book().read)
+            rules_start = rulebook.live(book_start)
             cued = cfg.rule_form == "rule"
             rule_tracker = rulebook.Tracker(rules_start, cfg.rule_show_share if cued else 0.0, random.Random())
             note = (rulebook.SYSTEM_NOTE if cfg.rule_show_share > 0 else "") if cued else rulebook.static_block(rules_start, cfg.rule_form)
@@ -1425,7 +1602,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             game's message (what the next observation carries)."""
             if rule_tracker is None:
                 return []
-            lines = rule_tracker.observe(rulebook.facts(game, explored), reply)
+            now = rulebook.facts(game, explored)
+            if cfg.memory_writer == "policy":  # what a written rule is tested on (rulebook.backtest), as JSON
+                seg_facts.append({**now, "counts": {k: int(v) for k, v in now["counts"].items()}, "near": sorted(now["near"])})
+            lines = rule_tracker.observe(now, reply)
             if lines:
                 game.message = " ".join([game.message, *lines]).strip()
             return lines
@@ -1465,7 +1645,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         traj_rows: list[tuple[int, str, int, str]] | None = None
         guide_track: dict[str, Any] | None = None  # trajectory_guide: the floor guide check's start, descents, sleeps
         traj_start: dict[str, str] = {}
-        if segmented and self.trajectory_on():
+        if segmented and (self.trajectory_on() or cfg.trajectory_keep):
             traj_rows = []
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
@@ -1514,6 +1694,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         lost_turns = wasted if wasted is not None else (TurnsLost() if effective_bonus else None)
         played_counts: dict[int, int] = {}  # valid_action_bonus_effective: reply ordinal -> actions played
         sampled_before_notes = None  # sampled nodes before the notes request (train_on_notes = False)
+        write_info: dict[str, Any] | None = None  # memory_writer = "policy": what the memory reply held, checked as far as one branch can
         failed_replies: list[int] = []  # forfeit_penalty: ordinals (1-based, among sampled nodes) of replies with no valid action
         played_replies: list[int] = []  # valid_action_bonus: ordinals of the replies whose action(s) were played
         bad_notes_replies: list[int] = []  # missing_notes_penalty: ordinals of notes replies the notes check refused
@@ -1851,6 +2032,35 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             notes = again or notes
                 if reply.terminated:
                     end = "terminated_at_summary"
+                elif cfg.memory_writer == "policy" and (rule_tracker is not None or brief_start is not None):
+                    # one more reply: the rule and the brief this segment leaves to other games
+                    ask_rule = rule_tracker is not None
+                    ask_brief = brief_start is not None and (not brief_start["text"] or random.Random(
+                        f"brief:{node.get('id')}").random() < cfg.judge_write_share)  # the siblings of a saved game agree
+                    request = write_request(
+                        "\n".join(rulebook.rule_row(r) for r in rules_start if r.get("floor") in (None, game.floor)) if ask_rule else None,
+                        brief_start if ask_brief else None, rulebook.CONDITION_HELP, cfg.world_brief_words)
+                    limit = cfg.player.max_total_tokens
+                    room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
+                    if room is None or room >= 256:
+                        sampled_before_write = last_sampled()
+                        async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                            reply = await interaction.turn(request)
+                        if reply.terminated:
+                            end = "terminated_at_summary"
+                        else:
+                            content, thinking, _ = reply_parts(reply, interaction.trace)
+                            if logging_turns:
+                                notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
+                            got = read_write(content, thinking)
+                            write_info = {"asked": {"rule": ask_rule, "brief": ask_brief}, "raw": (content or "")[:2000],
+                                          "from": sampled_before_write}
+                            if ask_rule:
+                                write_info["rule"] = rulebook.written_rule(got["rule"], book_start, WRITE_EXAMPLE_RULE)
+                            if ask_brief:
+                                write_info["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
+                                                       else {"state": "keep", "score": 0} if not got["brief"]
+                                                       else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
         trace = interaction.trace
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle
@@ -1865,6 +2075,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                               **({"memory": []} if memory is not None and cfg.memory_weight > 0 else {})}
         elif segmented:  # per-term routing: the notes term trains the notes turn, the others the action turns
             notes_nodes = notes_node_indexes(trace, sampled_before_notes if sampled_before_notes is not None else 10**9)
+            if write_info is not None:  # the memory reply is paid by the write term alone (self._pay_write routes it)
+                sampled = [i for i, n in enumerate(trace.nodes) if getattr(n, "sampled", False)]
+                write_info["nodes"] = sampled[write_info["from"]:]
+                notes_nodes = [i for i in notes_nodes if i not in write_info["nodes"]]
             request_term_routing(trace, {"notes": notes_nodes, **({"memory": notes_nodes} if memory is not None and cfg.memory_weight > 0 else {})})
         memory_checked = check_memory(memory.entries, memory_before) if memory is not None else None  # this segment's lines
         forfeit_penalized = request_node_penalties(trace, failed_replies, cfg.forfeit_penalty) if failed_replies else 0
@@ -1918,8 +2132,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             }
             if cfg.code_facts:
                 check = check_plan(game, explored, sections["PLAN"], view=view,
-                                   brief=brief_start["text"] if cfg.plan_brief and brief_start and brief_start["text"] else None)
+                                   brief=brief_start["text"] if cfg.plan_brief and brief_start and brief_start["text"] else None,
+                                   next_check=cfg.plan_next)
                 judge_inputs.update({"plan_on_goal": check.on_goal, "plan_goal": check.goal, "plan_vital_first": check.vital_first,
+                                     **({"plan_next": check.next, "plan_next_kind": check.next_kind, "plan_next_why": check.next_why}
+                                        if cfg.plan_next else {}),
                                      "plan_feasible": check.feasible, "plan_on_path": check.on_path,
                                      "plan_on_track": check.on_track, "plan_target": check.target,
                                      "critical_path": check.critical, "plan_check": check.text(),
@@ -2013,8 +2230,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 } if segmented else {}),
             }
         )
+        if write_info is not None:
+            write_info.update(facts=seg_facts, achievements=sorted(game.achievements), floor=int(game.floor))
         info = {
             **({"rules": rules_done} if rules_done is not None else {}),
+            **({"write": write_info} if write_info is not None else {}),
             "achievements": achievements,
             "unlocked_at": unlocked_at,
             "turns": turns,
@@ -2113,6 +2333,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                "entries": dict(memory.entries), "check": memory_checked.log()}} if memory is not None else {}),
                 **({"rules": rules.lines()} if rules is not None else {}),
                 **({"rule_book": rules_done} if rules_done is not None else {}),  # tally, occasions (shown / done), score
+                **({"write": write_info} if write_info is not None else {}),
+                **({"trajectory": info["trajectory"]} if cfg.trajectory_keep and info.get("trajectory") else {}),
                 "task": "craftax",
             }
             if segmented:
@@ -2122,7 +2344,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "notes", "record", "notes_retry_reason", "record_before", "map_ascii", "nearest", "next_step",
                     "map_claims", "map_check", "map_claim_counts", "actions_hist", "forfeit_kinds", "adherence_digest",
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
-                    "plan_on_goal", "plan_goal", "plan_vital_first",
+                    "plan_on_goal", "plan_goal", "plan_vital_first", "plan_next", "plan_next_kind", "plan_next_why",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
                     "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
                     "search_value_code", "notes_written", "plan_places_fixed",

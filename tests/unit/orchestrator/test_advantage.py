@@ -447,3 +447,12 @@ def test_node_bonuses_add_to_the_advantage_and_leave_penalized_nodes_alone():
     group[0].traces[0].info = {"node_bonuses": [[99, 0.25]]}
     with pytest.raises(ValueError):
         apply_node_bonuses(group[0].traces[0])
+
+
+def test_per_term_absolute_terms_are_not_compared_within_the_group():
+    # write: +1 / 0 / -1 as scored; a repeat's 0 stays 0 next to siblings whose false lines scored -1
+    group = _termed_group([{"progress": (1.0, 1.0), "write": (0.0, 0.5)}, {"progress": (1.0, 1.0), "write": (-1.0, 0.5)},
+                           {"progress": (1.0, 1.0), "write": (-1.0, 0.5)}, {"progress": (1.0, 1.0), "write": (1.0, 0.5)}])
+    assert _per_term(group, absolute_terms=["write"]) == pytest.approx([0.0, -0.5, -0.5, 0.5])
+    compared = _per_term(_termed_group([{"write": (0.0, 0.5)}, {"write": (-1.0, 0.5)}, {"write": (-1.0, 0.5)}, {"write": (-1.0, 0.5)}]))
+    assert compared[0] > 0.5  # what paid the repeat before

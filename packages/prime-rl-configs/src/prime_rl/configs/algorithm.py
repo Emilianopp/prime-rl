@@ -221,6 +221,11 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     default_term_std_floor: float = Field(0.1, gt=0.0)
     """per_term: the std floor of a term not in ``term_std_floor``."""
 
+    absolute_terms: list[str] = []
+    """per_term: reward terms that are not compared within the group: ``A = w_t r_t``, so a score of 0 is 0
+    whatever the siblings scored (craftax ``write``: a rule or brief the policy wrote, +1 / 0 / -1; a repeat
+    that scores 0 must not sit above a group mean pulled down by the siblings' false lines)."""
+
     @model_validator(mode="after")
     def validate_advantage_mode(self):
         if self.advantage_mode == "per_term" and (self.length_penalty is not None or self.length_weighted_baseline):

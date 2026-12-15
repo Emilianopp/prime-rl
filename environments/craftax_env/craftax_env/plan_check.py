@@ -46,6 +46,9 @@ class PlanCheck:
     on_goal: float | None = None  # plan_brief: 1 / 0.5 / 0 as the first / only the second / no subgoal works toward it
     urgent: list[str] = field(default_factory=list)  # plan_brief: food / drink / energy at URGENT or less
     vital_first: float | None = None  # plan_brief: with an urgent vital, 1 if subgoal 1 restores one of them
+    next: float | None = None  # plan_next: 1 if subgoal 1 is a step that can be taken now toward the milestone (`next_step`)
+    next_kind: str = ""  # plan_next: vital / descend / kills / search / make / supply
+    next_why: str = ""  # plan_next: why it is not
 
     def text(self) -> str:
         head = (f"critical path (next tech step and what it lacks, prerequisites first): {', '.join(self.critical) or 'none'}; "
@@ -59,6 +62,8 @@ class PlanCheck:
                      f"{'subgoal 1' if self.on_goal == 1 else 'the second subgoal only' if self.on_goal == 0.5 else 'no early subgoal'}")
         if self.urgent:
             head += f"; urgent {', '.join(self.urgent)}: subgoal 1 {'restores it' if self.vital_first else 'does not restore it'}"
+        if self.next is not None:
+            head += f"; subgoal 1 as the next step: {f'yes ({self.next_kind})' if self.next else f'no: {self.next_why}'}"
         return "\n".join([head, *self.lines])
 
 
@@ -75,9 +80,11 @@ def _on_path(s: Subgoal, achs: list[str], mats: set[str], feats: set[str]) -> bo
 
 
 def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tuple[int, int, int] | None = None,
-               brief: str | None = None) -> PlanCheck:
+               brief: str | None = None, next_check: bool = False) -> PlanCheck:
     """`brief` (plan_brief): the world brief's text; the plan is then also checked against its MILESTONE and the
-    urgent vitals (`against_brief`)."""
+    urgent vitals (`against_brief`). `next_check` (plan_next): subgoal 1 is checked as the next step toward that
+    milestone (`next_step`); a world with no brief yet, or a brief whose milestone this lineage has, is held to
+    the next floor."""
     names = [a.name.lower() for a in game._rt["achievements"]]
     subgoals = parse_plan(plan_lines, names, game.floor, view=view)
     achs, _, _ = world.critical_path(game, explored, steps=1)
@@ -108,9 +115,15 @@ def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tup
     else:
         on_path = 0.0
     on_track, target, target_n = _on_track(game, explored, subgoals, have)
+    extra = against_brief(game, explored, subgoals, brief, names) if brief is not None else {}
+    if next_check:
+        from craftax_env import brief as brief_mod
+
+        goal = extra.get("goal") or (FLOOR_ENTRY[game.floor + 1] if game.floor + 1 < len(FLOOR_ENTRY) else None)
+        score, kind, why = next_step(game, explored, subgoals, goal, brief_mod.prep_of(brief, names) if brief else set())
+        extra.update(next=score, next_kind=kind, next_why=why)
     return PlanCheck(feasible=ok / named if named else None, on_path=on_path, critical=achs, lines=lines,
-                     on_track=on_track, target=target, target_n=target_n,
-                     **(against_brief(game, explored, subgoals, brief, names) if brief is not None else {}))
+                     on_track=on_track, target=target, target_n=target_n, **extra)
 
 
 # --- the plan against the world brief (`plan_brief`) ---------------------------------------
@@ -189,12 +202,12 @@ def _things(s: Subgoal, names: list[str]) -> set[str]:
     out: set[str] = set()
     for part in _CLAUSE.split(goal):
         a = match_achievement(part, names)
-        if a and a.startswith("enter_") or (not a and _LADDER.search(part)):
+        if not a and _KILL.search(part):  # "kill 8 to open the ladder" is the kills: it passed as a descent on the surface
+            out.add("kills")
+        elif a and a.startswith("enter_") or (not a and _LADDER.search(part)):
             out.add("ladder")
         elif a:
             out.add(a)
-        elif _KILL.search(part):
-            out.add("kills")
     return out
 
 

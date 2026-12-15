@@ -91,6 +91,34 @@ def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str
     return kept, ""
 
 
+MAIN_STEPS = ("place_table", "make_wood_pickaxe", "make_stone_pickaxe", "place_furnace", "make_iron_pickaxe",
+              "make_wood_sword", "make_stone_sword", "make_iron_sword", "make_diamond_pickaxe", "make_diamond_sword")
+"""Besides a floor entry, what a MILESTONE may be when the policy writes the brief: the tools the descent needs."""
+
+
+def milestone_open(goal: str | None, furthest: set[str], floor_entries: tuple[str, ...]) -> tuple[bool, str]:
+    """`memory_writer = "policy"`: the MILESTONE is a floor entry or a main tool that the furthest branch of the
+    call lacks. The judge passed a floor the world had reached as the "right" milestone in 1-2 of 11 planted
+    briefs per run (2026-12-15), and a side achievement (collect_sapling) is always open."""
+    if goal is None:
+        return False, "the MILESTONE names no achievement of the game"
+    if goal not in floor_entries and goal not in MAIN_STEPS:
+        return False, f"{goal} is not a floor entry or a main tool"
+    if goal in furthest:
+        return False, f"this world has reached {goal}"
+    return True, ""
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9_]+", (text or "").lower()))
+
+
+def same_brief(a: str, b: str, share: float = 0.8) -> bool:
+    """The policy re-wrote the brief it read: the two share `share` of their words (Jaccard)."""
+    wa, wb = _words(a), _words(b)
+    return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= share
+
+
 def write(briefs: JsonFile, text: str, base_version: int, node: str | None = None) -> bool:
     """Replace the brief if nobody did since the judge read version `base_version` (two branches of one world can
     be judged at once: the later call's brief is dropped, and its judge sees the newer one next time)."""

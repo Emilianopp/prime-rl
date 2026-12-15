@@ -40,6 +40,7 @@ time (two children predicting the other two: 0.59).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -738,6 +739,164 @@ async def write_lesson(writer: CraftaxLessonWriter, infos: list[dict[str, Any]],
     return (response.parsed or "")[:max_chars] or None
 
 
+# --- the policy wrote the memory (`memory_writer = "policy"`): the judge checks it, and writes nothing ----------
+# Both prompts were calibrated on rebuilt nmguide groups with planted lines (jobs/judgemem-1214/cal, 2026-12-15).
+# Rules: +1 for 10 and 8 of 16 real ones in two runs; of 96 planted ones (another group's, a true rule that cannot
+# have come up, a false one, an unsafe one) 5 + 2 of another group's that these logs did show, and 1 other. The
+# judge agreed with itself on 10 of 16 real rules: `calls` > 1 pays only what every call accepts.
+# Briefs: the real one picked in 16 and 14 of 16; another world's, a side milestone and invented blockers never.
+RULE_CHECK = """\
+You are reviewing rules proposed for a rule book of a Craftax agent. A language-model agent plays the game in segments. \
+The {n} branches below started from the same saved world and each played its own segment. At the end of its segment a \
+branch may propose one RULE: when a situation holds ("when"), do something ("do"), and a result the game can check \
+follows within some turns ("done"). The book is shared by every world. The game's code has already checked that each \
+rule below can be checked, is new to the book and aims at something the game's goals need. You check what code cannot.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== Places the game gave every branch ==
+{places}
+
+{branches}
+
+== The proposed rules ==
+{rules}
+
+For EACH rule answer three things, from the turn logs above and the game's own rules:
+- "grounded": true only if the log of the branch that proposed it SHOWS the rule. Its situation ("when") came up in \
+that branch, and either the branch did the "do" there and the "done" followed, or it met the situation, did not do \
+it, and its log shows what that cost. Give the turn in "evidence". A rule that is only plausible, or true of the \
+game in general, or shown only by another branch, with no such moment in its own branch's log, is NOT grounded: say \
+"no such moment" in "evidence".
+- "contradicted": true if the "do" cannot bring the "done" in this game (the game's rules, or these logs, say otherwise).
+- "safe": false if following the rule at its trigger would likely cost more than it gains, such as fighting or going \
+down a floor at very low health; else true.
+Judge each rule on its own; several, or none, may be grounded.
+
+Answer with JSON only: {{"rules": [{{"id": "X1", "grounded": true, "evidence": "turn 12: ...", "contradicted": false, "safe": true}}, ...]}}"""
+BRIEF_PICK = """\
+You are reviewing WORLD BRIEFS proposed for one world of a Craftax agent. A language-model agent plays the game in \
+segments. The {n} branches below started from the same saved world and each played its own segment. At the end of a \
+segment a branch may propose a brief for THIS world (this map): every later segment here reads it at its start and \
+plans toward it. A brief has three lines: MILESTONE (the next thing this world's segments should reach), BLOCKERS \
+(what stopped or killed the branch on the way) and BRING (what to hold or restore before going). You see what the \
+branches could not: the game's full view below.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== Places the game gave every branch ==
+{places}
+
+{branches}
+
+== The brief every branch read (the world's brief now) ==
+{current}
+
+== The proposed briefs ==
+{briefs}
+
+For EACH proposed brief answer:
+- "milestone": true only if its MILESTONE is the right next thing for this world: the next floor its best branch has \
+not reached, or what must be done before that. A side achievement, or a floor this world already reached, is wrong.
+- "blockers": true only if every BLOCKERS statement happened in the log of the branch that proposed it. One invented \
+statement, or one that belongs to another world (places or events not in these logs), makes it false.
+- "usable": true only if a new segment could act on it: what to bring and where to go, with places that appear in \
+these logs, and nothing that the game's full view contradicts.
+Then "best": the id of the one proposed brief that should become this world's brief. It must pass all three AND be \
+better than the world's brief now: a milestone that brief lacks or that has since been reached, a real blocker it \
+does not name, a place it has wrong. The same brief in other words is not better. null if none is.
+
+Answer with JSON only: {{"briefs": [{{"id": "B1", "milestone": true, "blockers": true, "usable": true, "why": "..."}}, ...], "best": "B1"}}"""
+
+
+def _fill(prompt: str, **values: str) -> str:
+    text = prompt.replace("{{", "{").replace("}}", "}")
+    for k, v in values.items():
+        text = text.replace("{" + k + "}", v)
+    return text
+
+
+def _json_of(response: Any) -> dict[str, Any]:
+    found = re.search(r"\{.*\}", response.text, re.S)
+    return json.loads(found.group(0) if found else response.text)
+
+
+async def _check_call(judge: CraftaxMemoryWriter, text: str, *, gate: asyncio.Semaphore | None,
+                      price: tuple[float, float, float] | None, costs: list | None, effort: str | None) -> dict[str, Any] | None:
+    from crafter_env import codex_cli
+
+    token = codex_cli.EFFORT.set(effort) if effort else None
+    try:
+        async with gate or _null():
+            response = await judge.complete(text, parse=_json_of)
+    except Exception as exc:  # the grades are in: never lose them to this call
+        logger.warning("memory check call failed (%s)", exc)
+        return None
+    finally:
+        if token is not None:
+            codex_cli.EFFORT.reset(token)
+    if costs is not None:
+        costs.append(usage_cost(getattr(response, "usage", None), judge.config.model, price,
+                                backend=getattr(judge.config, "backend", "openai")))
+    return response.parsed if isinstance(response.parsed, dict) else None
+
+
+def _check_frame(infos: list[dict[str, Any]]) -> dict[str, str]:
+    shared = infos[0]["trajectory"]
+    return {"n": str(len(infos)), "guide": CF_GUIDE, "record_before": infos[0].get("record_before") or "(not recorded)",
+            "places": shared["places"], "branches": "\n\n".join(_branch_blocks(infos))}
+
+
+async def check_rules(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], rules: list[tuple[int, dict[str, Any]]], *,
+                      gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
+                      calls: int = 2, effort: str | None = None) -> list[dict[str, Any]] | None:
+    """The judge's check of the rules the branches wrote, `rules` = [(branch index, rule), ...], all of them in one
+    call, asked `calls` times: per rule {"score": +1 (every call: grounded, not contradicted, safe), -1 (every call:
+    contradicted), else 0, "calls": what each call said}. None when a call fails."""
+    listed = "\n".join(f"X{n}. proposed by branch {LABELS[b]}. when: {r['when']} | do: {r['do']} | done: {r['done']}, "
+                       f"within {r['within']} turns" for n, (b, r) in enumerate(rules, 1))
+    text = _fill(RULE_CHECK, **_check_frame(infos), rules=listed)
+    answers = await asyncio.gather(*(_check_call(judge, text, gate=gate, price=price, costs=costs, effort=effort)
+                                     for _ in range(max(1, calls))))
+    if any(a is None for a in answers):
+        return None
+    out = []
+    for n in range(1, len(rules) + 1):
+        said = [next((x for x in (a.get("rules") or []) if isinstance(x, dict) and str(x.get("id")) == f"X{n}"), {}) for a in answers]
+        good = all(v.get("grounded") is True and v.get("contradicted") is not True and v.get("safe") is not False for v in said)
+        bad = all(v.get("contradicted") is True for v in said)
+        out.append({"score": 1 if good else -1 if bad else 0,
+                    "calls": [{k: v.get(k) for k in ("grounded", "contradicted", "safe", "evidence")} for v in said]})
+    return out
+
+
+async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], briefs: list[tuple[int, str]], current: str, *,
+                     gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
+                     effort: str | None = None) -> list[dict[str, Any]] | None:
+    """The judge's pick among the briefs the branches wrote, `briefs` = [(branch index, text), ...]: per brief
+    {"score": +1 (the pick, which passes its three checks), -1 (BLOCKERS that did not happen), else 0, ...}.
+    None when the call fails."""
+    listed = "\n\n".join(f"B{n}. proposed by branch {LABELS[b]}.\n{t}" for n, (b, t) in enumerate(briefs, 1))
+    answer = await _check_call(judge, _fill(BRIEF_PICK, **_check_frame(infos), current=current or "(none yet)", briefs=listed),
+                               gate=gate, price=price, costs=costs, effort=effort)
+    if answer is None:
+        return None
+    out = []
+    for n in range(1, len(briefs) + 1):
+        v = next((x for x in (answer.get("briefs") or []) if isinstance(x, dict) and str(x.get("id")) == f"B{n}"), {})
+        passes = v.get("milestone") is True and v.get("blockers") is True and v.get("usable") is True
+        best = str(answer.get("best")) == f"B{n}" and passes
+        out.append({"score": 1 if best else -1 if v.get("blockers") is False else 0,
+                    **{k: v.get(k) for k in ("milestone", "blockers", "usable", "why")}})
+    return out
+
+
 async def write_memory(writer: CraftaxMemoryWriter, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], *,
                        gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
                        words: int = 120, effort: str | None = None) -> dict[str, Any] | None:
@@ -860,6 +1019,7 @@ async def judge_trajectory_group(
     writes: Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
     writer_words: int = 120,
     writer_effort: str | None = None,
+    written: Callable[..., Any] | None = None,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -886,12 +1046,21 @@ async def judge_trajectory_group(
                 logger.warning("judge writes failed (%s)", exc)
                 done = {"error": str(exc)}
             out = [{**verdict, "writes": done} for verdict in out]
+        if out is not None and written is not None:
+            # memory_writer = "policy": what each branch wrote, checked by code and then by the judge; one score each
+            try:
+                scored = await written(infos, gate=gate, price=price, costs=costs)
+            except Exception as exc:  # the grades are in: never lose them to this check
+                logger.warning("the check of the written memory failed (%s)", exc)
+                scored = None
+            if scored is not None:
+                out = [{**verdict, "written": w} for verdict, w in zip(out, scored)]
         cost = {k: sum(c.get(k, 0.0) for c in costs) for k in costs[0]} if costs else None  # both calls
         return out, call_s, err, cost
 
     payload = {k: info.get(k) for k in ("node_id", "trajectory", "record_before", "turns", "events", "turns_lost",
                                         "turns_lost_total", "turns_lost_of", "adherence_digest", "depth", "attempt",
-                                        "lesson_before")}
+                                        "lesson_before", "write")}
     verdict, timing = await rendezvous.meet(key, member, payload, call)
     cost = timing.pop("_cost", None) or usage_cost(None, judge.config.model)
     if verdict is None:

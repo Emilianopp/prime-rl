@@ -188,6 +188,104 @@ _STATE = (
 )
 
 
+# --- the policy writes the rule book and the world brief (`memory_writer = "policy"`, 2026-12-15) ---------
+# One more reply after the notes: the notes keep what this branch needs next, this reply is what outlives it.
+# It is paid on its own (the ``write`` term, not compared within the sibling group): +1 for a rule or brief the
+# game's checks and the reviewer accept, which then enters; 0 for "none", "keep" and anything refused; -1 for a
+# line the game cannot read or that the game contradicts.
+WRITE_EXAMPLE_RULE = "when energy<=2 and no near enemy and near table | do SLEEP beside the table | done energy up 2 | within 12"
+"""The request's example: a rule written as it is, in any wording of its numbers, earns nothing."""
+WRITE_RULE = """\
+RULE: one rule of this game, true in EVERY world (so it names no place), or "none". One line:
+`when <situation> | do <what to do, naming the game's ACTION> | done <what the game will show> | within <turns>`
+- <situation> and <what the game will show> are conditions the game can check, in the language below. The \
+situation is the moment the behaviour is needed: narrow, true a few times in a segment at most.
+- Write a rule only if this segment showed it: you were in that situation and doing it brought the result, or you \
+did not do it and the event log shows what that cost. A rule that only sounds right earns nothing.
+- The result must be something the game needs: a deeper floor, a kill, a tool or weapon, a low vital restored, a \
+material you had none of, new ground seen or lit in the dark.
+- Not a rule the RULE BOOK below already has in other words or with other numbers: that earns nothing.
+
+{language}
+
+RULE BOOK now (the rules that can fire on this floor):
+{rules}
+"""
+WRITE_BRIEF = """\
+BRIEF: this world's brief, read by every later segment on THIS map, or "keep". {ask} Three lines, at most {words} words:
+MILESTONE: begins with the game's name of the next floor or tool this world has NOT reached (enter_gnomish_mines, \
+make_iron_pickaxe, ...), then what it takes and where, if you know.
+BLOCKERS: what stopped or killed you on the way to it in this segment, as facts of what happened.
+BRING: what to hold or restore before going for it (tools, torches, vitals).
+Places only as KNOWN PLACES writes them, F<floor> (row,col): a place you have not seen has no place to give.
+
+WORLD BRIEF now:
+{brief}
+"""
+WRITE_PROMPT = """\
+MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
+serve your own next segment; what you write here is kept for other games. A reviewer who sees the whole map checks \
+it against what happened in this segment. Only a line that is new, true of this segment and useful is kept; "none" \
+and "keep" are normal answers and cost nothing, a line the game cannot read or that is false counts against you.
+
+{parts}
+An example from a different game (its rule and places are not yours, do not copy them):
+<memory>
+{example}
+</memory>
+
+Reply with <memory>...</memory> only, no <action> tag."""
+_WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 open its ladder; it is at F1 (30,12).\n"
+                        "BLOCKERS: I went down with drink 2 and no sword, and two zombies near F1 (27,15) killed me at 5 of 8 kills.\n"
+                        "BRING: a stone sword, drink and food above 6, 2 torches.")
+BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
+BRIEF_ASK_NEXT = ("Rewrite it only when this segment showed something it lacks or gets wrong: its milestone was "
+                  "reached, a blocker it does not name, a place it has wrong.")
+_MEMORY = re.compile(r"<memory>(.*?)(?:</memory>|\Z)", re.DOTALL | re.IGNORECASE)
+_NONE = re.compile(r"^\W*(?:none|no rule|keep|n/?a|nothing)\W*$", re.IGNORECASE)
+
+
+def write_request(rules: str | None, brief: dict[str, Any] | None, language: str, words: int = 120) -> str:
+    """The memory request. `rules`: the book's rows of this floor (None: no rule is asked); `brief`: the world's
+    brief as the segment read it, {"text": ...} (None: no brief is asked this time)."""
+    parts, example = [], []
+    if rules is not None:
+        parts.append(WRITE_RULE.format(language=language, rules=rules or "(none yet)"))
+        example.append(f"RULE: {WRITE_EXAMPLE_RULE}")
+    if brief is not None:
+        parts.append(WRITE_BRIEF.format(ask=BRIEF_ASK_NEXT if brief["text"] else BRIEF_ASK_FIRST, words=words,
+                                        brief=brief["text"] or "(none yet)"))
+        example.append(_WRITE_EXAMPLE_BRIEF)
+    return WRITE_PROMPT.format(parts="\n".join(parts), example="\n".join(example))
+
+
+def read_write(content: str | None, reasoning: str | None = None) -> dict[str, str | None]:
+    """The memory reply -> {"rule": its RULE line, "brief": its BRIEF lines}; "" for "none" / "keep", None for a
+    part the reply does not hold. Read inside <memory> when the tag is there, else from the whole reply (and from
+    the reasoning when the content is empty: the thinking sometimes holds the answer)."""
+    text = content or ""
+    if not text.strip() and reasoning:
+        text = reasoning
+    found = _MEMORY.findall(text)
+    body = found[-1] if found else text
+    out: dict[str, str | None] = {"rule": None, "brief": None}
+    current = None
+    for raw in body.splitlines():
+        line = raw.strip().strip("`").strip()
+        m = re.match(r"^(?:[-*#\s]*)(RULE|BRIEF)\s*:?\s*(.*)$", line, re.IGNORECASE)
+        if m and (m.group(1).isupper() or line.lower().startswith(("rule:", "brief:"))):
+            current = m.group(1).lower()
+            out[current] = m.group(2).strip()
+        elif current == "brief" and line:
+            out["brief"] = f"{out['brief']}\n{line}".strip()
+        elif current == "rule" and line and not out["rule"]:
+            out["rule"] = line
+    for k, v in out.items():
+        if v is not None and (not v.strip() or _NONE.match(v.strip())):
+            out[k] = ""
+    return out
+
+
 def notes_request_state(prompt: str) -> str:
     """A notes request (or its retry) with STATE in SURVIVAL's place (`notes_state`): the policy no longer writes
     `if ... then ...` rules, the judge's rule book holds those and the game shows them when they apply; the notes
