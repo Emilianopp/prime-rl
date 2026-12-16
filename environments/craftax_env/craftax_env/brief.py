@@ -93,7 +93,8 @@ def check_brief(text: Any, seen_text: str, max_words: int = 120, names: list[str
     if len(kept.split()) > max_words:
         return None, f"over {max_words} words"
     known = {(int(a), int(b)) for a, b in _PLACE.findall(seen_text or "")}
-    unseen = [f"({a},{b})" for a, b in _PLACE.findall(kept) if (int(a), int(b)) not in known
+    said = _PLACE.findall(kept) + (_BARE.findall(kept) if reach else [])  # the policy's "near 46,18" is a place too
+    unseen = [f"({a},{b})" for a, b in said if (int(a), int(b)) not in known
               and not (reach and any(max(abs(int(a) - x), abs(int(b) - y)) <= reach for x, y in known))]
     if unseen:
         return None, f"names a place no branch was given: {', '.join(unseen[:3])}"
@@ -172,6 +173,22 @@ def names_place(text: str) -> bool:
     judge still paid 3 of 23: "the ladder is not yet seen. BLOCKERS: spent too many turns exploring without finding
     the ladder; didn't search systematically enough" (base model, 2026-12-15)."""
     return bool(_PLACE.search(text or ""))
+
+
+_LADDER_SAID = re.compile(r"ladder(?:\s+(?:down|up))?\s*[;,:]?\s*(?:it\s+)?(?:(?:is|was|'s)\s+)?(?:(?:seen|located|open|closed)\s+)?"
+                          r"(?:(?:at|on)\s+)?(?:F\d\s*)?\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
+_LADDER_TRUE = re.compile(r"ladder[^\n()]{0,80}\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
+_BARE = re.compile(r"(?<![\d(,.-])\b(\d{1,2}),(\d{1,2})\b(?![\d,)/-])")  # "46,18", not "above 6, 2 torches"
+
+
+def ladders_wrong(text: str, game_text: str) -> list[str]:
+    """The places the brief says a ladder is at ("its ladder is at F1 (27,20)") where the game has none. `game_text`:
+    what the game wrote for the judge (the known places, the full view's `depth` lines, the world's brief). The
+    game knows every ladder; the judge, asked the same, paid "the ladder down is at F1 (27,20) or nearby, based on
+    the F0 pattern" and missed wrong ladders in others (trained model, 2026-12-15). [] when the game's text names
+    no ladder at all (nothing to check against)."""
+    true = {(int(a), int(b)) for a, b in _LADDER_TRUE.findall(game_text or "")}
+    return [f"({a},{b})" for a, b in _LADDER_SAID.findall(text or "") if (int(a), int(b)) not in true] if true else []
 
 
 _TURNS = re.compile(r"(\d+)\s*\+?\s*turns?\b", re.IGNORECASE)

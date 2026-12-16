@@ -39,6 +39,13 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     lazy = "MILESTONE: enter_dungeon: the ladder is not yet seen.\nBLOCKERS: spent too many turns exploring.\nBRING: food"
     assert bf.of_this_world(lazy) and not bf.names_place(lazy) and bf.names_place(said)
     assert bf.turns_claimed("stuck for 88 turns, then 100+ turns lost; turn 1041") == 100 and bf.turns_claimed(said) == 0
+    game = "- F1 (Dungeon): ladder down F1 (38,5) <- needed; ladder up F1 (28,25)\nF2; down-ladder closed, 0/8 kills on this floor, at F2 (21,18) (not seen)"
+    assert bf.ladders_wrong("MILESTONE: enter_sewers: 8 kills on F2 open its ladder; it is at F2 (21,18). The F1 ladder is at F1 (38,5).", game) == []
+    assert bf.ladders_wrong("MILESTONE: enter_gnomish_mines: 8 kills open the ladder at F1 (27,20) or nearby, by the F0 pattern.", game) == ["(27,20)"]
+    assert bf.ladders_wrong("to open its ladder, kill the orc at F1 (21,5); ladder at F1 (unknown, near 46,18)", game) == []  # no ladder claim
+    assert bf.ladders_wrong("the ladder is at F1 (27,20)", "no place known") == []  # nothing to check against
+    assert bf.check_brief("MILESTONE: enter_dungeon: at F0 (3,4).\nBRING: food above 6, 2 torches", "F0 (3,4)", reach=5)[0]
+    assert "(46,18)" in bf.check_brief("MILESTONE: enter_dungeon: the ladder is near 46,18.", "I stood at F0 (3,4)", reach=5)[1]
     mine = {"when": "on F0 and near stone and stone<1 and wood>=1", "do": "move to the stone and DO to mine it", "done": "stone up 1", "within": 4}
     assert "pickaxe>=1" in rb.tool_missing(mine) and rb.purpose(mine)[0] is None  # true in one log, false as a rule
     assert rb.purpose({**mine, "when": "on F0 and near stone and stone<1 and pickaxe>=1"})[0] == "supply"
@@ -46,6 +53,7 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     for said, read in (("HP<=3 and enemy within 6 on F1", "health<=3 and enemy within 6 and on F1"), ("drink<=2 and near water (F0)", "drink<=2 and near water and on F0"),
                        ("on F0 and near enemy within 1 and sword>=1", "on F0 and enemy within 1 and sword>=1"), ("food<=2 and near plant and no enemy", "food<=2 and near plant and no near enemy")):
         assert rb.parse(said) == rb.parse(read), said  # the policy's own ways to say a floor and an enemy
+    assert rb.parse("kills<8 and ladder not open on any floor") == rb.parse("kills<8 and no ladder open")
     assert rb.parse("food<=2 or drink<=2") is None and rb.parse("no enemy within 2") == rb.parse("not enemy within 2")
     w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731
     assert w(None)["score"] == -1 and w("") == {"state": "none", "score": 0}

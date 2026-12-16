@@ -61,8 +61,8 @@ def test_a_rule_must_parse_and_name_an_action():
     rule, why = rb.check_rule(TORCH)
     assert why == "" and rule["when"] == "underground and dark>=50 and torches>=1 and no near enemy" and rule["floor"] == 2
     assert rb.check_rule({**TORCH, "do": "be careful in the dark"}) == (None, "'do' names no action of the game")
-    assert rb.check_rule({**TORCH, "when": "when it feels dark"})[1] == "the game cannot check 'when'"
-    assert rb.check_rule({**TORCH, "done": "the room is lit"})[1] == "the game cannot check 'done'"
+    assert rb.check_rule({**TORCH, "when": "when it feels dark"})[1].startswith("the game cannot check 'when': `when it feels dark` is no part")
+    assert rb.check_rule({**TORCH, "done": "the room is lit"})[1].startswith("the game cannot check 'done'")
     assert rb.check_rule({**TORCH, "within": 99})[0]["within"] == 16 and rb.check_rule("PLACE_TORCH")[0] is None
 
 

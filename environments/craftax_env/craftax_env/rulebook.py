@@ -24,6 +24,7 @@ the policy is paid for recognising the situation itself, and the shown share can
 
 from __future__ import annotations
 
+import collections
 import fcntl
 import json
 import os
@@ -145,15 +146,27 @@ def parse(text: str, deltas: bool = False) -> list[tuple] | None:
     text = re.sub(r"(?<!and)(?<!^)\s+on (f\d)\b", r" and on \1", text)
     text = re.sub(r"\bnear (?:an? )?enemy within\b", "enemy within", text)
     text = re.sub(r"\b(no|not) enemy(?! within)\b", r"\1 near enemy", text)
+    text = re.sub(r"\bladder (?:is )?not (open|seen)\b", r"no ladder \1", text)
+    text = re.sub(r"\s+on any floor\b", "", text)
     parts = [p.strip() for p in re.split(r"\s+and\s+|\s*[,;&]\s*", text) if p.strip()]
     out: list[tuple] = []
     for p in parts:
         negated = re.match(r"^(?:no|not)\s+(.+)$", p)
         atom = _atom(re.sub(r"\s+", " ", negated.group(1) if negated else p), deltas)
         if atom is None:
+            _UNREAD.append(p)
             return None
         out.append(("not", atom) if negated else atom)
     return out or None
+
+
+_UNREAD: collections.deque = collections.deque(maxlen=1)
+"""The part the last failed `parse` stopped at (for the reason a writer is given)."""
+
+
+def _unread() -> str:
+    part = _UNREAD[-1] if _UNREAD else ""
+    return f": `{part[:60]}` is no part it knows (join parts with \" and \"; no \"or\", no place, no creature name)" if part else ""
 
 
 def text_of(cond: list[tuple]) -> str:
@@ -249,11 +262,13 @@ def check_rule(fields: Any, limits: Limits = Limits()) -> tuple[dict[str, Any] |
     said = re.search(r"(?<!enemy)\s+within\s+(\d+)(?:\s+turns?)?\s*$", str(fields.get("done") or ""), re.I)  # not "no enemy within 2"
     if said:
         fields = {**fields, "done": str(fields["done"])[:said.start()], "within": fields.get("within") or int(said.group(1))}
-    when, done = parse(str(fields.get("when") or "")), parse(str(fields.get("done") or ""), deltas=True)
+    _UNREAD.clear()
+    when = parse(str(fields.get("when") or ""))
     if when is None:
-        return None, "the game cannot check 'when'"
+        return None, "the game cannot check 'when'" + _unread()
+    done = parse(str(fields.get("done") or ""), deltas=True)
     if done is None:
-        return None, "the game cannot check 'done'"
+        return None, "the game cannot check 'done'" + _unread()
     if any(a[0] == "delta" and a[3] <= 0 for a in done):
         return None, "'done' is true from the start (a change of 0)"
     do = re.sub(r"\s+", " ", str(fields.get("do") or "")).strip()

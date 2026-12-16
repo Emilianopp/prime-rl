@@ -455,6 +455,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     write_judge_calls: int = Field(2, ge=1, le=3)
     """memory_writer = "policy": how many times the judge is asked about the written rules; +1 needs every call
     (the judge agreed with itself on 10 of 16 real rules, 2026-12-15)."""
+    write_penalty: float = Field(1.0, ge=0.0, le=1.0)
+    """memory_writer = "policy": what a -1 outcome (unreadable after the retry, or false by the game's or the judge's
+    check) costs. 1.0 as designed. At step 0 a reply earns +1 in 2% and -1 in 18% (base model) to 50% (trained
+    without memory) of its briefs, so writing is worth less than "none" / "keep" (0) until it improves: lower
+    this if the policy stops writing."""
     write_retry: bool = True
     """memory_writer = "policy": a memory reply the game cannot read (-1) gets one more try with the reason; the
     second reply is the one scored. 13% of the base model's first replies were unreadable (2026-12-15)."""
@@ -1055,7 +1060,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return
         if not verdict:  # no group verdict (a lone branch, a failed call): what this branch's own checks said
             verdict = {k: {x: v for x, v in wrote[k].items() if x != "rule"} for k in ("rule", "brief") if wrote.get(k)}
-            verdict["score"] = float(sum(int(v.get("score") or 0) for v in verdict.values()))
+            verdict["score"] = float(sum(p if p >= 0 else p * cfg.write_penalty for p in (int(v.get("score") or 0) for v in verdict.values())))
             verdict["unjudged"] = True
         info["write_score"] = float(verdict["score"])
         info["written"] = verdict
@@ -1148,6 +1153,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             reached = set(furthest.get("achievements") or [])
             sample_places, seen_places = set(brief._PLACE.findall(WRITE_EXAMPLE_BRIEF)), set(brief._PLACE.findall(seen))
             played = max(int(i.get("turns") or 0) for i in infos) or cfg.segment_turns or 10 ** 6
+            game_text = "\n".join([shared["places"], current, *(str(i["trajectory"].get(k) or "") for i in infos
+                                                                for k in ("depth", "depth_end", "table", "around_end", "way_down"))])
             ask_b: list[tuple[int, str]] = []
             for b, w in enumerate(writes):
                 r = w.get("brief")
@@ -1167,6 +1174,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             res.update(state="refused", why=why)
                         elif not brief.says_enough(text, brief.goal_of(text, names) or "", names):
                             res.update(state="refused", why="says nothing beyond its milestone")
+                        elif wrong := brief.ladders_wrong(text, game_text):
+                            res.update(state="refused", score=-1, why=f"says a ladder at {', '.join(wrong[:2])}: the game has none there")
                         elif not brief.names_place(text):
                             res.update(state="refused", why="names no place of this world")
                         elif brief.turns_claimed(text) > played:
@@ -1191,7 +1200,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if not done:  # another saved game of this world wrote one meanwhile
                             res.update(score=0, state="refused", why="a newer brief was written meanwhile")
         for res in out:
-            res["score"] = float(sum(int((res.get(k) or {}).get("score") or 0) for k in ("rule", "brief")))
+            parts = [int((res.get(k) or {}).get("score") or 0) for k in ("rule", "brief")]
+            res["score"] = float(sum(p if p >= 0 else p * cfg.write_penalty for p in parts))
         return out
 
     def _rule_book(self) -> rulebook.JsonFile:
