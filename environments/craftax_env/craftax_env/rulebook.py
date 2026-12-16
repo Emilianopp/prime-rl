@@ -545,13 +545,20 @@ def tool_missing(rule: dict[str, Any]) -> str:
                     "or the rule fails whenever it is not held")
     # the same for what an action spends: `kills<7 and near enemy | SHOOT_ARROW | kills up 1` and `drink<=2 and near
     # water | DRINK_POTION_RED (or face water + DO) | drink up 9` were paid by both judge calls (Haiku, 2026-12-16)
-    has = {a[1] for a in when if a[0] == "count" and a[2] in (">=", ">", "=") and a[3] + (a[2] == ">") >= 1}
+    from craftax_env import glyph
+    has: dict[str, int] = {}
+    for a in when:
+        if a[0] == "count" and a[2] in (">=", ">", "="):
+            has[a[1]] = max(has.get(a[1], 0), a[3] + (a[2] == ">"))
     for act in sorted(_actions(rule.get("do") or "")):
-        need = next((v for k, v in HELD_FOR.items() if act.startswith(k)), ())
-        lacking = [n for n in need if n not in has]
+        # a craft or a placement spends what the game's tables say, at its stations: `wood<=2 and near table |
+        # MAKE_WOOD_PICKAXE | pickaxe up 1` (true with wood 1 or 2, not with 0) was paid in the resume smoke 1575876
+        cost, stations, _ = glyph.RECIPES.get(act, (glyph.PLACEMENTS.get(act, {}), (), None))
+        need = {**{n: 1 for n in next((v for k, v in HELD_FOR.items() if act.startswith(k)), ())}, **cost}
+        lacking = [f"{n}>={k}" for n, k in need.items() if has.get(n, 0) < k] + [f"near {s}" for s in stations if ("near", s) not in when]
         if lacking:
-            return (f"{act} needs {' and '.join(need)}: 'when' must say {' and '.join(f'{n}>=1' for n in lacking)}, "
-                    "or the rule fails whenever it is not held")
+            return (f"{act} needs {', '.join(f'{k} {n}' for n, k in need.items())}{' at the ' + ' and '.join(stations) if stations else ''}: "
+                    f"'when' must say {' and '.join(lacking)}, or the rule fails whenever that is not so")
     return ""
 
 

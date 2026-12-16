@@ -122,6 +122,12 @@ def test_a_repeat_in_other_numbers_words_or_floors_is_not_new():
     assert rb.tool_missing({**shoot, "when": "kills<7 and near enemy and bow>=1 and arrows>0"}) == ""
     assert "potions>=1" in rb.tool_missing({"when": "drink<=2 and near water", "do": "DRINK_POTION_RED (or face water + DO)", "done": "drink up 9"})
     assert rb.tool_missing({"when": "dark>=50 and torches>=1", "do": "PLACE_TORCH", "done": "dark down 20"}) == ""
+    craft = {"when": "wood<=2 and near table", "do": "MAKE_WOOD_PICKAXE", "done": "pickaxe up 1"}
+    assert "'when' must say wood>=1" in rb.tool_missing(craft) and rb.tool_missing({**craft, "when": "wood>=1 and pickaxe<1 and near table"}) == ""
+    assert "wood>=1 and near table" in rb.tool_missing({**craft, "when": "pickaxe<1"})
+    iron = {"when": "wood>=1 and stone>=1 and iron>=1 and near table", "do": "MAKE_IRON_PICKAXE", "done": "pickaxe up 1"}
+    assert rb.tool_missing(iron).endswith("'when' must say coal>=1 and near furnace, or the rule fails whenever that is not so")
+    assert "wood>=2" in rb.tool_missing({"when": "wood>=1 and no near table", "do": "PLACE_TABLE", "done": "near table"})
     assert rb.parse("table placed", deltas=True) == rb.parse("near table") == rb.parse("placed a table", deltas=True)
     assert rb.parse("furnace up 1", deltas=True) == [("near", "furnace")] and rb.parse("stone_pickaxe>=1 and iron near") == rb.parse("pickaxe>=2 and near iron")
     assert rb._actions("MOVE_LEFT to the stone, then DO") == rb._actions("MOVE to stone and DO to mine it") == frozenset({"MOVE", "DO"})
