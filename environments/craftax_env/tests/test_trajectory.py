@@ -75,6 +75,38 @@ def test_trajectory_choice_weight(tmp_path, monkeypatch):
         make(tmp_path / "off", trajectory_choice_weight=2.0)  # trajectory_weight is 0 by default
 
 
+def test_trajectory_grade_weights_and_waste_cap(tmp_path, monkeypatch):
+    """Explicit per-grade weights (with prospect, safety=0) and waste_cap=1 (anti-stuck guard only)."""
+    from craftax_env.trajectory import weighted_trajectory_score
+
+    gw = {"advance": 2.0, "choice": 1.0, "waste": 0.25, "safety": 0.0, "prospect": 1.0}
+    # waste_cap=1: waste=1 and waste=3 score identically; waste=0 loses the 0.25 anti-stuck guard; safety is ignored
+    v1 = {"advance": 2, "choice": 3, "waste": 1, "safety": 0, "prospect": 4}
+    v2 = {"advance": 2, "choice": 3, "waste": 3, "safety": 3, "prospect": 4}
+    v0 = {"advance": 2, "choice": 3, "waste": 0, "safety": 3, "prospect": 4}
+    s1 = weighted_trajectory_score(v1, gw, waste_cap=1)
+    assert s1 == pytest.approx(weighted_trajectory_score(v2, gw, waste_cap=1))
+    assert s1 == pytest.approx((2.0 * (2 / 3) + 1.0 * (3 / 3) + 0.25 * 1.0 + 1.0 * (4 / 5)) / 4.25)
+    assert weighted_trajectory_score(v0, gw, waste_cap=1) == pytest.approx(s1 - 0.25 / 4.25)
+
+    _stub(monkeypatch)
+    task, env = _beam(tmp_path, trajectory_full=True, trajectory_grade_weights=gw, trajectory_waste_cap=1)
+    asyncio.run(env.run(task, SimpleNamespace(player=SegmentPlayer(first_notes=PLAN_NOTES))))
+    lines = [json.loads(l) for l in open(tmp_path / "episodes.jsonl")]
+    graded = sorted((l for l in lines if l["task"] == "craftax-trajectory"), key=lambda l: l["branch"])
+    # stub emits advance=i, choice=3, waste=2, safety=1, prospect=i+2
+    expected = [(2.0 * (i / 3) + 1.0 * (3 / 3) + 0.25 * 1.0 + 1.0 * ((i + 2) / 5)) / 4.25 for i in range(3)]
+    assert [g["trajectory_score"] for g in graded] == pytest.approx(expected)
+    assert all(g["grade_weights"] == gw and g["waste_cap"] == 1 for g in graded)
+
+    with pytest.raises(ValueError, match="trajectory_full"):
+        _beam(tmp_path / "nofull", trajectory_grade_weights={"advance": 1.0, "prospect": 1.0})
+    with pytest.raises(ValueError, match="unknown grades"):
+        _beam(tmp_path / "badkey", trajectory_grade_weights={"bogus": 1.0})
+    with pytest.raises(ValueError, match="trajectory_waste_cap"):
+        make(tmp_path / "nocap", trajectory_waste_cap=1)
+
+
 def test_full_view_judge_grades_and_search_value(tmp_path, monkeypatch):
     seen = _stub(monkeypatch)
     task, env = _beam(tmp_path, trajectory_full=True, judge_search_weight=2.0, open_goals=True)

@@ -660,6 +660,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     times in the `trajectory` term, the other reward grades once: with the full view and 3, the term is
     (advance + 3 x choice + waste + safety) / 18, so choice is half of it instead of a quarter. The judge's
     prompt and grades do not change. 1: every grade counts once. Needs `trajectory_weight` > 0."""
+    trajectory_grade_weights: dict[str, float] | None = None
+    """Explicit per-grade weights for the `trajectory` term, e.g. `{"advance": 2.0, "choice": 1.0, "waste": 0.25,
+    "safety": 0.0, "prospect": 1.0}`. Each grade is normalized to [0, 1] by its max (5 for `prospect`, 3 for others);
+    0 drops the grade from the RL reward while still logging it. Offline audit over 4,441 expanded sibling pairs
+    (2026-12-16): `safety` (0.450 overall, 0.375 F2+) and high `waste` (2 vs 3 = 0.500, max-floor 0.378) were
+    anti-predictive while `advance`, `choice`, and `prospect` predicted downstream child progress."""
+    trajectory_waste_cap: int | None = Field(None, ge=1, le=3)
+    """Cap the `waste` grade at this level before scoring (e.g. 1: `waste` separates stuck branches `0` from `>=1`
+    without rewarding cautious `2`/`3` play over combat/exploration). Needs `trajectory_weight` > 0."""
     judge_search_weight: float = Field(0.0, ge=0.0)
     """`trajectory_full`: the search value (`puct`) of a branch is its code value plus this weight x the judge's
     `prospect` grade, so the judge takes part in picking which saved game is played next and which branches of an
@@ -759,6 +768,23 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("torch_feedback_none needs torch_feedback (it is the same note for a player without torches)")
         if self.trajectory_choice_weight != 1.0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_choice_weight needs trajectory_weight > 0")
+        if self.trajectory_waste_cap is not None and self.trajectory_weight <= 0:
+            raise ValueError("trajectory_waste_cap needs trajectory_weight > 0")
+        if self.trajectory_grade_weights is not None:
+            from craftax_env.trajectory import GRADE_MAX
+            if self.trajectory_weight <= 0:
+                raise ValueError("trajectory_grade_weights needs trajectory_weight > 0")
+            bad = sorted(k for k in self.trajectory_grade_weights if k not in GRADE_MAX)
+            if bad:
+                raise ValueError(f"trajectory_grade_weights has unknown grades: {', '.join(bad)}")
+            if any(float(v) < 0 for v in self.trajectory_grade_weights.values()):
+                raise ValueError("trajectory_grade_weights values must be >= 0")
+            if not any(float(v) > 0 for v in self.trajectory_grade_weights.values()):
+                raise ValueError("trajectory_grade_weights needs at least one positive weight")
+            if (self.trajectory_grade_weights.get("prospect", 0) > 0 or self.trajectory_grade_weights.get("safety", 0) > 0) and not self.trajectory_full:
+                raise ValueError("trajectory_grade_weights with prospect/safety needs trajectory_full")
+            if self.trajectory_grade_weights.get("guide", 0) > 0 and not self.trajectory_guide:
+                raise ValueError("trajectory_grade_weights with guide needs trajectory_guide")
         if self.trajectory_condition > 0 and self.trajectory_weight <= 0:
             raise ValueError("trajectory_condition > 0 needs trajectory_weight > 0")
         if self.plan_no_default_direction and not self.code_facts:
@@ -1043,6 +1069,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
                                      search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
+                                     grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap,
                                      writer=(CraftaxMemoryWriter(cfg.judge) if (cfg.rule_book or cfg.world_brief)
                                              and cfg.memory_writer == "judge" else None),
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
@@ -1392,7 +1419,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             else:
                 apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
                                  episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition,
-                                 search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight)
+                                 search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
+                                 grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):

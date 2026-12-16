@@ -65,6 +65,9 @@ grade of the saved game a branch ends in) is what the tree search adds to a node
 PROSPECT_MAX = 5
 PROSPECT_NEUTRAL = 2.5
 """The prospect a branch counts with in the search while it has no verdict (the call failed, no sibling met)."""
+GRADE_MAX: dict[str, float] = {"advance": 3.0, "choice": 3.0, "waste": 3.0, "safety": 3.0, "guide": 3.0,
+                               "prospect": float(PROSPECT_MAX)}
+"""The maximum of each judge grade, used when normalizing custom per-grade reward weights (`trajectory_grade_weights`)."""
 CONDITION_VITALS = ("food", "drink", "energy")
 
 
@@ -560,6 +563,34 @@ def trajectory_score(grades: Sequence[int], condition: int | None = None, condit
     return (total + (condition_weight * condition if condition is not None else 0.0)) / (3.0 * sum(weights))
 
 
+def weighted_trajectory_score(
+    verdict: dict[str, Any],
+    grade_weights: dict[str, float],
+    *,
+    waste_cap: int | None = None,
+    condition: int | None = None,
+    condition_weight: float = 0.0,
+) -> float:
+    """Score a verdict with explicit per-grade weights (`trajectory_grade_weights`), normalizing each grade to [0, 1]
+    by its own max (5 for `prospect`, 3 for others, or `waste_cap` for `waste` when capped). Grades with weight 0 are
+    left out; with `waste_cap = 1`, `waste` acts only as an anti-stuck guard (0 vs >=1) without rewarding cautious
+    low-waste play over fighting/exploring."""
+    active = [(g, float(w)) for g, w in grade_weights.items() if float(w) > 0 and g in verdict and verdict[g] is not None]
+    if not active:
+        raise ValueError(f"trajectory_grade_weights has no positive-weight grade present in verdict ({sorted(verdict)})")
+    denom = sum(w for _, w in active)
+    total = 0.0
+    for g, w in active:
+        raw = float(verdict[g])
+        if g == "waste" and waste_cap is not None:
+            total += w * (min(raw, float(waste_cap)) / float(waste_cap))
+        else:
+            total += w * (raw / GRADE_MAX[g])
+    if condition is not None and condition_weight > 0:
+        total += condition_weight * (float(condition) / 3.0)
+    return total / denom
+
+
 def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
     """The grades of a verdict that make the reward term: advance, choice, waste, and safety with a full-view verdict."""
     if "guide" in verdict:
@@ -1041,6 +1072,8 @@ async def judge_trajectory_group(
     condition_weight: float = 0.0,
     search_weight: float = 0.0,
     choice_weight: float = 1.0,
+    grade_weights: dict[str, float] | None = None,
+    waste_cap: int | None = None,
     writer: CraftaxMemoryWriter | None = None,
     write_wanted: Callable[[list[dict[str, Any]]], bool] | None = None,
     writes: Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
@@ -1094,7 +1127,8 @@ async def judge_trajectory_group(
         skip_trajectory(trace, reason="no verdict from the group call", timing=timing, episode_log=episode_log, cost=cost)
         return None
     return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
-                            condition_weight=condition_weight, search_weight=search_weight, choice_weight=choice_weight)
+                            condition_weight=condition_weight, search_weight=search_weight, choice_weight=choice_weight,
+                            grade_weights=grade_weights, waste_cap=waste_cap)
 
 
 def apply_trajectory(
@@ -1108,26 +1142,42 @@ def apply_trajectory(
     condition_weight: float = 0.0,
     search_weight: float = 0.0,
     choice_weight: float = 1.0,
+    grade_weights: dict[str, float] | None = None,
+    waste_cap: int | None = None,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
     ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
-    (info["trajectory"]["condition"], made by the game) is added to the judge's three. With a ``prospect`` grade,
-    the branch's search value becomes its code value plus `search_weight` x prospect. `choice_weight`: the choice
-    grade counts this many times in the term (the other reward grades once)."""
+    (info["trajectory"]["condition"], made by the game) is added to the judge's grades. With a ``prospect`` grade,
+    the branch's search value becomes its code value plus `search_weight` x prospect. `grade_weights`: explicit
+    per-grade weights (each grade normalized to [0, 1]; can include `prospect` and zero out `safety`/`waste`);
+    `waste_cap`: caps `waste` at this value (e.g. 1 = anti-stuck guard only). Without `grade_weights`, falls back
+    to `choice_weight` on `choice` and 1 on the other reward grades."""
     info = trace.info.get("craftax") or {}
     names = reward_grades(verdict)
-    weights = [choice_weight if g == "choice" else 1.0 for g in names]
-    grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
     grades = [g for g in dict.fromkeys(GRADES + GUIDE_GRADES) if g in verdict]
     condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
-    score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
-             if condition else grades_score)
+    if grade_weights is not None or waste_cap is not None:
+        eff_weights = (dict(grade_weights) if grade_weights is not None
+                       else {g: (choice_weight if g == "choice" else 1.0) for g in names})
+        grades_score = weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap)
+        score = (weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap,
+                                           condition=condition["grade"], condition_weight=condition_weight)
+                 if condition else grades_score)
+    else:
+        weights = [choice_weight if g == "choice" else 1.0 for g in names]
+        grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
+        score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
+                 if condition else grades_score)
     if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
         info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])
     extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
               "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
-    if choice_weight != 1.0:
+    if choice_weight != 1.0 and grade_weights is None:
         extra["choice_weight"] = choice_weight
+    if grade_weights is not None:
+        extra["grade_weights"] = dict(grade_weights)
+    if waste_cap is not None:
+        extra["waste_cap"] = int(waste_cap)
     trace.record_reward("trajectory", score, weight)
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
