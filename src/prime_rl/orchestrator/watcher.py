@@ -53,6 +53,17 @@ class WeightWatcher:
             self.policy.version = step
             await self._notify_update(step)
 
+    async def assume_version(self, step: int) -> None:
+        """No-trainer mode (PRL_NO_TRAINER=1): record ``step`` as applied without a broadcast — the
+        weights never change — and notify the update hooks, so the staleness and dispatch logic see
+        the same versions a training run would."""
+        async with self.update_lock:
+            if step <= self.ckpt_step and self.policy.version >= step:
+                return
+            self.ckpt_step = step
+            self.policy.version = step
+            await self._notify_update(step)
+
     async def start(self) -> None:
         self.task = asyncio.current_task()
         try:

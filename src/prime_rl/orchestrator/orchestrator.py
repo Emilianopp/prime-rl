@@ -72,6 +72,18 @@ from prime_rl.orchestrator.utils import (
 from prime_rl.orchestrator.watcher import WeightWatcher
 from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import setup_batch_sender
+
+NO_TRAINER = os.environ.get("PRL_NO_TRAINER") == "1"  # see entrypoints/rl.py
+
+
+class _NoTrainerSender:
+    """Drops batches: PRL_NO_TRAINER=1 runs have no trainer to receive them (and bind no port)."""
+
+    async def send(self, micro_batch_grid) -> float:
+        return 0.0
+
+    def close(self) -> None:
+        pass
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.heartbeat import Heartbeat
@@ -254,9 +266,13 @@ class Orchestrator:
         # Transports are local setup — initialize them before the env and inference waits.
         self.packer = BatchPacker(config)
         get_logger().info(f"Initializing micro batch sender ({config.rollout_transport})")
-        self.sender = setup_batch_sender(
-            config.output_dir, config.num_train_workers, self.progress.step, config.rollout_transport
-        )
+        if NO_TRAINER:
+            get_logger().warning("PRL_NO_TRAINER=1: batches are dropped and the policy never updates")
+            self.sender = _NoTrainerSender()
+        else:
+            self.sender = setup_batch_sender(
+                config.output_dir, config.num_train_workers, self.progress.step, config.rollout_transport
+            )
 
         # Wait phase: envs, then inference, then the trainer's startup broadcast —
         # the last things before the main loop starts.
@@ -382,7 +398,10 @@ class Orchestrator:
 
         get_logger().info(f"Syncing inference to the trainer's startup broadcast (v{sync_version})")
         t0 = time.perf_counter()
-        await self.watcher.sync_startup(sync_version, timeout=config.weight_broadcast.timeout)
+        if NO_TRAINER:
+            await self.watcher.assume_version(sync_version)
+        else:
+            await self.watcher.sync_startup(sync_version, timeout=config.weight_broadcast.timeout)
         get_logger().debug(f"Synced inference to policy v{sync_version} in {format_time(time.perf_counter() - t0)}")
 
     async def start(self) -> None:
@@ -608,7 +627,7 @@ class Orchestrator:
         await monitors.log_annotations(stamp_batch(effective.vf_episodes, step))
 
         pack_start_time = time.perf_counter()
-        micro_batch_grid = await asyncio.to_thread(self.packer.pack, batch.samples)
+        micro_batch_grid = None if NO_TRAINER else await asyncio.to_thread(self.packer.pack, batch.samples)
         pack_time = time.perf_counter() - pack_start_time
         # Sending blocks until every trainer rank requested the batch, so the wait is the time
         # the orchestrator spent waiting on the trainer for the next policy.
@@ -616,6 +635,9 @@ class Orchestrator:
         send_batch_time = await self.sender.send(micro_batch_grid)
         wait_for_policy_time = time.perf_counter() - send_start_time - send_batch_time
         self.progress.step += 1
+        if NO_TRAINER:
+            # The batch "trained" instantly into the same weights: advance the version like a broadcast.
+            await self.watcher.assume_version(step)
         self.update_dispatch_gate()
         if self.controller is not None:
             self.shipped_state = (step, build_state(self.progress, self.train_source))

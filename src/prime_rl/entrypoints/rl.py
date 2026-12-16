@@ -41,6 +41,10 @@ RL_CONFIG = "rl.json"
 RL_SBATCH = "rl.sbatch"
 
 TRAINER_CONFIG = "trainer.json"
+# PRL_NO_TRAINER=1: run inference + orchestrator only, with the policy frozen at the starting weights
+# (a no-training ablation that keeps the tree and the judge). The trainer is not started and gets no GPUs;
+# the orchestrator drops each batch instead of sending it (orchestrator.py reads the same variable).
+NO_TRAINER = os.environ.get("PRL_NO_TRAINER") == "1"
 ORCHESTRATOR_CONFIG = "orchestrator.json"
 INFERENCE_CONFIG = "inference.json"
 
@@ -125,7 +129,7 @@ def rl_local(config: RLConfig):
     dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
 
     num_infer_gpus = config.deployment.num_infer_gpus if config.inference is not None else 0
-    infer_gpu_ids, trainer_gpu_ids = partition_gpus(num_infer_gpus, config.deployment.num_train_gpus)
+    infer_gpu_ids, trainer_gpu_ids = partition_gpus(num_infer_gpus, 0 if NO_TRAINER else config.deployment.num_train_gpus)
     logger.info(f"Using local->physical GPU mapping: {dict(enumerate(infer_gpu_ids + trainer_gpu_ids))}")
 
     start_command = sys.argv
@@ -220,6 +224,14 @@ def rl_local(config: RLConfig):
             },
             log_path=log_dir / "orchestrator.log",
         )
+
+        if NO_TRAINER:
+            logger.warning("PRL_NO_TRAINER=1: no trainer; the policy stays at its starting weights")
+            logger.success("Launcher complete")
+            log_dashboard_url(logger, dashboard_url)
+            processes.wait("orchestrator")
+            logger.success("Run finished (no trainer)")
+            return
 
         logger.info(f"Starting trainer on GPU(s) {' '.join(map(str, trainer_gpu_ids))}")
         processes.start(
