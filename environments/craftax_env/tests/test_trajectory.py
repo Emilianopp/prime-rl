@@ -124,6 +124,7 @@ def test_full_view_judge_grades_and_search_value(tmp_path, monkeypatch):
     assert prompt.count("-- the way down, from the game's state --\nF0 down-ladder: ") == 3
     assert "; new cells of F0 seen lit this segment: " in prompt
     assert "- safety (0-3)" in prompt and "- prospect (0-5)" in prompt
+    assert "health, energy and vitals management" in prompt and "raised this floor's kill count" in prompt
     assert '"advance": 0, "choice": 0, "waste": 0, "safety": 0, "prospect": 0' in prompt and "{" not in prompt.split("Answer with JSON only")[0]
     by_branch = sorted(played, key=lambda t: t.info["craftax"]["trajectory_judge"]["branch"])
     assert [t.rewards["trajectory"] for t in by_branch] == pytest.approx([6 / 12, 7 / 12, 8 / 12])  # advance + choice + waste + safety

@@ -258,13 +258,14 @@ goals and the places it saw. Grade against what was really best to do, not again
 many pieces away, or behind the next floor, lasts when the branch ends holding or standing nearer to what it takes \
 (the true places tell you whether it walked toward the thing or past it).
 - advance, on a floor below the Overworld: read each branch's "the way down" line first and rank the branches by \
-it before anything else. Unless a branch unlocked an achievement or holds clearly more toward one than its siblings, \
-advance must follow this order: a branch that ends 5 or more cells nearer the down-ladder than a sibling gets at \
-least one grade more than that sibling, and so does a branch that saw 10 or more new lit cells of the floor more \
-than a sibling. A branch that ends nearer than it started, or that saw new lit ground, is at least 1; one that ends \
-10 or more cells nearer, or saw 30 or more new cells, is at least 2. Standing on the open ladder, or having gone \
-down it, is 3. A branch that ends above the floor it started on (it died or climbed up) gets none of this. Ending \
-farther from the ladder with no new ground seen earns nothing for the walking.
+it before anything else. Unless a branch unlocked an achievement, raised this floor's kill count toward opening its \
+ladder, or holds clearly more toward an achievement than its siblings, advance must follow this order: a branch that \
+ends 5 or more cells nearer the down-ladder than a sibling gets at least one grade more than that sibling, and so does \
+a branch that saw 10 or more new lit cells of the floor more than a sibling. A branch that ends nearer than it started, \
+or that saw new lit ground, is at least 1; one that ends 10 or more cells nearer, or saw 30 or more new cells, is at \
+least 2. Standing on the open ladder, or having gone down it, is 3. A branch that ends above the floor it started on \
+(it died or climbed up) gets none of this. Ending farther from the ladder with no new ground seen earns nothing for \
+the walking.
 - choice: 3 also for the best-value achievement open in the table when the plan names a poorer one. Working toward \
 something the table shows is not on this floor, or far when an equal one is near, is at most 2.
 - torches, wherever the light line shows a dark view: a branch that placed a torch while its view was dark and saw \
@@ -275,14 +276,16 @@ that takes none) is an action that changed nothing.
 - waste: start from the game's count of actions that changed nothing, as a share of the actions the branch played: \
 half or more is 0, a quarter or more is at most 1, a tenth or more is at most 2. A branch with 5 or more fewer such \
 actions than a sibling is never graded below that sibling in waste.
-- safety (0-3), a grade of its own next to waste: how it handled danger, with what you know about the mobs and sleep.
-  0 = it died through a risk it chose: fought with too weak a weapon or at low health, slept with mobs near, walked \
-into lava, let food or drink run out with a source known, went down unarmed;
-  1 = it lived by luck or ends in danger: a vital at 2 or less, hostile mobs close with low health, a floor deeper \
-than its weapon can fight on, asleep in the open at night;
-  2 = some risk it could have avoided (let a vital fall low before acting, took hits it could have walked away \
-from), or a death the log shows it could not have avoided, but it ends safe;
-  3 = vitals kept up, fights only when equipped for them, sleep walled in or with nothing near, or no danger arose.
+- safety (0-3), a grade of its own next to waste: health, energy and vitals management (NOT avoiding combat). \
+Fighting mobs while equipped and taking hits during productive work is NOT unsafe; staying passive where no danger \
+arose earns no extra credit over equipped combat.
+  0 = it died from an avoidable cause: let energy, food or drink stay at 0, slept exposed with mobs near, walked \
+into lava, fought unarmed or at critical health (HP <= 2);
+  1 = it ends in a health or vitals crisis (HP <= 3, or energy, food or drink at 0 — at most 1 even if it restored \
+other vitals), or slept exposed with a hostile mob near;
+  2 = it ends alive with HP >= 4 and energy, food and drink all >= 1, but ends at HP 4-5 or with energy, food or \
+drink at 1, or an unavoidable death;
+  3 = it ends alive with HP >= 6 and energy, food and drink all >= 2, even if it took hits while fighting equipped.
 - prospect (0-5): the saved game this branch ends in, as the place to go on from. The search adds this grade to the \
 node's value when it picks which saved game to play next, so use the same scale for every group, whatever the \
 other branches did. Read it from the record at the end, where it stands, and the table.
