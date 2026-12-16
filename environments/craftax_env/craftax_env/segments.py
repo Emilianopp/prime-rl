@@ -199,8 +199,11 @@ WRITE_RULE = """\
 RULE: ONE rule of this game, true in EVERY world (so it names no place), or "none". One line, and only the \
 first RULE line is read:
 `when <situation> | do <what to do, naming the game's ACTION> | done <what the game will show> | within <turns>`
-- <situation> and <what the game will show> are conditions the game can check, in the language below. The \
+- <situation> and <what the game will show> are conditions the game can check, in the language below, their parts \
+joined by " and " (no "or"). The result is written as a change: `pickaxe up 1`, `drink up 1`, `kills up 1`. The \
 situation is the moment the behaviour is needed: narrow, true a few times in a segment at most.
+- A material is mined only with its pickaxe, so the situation says it is held (`near stone and pickaxe>=1`, \
+`near iron and pickaxe>=2`).
 - Write a rule only if this segment showed it: you were in that situation and doing it brought the result, or you \
 did not do it and the event log shows what that cost. A rule that only sounds right earns nothing.
 - The result must be something the game needs: a deeper floor, a kill, a tool or weapon, a low vital restored, a \
@@ -214,11 +217,13 @@ RULE BOOK now (the rules that can fire on this floor):
 """
 WRITE_BRIEF = """\
 BRIEF: this world's brief, read by every later segment on THIS map, or "keep". {ask} Three lines, at most {words} words:
-MILESTONE: begins with the game's name of the next floor or tool this world has NOT reached (enter_gnomish_mines, \
-make_iron_pickaxe, ...), then what it takes and where, if you know.
-BLOCKERS: what stopped or killed you on the way to it in this segment, as facts of what happened.
+MILESTONE: begins with the game's name of the next floor this world has NOT reached{next}, or of a tool it must \
+make before going there (make_stone_pickaxe, make_stone_sword), then what it takes and where, if you know.
+BLOCKERS: what stopped or killed you on the way to it in this segment, as facts of what happened. No number of turns \
+or moves that you cannot read in the event log; a guess written as a fact counts against you.
 BRING: what to hold or restore before going for it (tools, torches, vitals).
-Places only as KNOWN PLACES writes them, F<floor> (row,col): a place you have not seen has no place to give.
+Places only as KNOWN PLACES writes them, F<floor> (row,col): a place you have not seen has no place to give. A \
+ladder's place only if you saw that ladder (a ladder UP is not the way down).
 
 WORLD BRIEF now:
 {brief}
@@ -249,16 +254,19 @@ _MEMORY = re.compile(r"<memory>(.*?)(?:</memory>|\Z)", re.DOTALL | re.IGNORECASE
 _NONE = re.compile(r"^\W*(?:none|no rule|keep|n/?a|nothing)\W*$", re.IGNORECASE)
 
 
-def write_request(rules: str | None, brief: dict[str, Any] | None, language: str, words: int = 120) -> str:
+def write_request(rules: str | None, brief: dict[str, Any] | None, language: str, words: int = 120,
+                  next_floor: str | None = None) -> str:
     """The memory request. `rules`: the book's rows of this floor (None: no rule is asked); `brief`: the world's
-    brief as the segment read it, {"text": ...} (None: no brief is asked this time)."""
+    brief as the segment read it, {"text": ...} (None: no brief is asked this time); `next_floor`: the floor entry
+    this lineage has not reached (the base model copied the example's `enter_gnomish_mines` on F0 in a third of
+    its first briefs, 2026-12-15)."""
     parts, example = [], []
     if rules is not None:
         parts.append(WRITE_RULE.format(language=language, rules=rules or "(none yet)"))
         example.append(f"RULE: {WRITE_EXAMPLE_RULE}")
     if brief is not None:
         parts.append(WRITE_BRIEF.format(ask=BRIEF_ASK_NEXT if brief["text"] else BRIEF_ASK_FIRST, words=words,
-                                        brief=brief["text"] or "(none yet)"))
+                                        brief=brief["text"] or "(none yet)", next=f" (here: {next_floor})" if next_floor else ""))
         example.append(WRITE_EXAMPLE_BRIEF)
     return WRITE_PROMPT.format(parts="\n".join(parts), example="\n".join(example))
 

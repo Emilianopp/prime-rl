@@ -175,20 +175,46 @@ def names_place(text: str) -> bool:
     return bool(_PLACE.search(text or ""))
 
 
-_LADDER_SAID = re.compile(r"ladder(?:\s+(?:down|up))?\s*[;,:]?\s*(?:it\s+)?(?:(?:is|was|'s)\s+)?(?:(?:seen|located|open|closed)\s+)?"
-                          r"(?:(?:at|on)\s+)?(?:F\d\s*)?\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
-_LADDER_TRUE = re.compile(r"ladder[^\n()]{0,80}\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
+_AT = r"(?:F(\d)\s*)?\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+_LADDER_SAID = re.compile(  # "ladder at F1 (3,4)", "its ladder; it is at F1 (3,4)", "ladder down (F1 (3,4) or nearby": a place it gives the ladder
+    r"(?:\b(down|up)[- ]?)?ladder(?:\s+(down|up))?(?:(?:\s*[;,:]\s*it)?\s*(?:(?:is|was)\s+)?(?:(?:seen|located|open|closed)\s+)?(?:at|on)\s+|\s*\(\s*(?=F\d))"
+    + _AT, re.IGNORECASE)
+_DESCEND_SAID = re.compile(r"\bdescend(?:\s+(?:at|via|from))?\s+" + _AT, re.IGNORECASE)
+_LADDER_DOWN = re.compile(r"(?:ladder down|down-ladder)[^\n()]{0,80}?" + _AT, re.IGNORECASE)
+_LADDER_UP = re.compile(r"(?:ladder up|up-ladder)[^\n()]{0,80}?" + _AT, re.IGNORECASE)
 _BARE = re.compile(r"(?<![\d(,.-])\b(\d{1,2}),(\d{1,2})\b(?![\d,)/-])")  # "46,18", not "above 6, 2 torches"
 
 
 def ladders_wrong(text: str, game_text: str) -> list[str]:
-    """The places the brief says a ladder is at ("its ladder is at F1 (27,20)") where the game has none. `game_text`:
-    what the game wrote for the judge (the known places, the full view's `depth` lines, the world's brief). The
-    game knows every ladder; the judge, asked the same, paid "the ladder down is at F1 (27,20) or nearby, based on
-    the F0 pattern" and missed wrong ladders in others (trained model, 2026-12-15). [] when the game's text names
-    no ladder at all (nothing to check against)."""
-    true = {(int(a), int(b)) for a, b in _LADDER_TRUE.findall(game_text or "")}
-    return [f"({a},{b})" for a, b in _LADDER_SAID.findall(text or "") if (int(a), int(b)) not in true] if true else []
+    """The places the brief says a ladder is at ("its ladder is at F1 (27,20)", "descend F1 (10,14)") where the game
+    has another: a down-ladder claim (any claim that does not say "up") at a place that is not the floor's
+    down-ladder, or that is its ladder up. `game_text`: what the game wrote for the judge (the known places, the full
+    view's `depth` lines), not the world's brief (a brief that corrects it must not lose for that). The game knows every
+    ladder; the judge, asked the same, paid "the ladder down is at F1 (27,20) or nearby, based on the F0 pattern"
+    and a ladder up given as the way down (trained model, 2026-12-15). A floor whose down-ladder the game's text
+    does not give is not checked, except against its ladder up."""
+    def cells(found):
+        return {(int(f) if f else None, int(a), int(b)) for f, a, b in found}
+
+    down = cells(_LADDER_DOWN.findall(game_text or ""))
+    up = cells(_LADDER_UP.findall(game_text or ""))
+
+    def among(cell, group):
+        f, a, b = cell
+        return any((a, b) == (x, y) and (f is None or g is None or f == g) for g, x, y in group)
+
+    wrong = []
+    claims = [(m[0] or m[1], m[2:]) for m in _LADDER_SAID.findall(text or "")] + [("down", m) for m in _DESCEND_SAID.findall(text or "")]
+    for way, (f, a, b) in claims:
+        cell = (int(f) if f else None, int(a), int(b))
+        if way.lower() == "up":
+            bad = bool(up) and not among(cell, up) and among(cell, down)  # the way down given as the way up
+        else:
+            known = [d for d in down if cell[0] is None or d[0] is None or d[0] == cell[0]]  # this floor's, as far as given
+            bad = (bool(known) and not among(cell, known)) or (among(cell, up) and not among(cell, down))
+        if bad and f"({a},{b})" not in wrong:
+            wrong.append(f"({a},{b})")
+    return wrong
 
 
 _TURNS = re.compile(r"(\d+)\s*\+?\s*turns?\b", re.IGNORECASE)

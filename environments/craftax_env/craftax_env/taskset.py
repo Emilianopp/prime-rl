@@ -79,7 +79,7 @@ from craftax_env.segments import (
     with_notes_protocol,
 )
 from craftax_env import brief, guide, guide_check, rulebook, turn_log, world
-from craftax_env.adherence import AdherenceTracker, parse_plan
+from craftax_env.adherence import FLOOR_ENTRY, AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan, fix_plan_places
 from craftax_env.memory_check import check_memory
@@ -1153,7 +1153,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             reached = set(furthest.get("achievements") or [])
             sample_places, seen_places = set(brief._PLACE.findall(WRITE_EXAMPLE_BRIEF)), set(brief._PLACE.findall(seen))
             played = max(int(i.get("turns") or 0) for i in infos) or cfg.segment_turns or 10 ** 6
-            game_text = "\n".join([shared["places"], current, *(str(i["trajectory"].get(k) or "") for i in infos
+            game_text = "\n".join([shared["places"], *(str(i["trajectory"].get(k) or "") for i in infos
                                                                 for k in ("depth", "depth_end", "table", "around_end", "way_down"))])
             ask_b: list[tuple[int, str]] = []
             for b, w in enumerate(writes):
@@ -2066,7 +2066,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         f"brief:{node.get('id')}").random() < cfg.judge_write_share)  # the siblings of a saved game agree
                     request = write_request(
                         "\n".join(rulebook.rule_row(r) for r in rules_start if r.get("floor") in (None, game.floor)) if ask_rule else None,
-                        brief_start if ask_brief else None, rulebook.CONDITION_HELP, cfg.world_brief_words)
+                        brief_start if ask_brief else None, rulebook.CONDITION_HELP, cfg.world_brief_words,
+                        next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None))
                     limit = cfg.player.max_total_tokens
                     room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
                     if room is None or room >= 256:

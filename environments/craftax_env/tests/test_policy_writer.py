@@ -39,10 +39,18 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     lazy = "MILESTONE: enter_dungeon: the ladder is not yet seen.\nBLOCKERS: spent too many turns exploring.\nBRING: food"
     assert bf.of_this_world(lazy) and not bf.names_place(lazy) and bf.names_place(said)
     assert bf.turns_claimed("stuck for 88 turns, then 100+ turns lost; turn 1041") == 100 and bf.turns_claimed(said) == 0
-    game = "- F1 (Dungeon): ladder down F1 (38,5) <- needed; ladder up F1 (28,25)\nF2; down-ladder closed, 0/8 kills on this floor, at F2 (21,18) (not seen)"
+    game = ("- ladder up: F2 (35,22) 12 tiles east\n- F1 (Dungeon): ladder down F1 (38,5) <- needed; ladder up F1 (28,25); fountain F1 (29,22)\n"
+            "F2 (Gnomish Mines); down-ladder closed, 0/8 kills on this floor, at F2 (21,18) (not seen by the agent yet)\n"
+            "- needed but never seen on this floor: ladder down (search unexplored ground)")
     assert bf.ladders_wrong("MILESTONE: enter_sewers: 8 kills on F2 open its ladder; it is at F2 (21,18). The F1 ladder is at F1 (38,5).", game) == []
-    assert bf.ladders_wrong("MILESTONE: enter_gnomish_mines: 8 kills open the ladder at F1 (27,20) or nearby, by the F0 pattern.", game) == ["(27,20)"]
+    assert bf.ladders_wrong("MILESTONE: enter_gnomish_mines: 8 kills open the ladder down (F1 (27,20) or nearby, by the F0 pattern).", game) == ["(27,20)"]
+    assert bf.ladders_wrong("8 kills on F1 open its ladder; it is at F1 (28,25)", game) == ["(28,25)"]  # the ladder up, given as the way down
+    assert bf.ladders_wrong("then find and descend F1 (28,25) to F2; the ladder up is at F1 (28,25)", game) == ["(28,25)"]
+    assert bf.ladders_wrong("the F0 ladder is at F0 (9,9)", game) == []  # the game's text gives no F0 down-ladder: not checked
     assert bf.ladders_wrong("to open its ladder, kill the orc at F1 (21,5); ladder at F1 (unknown, near 46,18)", game) == []  # no ladder claim
+    for other in ("8 kills on F1 open its ladder; (32,15) is an enemy near (32,11)", "to open the ladder; F1 (30,15) will be the tree location",
+                  "8 kills open the ladder; (35,43) is the starting point"):
+        assert bf.ladders_wrong(other, game) == [], other  # a place after the word "ladder" is not a ladder claim
     assert bf.ladders_wrong("the ladder is at F1 (27,20)", "no place known") == []  # nothing to check against
     assert bf.check_brief("MILESTONE: enter_dungeon: at F0 (3,4).\nBRING: food above 6, 2 torches", "F0 (3,4)", reach=5)[0]
     assert "(46,18)" in bf.check_brief("MILESTONE: enter_dungeon: the ladder is near 46,18.", "I stood at F0 (3,4)", reach=5)[1]
@@ -54,6 +62,9 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
                        ("on F0 and near enemy within 1 and sword>=1", "on F0 and enemy within 1 and sword>=1"), ("food<=2 and near plant and no enemy", "food<=2 and near plant and no near enemy")):
         assert rb.parse(said) == rb.parse(read), said  # the policy's own ways to say a floor and an enemy
     assert rb.parse("kills<8 and ladder not open on any floor") == rb.parse("kills<8 and no ladder open")
+    assert rb.parse("near table and furnace and iron>=1") == rb.parse("near table and near furnace and iron>=1")
+    assert rb.parse("iron pickaxe +1", deltas=True) == rb.parse("pickaxe up 1", deltas=True) and rb.parse("pickaxe +1") is None
+    assert "(here: enter_dungeon)" in segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_dungeon")
     assert rb.parse("food<=2 or drink<=2") is None and rb.parse("no enemy within 2") == rb.parse("not enemy within 2")
     w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731
     assert w(None)["score"] == -1 and w("") == {"state": "none", "score": 0}

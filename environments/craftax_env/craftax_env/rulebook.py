@@ -148,11 +148,16 @@ def parse(text: str, deltas: bool = False) -> list[tuple] | None:
     text = re.sub(r"\b(no|not) enemy(?! within)\b", r"\1 near enemy", text)
     text = re.sub(r"\bladder (?:is )?not (open|seen)\b", r"no ladder \1", text)
     text = re.sub(r"\s+on any floor\b", "", text)
+    text = re.sub(r"\b(?:wood|stone|iron|diamond) (pickaxe|sword)\b", r"\1", text)  # "iron pickaxe +1": the count is `pickaxe`
+    if deltas:
+        text = re.sub(r"\b([a-z_]+)\s*\+\s*(\d+)\b", r"\1 up \2", text)  # "pickaxe +1"
     parts = [p.strip() for p in re.split(r"\s+and\s+|\s*[,;&]\s*", text) if p.strip()]
     out: list[tuple] = []
     for p in parts:
         negated = re.match(r"^(?:no|not)\s+(.+)$", p)
         atom = _atom(re.sub(r"\s+", " ", negated.group(1) if negated else p), deltas)
+        if atom is None and not negated and out and out[-1][0] == "near":  # "near table and furnace"
+            atom = _atom("near " + p, deltas)
         if atom is None:
             _UNREAD.append(p)
             return None
