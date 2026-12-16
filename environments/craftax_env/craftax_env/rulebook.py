@@ -441,7 +441,30 @@ def same_rule(a: dict[str, Any], b: dict[str, Any]) -> bool:
         return True
     done_a, done_b = _results(parse(a["done"], deltas=True) or []), _results(parse(b["done"], deltas=True) or [])
     when_a, when_b = _kinds(parse(a["when"]) or []), _kinds(parse(b["when"]) or [])
-    return done_a == done_b and (when_a <= when_b or when_b <= when_a)
+    if done_a != done_b:
+        return False
+    # the same action for the same result from a trigger that shares a part: `energy<=2 and near water and no near
+    # enemy | SLEEP | energy up 2` and `energy<=2 and no near enemy and near stone | SLEEP ... | energy up 2` were
+    # both paid in one smoke (Haiku judge, 2026-12-16). With DO the thing it is done to must be the same too.
+    if when_a <= when_b or when_b <= when_a:
+        return True
+    acts = _actions(a["do"]) - {"MOVE"}  # walking there first is no other rule
+    near = lambda kinds: {k for k in kinds if k.startswith("('near'")}  # what a DO is done to: water and a fountain are two rules
+    return bool(when_a & when_b) and acts == _actions(b["do"]) - {"MOVE"} and ("DO" not in acts or near(when_a) == near(when_b))
+
+
+def _actions(do: str) -> frozenset:
+    """The game actions a rule's `do` names (the four moves as one)."""
+    from craftax_env import glyph
+    found = {a for a in glyph.ACTION_NAMES if re.search(rf"\b{re.escape(a)}\b", do or "")}
+    if re.search(r"\bMOVE\b", do or "") or any(a.startswith("MOVE_") for a in found):
+        found = {a for a in found if not a.startswith("MOVE_")} | {"MOVE"}
+    return frozenset(found)
+
+
+HELD_FOR = {"SHOOT_ARROW": ("bow", "arrows"), "PLACE_TORCH": ("torches",), "PLACE_STONE": ("stone",), "READ_BOOK": ("books",),
+            "DRINK_POTION": ("potions",)}
+"""What an action spends or uses: a rule that names it must say in `when` that it is held (`bow>=1 and arrows>=1`)."""
 
 
 _WRITTEN = re.compile(r"^\s*(?:\d+[.)]\s*)?when\b[:\s]+(?P<when>.+?)\s*[|;,]?\s*(?:->\s*)?\bdo\b[:\s]+(?P<do>.+?)\s*[|;,]?\s*"
@@ -514,6 +537,15 @@ def tool_missing(rule: dict[str, Any]) -> str:
         need = MINED_WITH.get(a[1]) if a[0] == "delta" and a[2] == "up" else None
         if need and held < need and ("near", a[1]) in when:  # mined from the cell beside it (a chest asks no tool)
             return (f"{a[1]} is mined only with {PICKAXES[need]} pickaxe or better: 'when' must say pickaxe>={need}, "
+                    "or the rule fails whenever it is not held")
+    # the same for what an action spends: `kills<7 and near enemy | SHOOT_ARROW | kills up 1` and `drink<=2 and near
+    # water | DRINK_POTION_RED (or face water + DO) | drink up 9` were paid by both judge calls (Haiku, 2026-12-16)
+    has = {a[1] for a in when if a[0] == "count" and a[2] in (">=", ">", "=") and a[3] + (a[2] == ">") >= 1}
+    for act in sorted(_actions(rule.get("do") or "")):
+        need = next((v for k, v in HELD_FOR.items() if act.startswith(k)), ())
+        lacking = [n for n in need if n not in has]
+        if lacking:
+            return (f"{act} needs {' and '.join(need)}: 'when' must say {' and '.join(f'{n}>=1' for n in lacking)}, "
                     "or the rule fails whenever it is not held")
     return ""
 

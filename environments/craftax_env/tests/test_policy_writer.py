@@ -108,6 +108,21 @@ def test_a_repeat_in_other_numbers_words_or_floors_is_not_new():
     up = rb.check_rule(rb.read_written("when health<=3 and near ladder up | do Go to the ladder up and ASCEND | done floor down 1"))[0]
     down = rb.check_rule(rb.read_written("when health<=3 and near ladder up | do DESCEND instead | done floor up 1"))[0]
     assert not rb.same_rule(up, down)  # the other way is another rule
+    sleep_a = {"when": "energy<=2 and near water and no near enemy", "do": "SLEEP near water", "done": "energy up 2"}
+    sleep_b = {"when": "energy<=2 and no near enemy and near stone", "do": "SLEEP in a corner", "done": "energy up 2"}
+    assert rb.same_rule(sleep_a, sleep_b)  # the same action for the same result, the triggers share a part
+    assert not rb.same_rule(sleep_a, {**sleep_b, "when": "dark>=50 and on F2"})  # another occasion altogether
+    stone_a = {"when": "stone<=1 and near stone and pickaxe>=1 and no near enemy", "do": "DO on stone", "done": "stone up 1"}
+    assert rb.same_rule(stone_a, {"when": "on F0 and stone<6 and near stone and pickaxe>=1", "do": "MOVE to stone, then DO", "done": "stone up 1"})  # walking there first is no other rule
+    assert rb.same_rule(stone_a, {"when": "on F0 and stone<6 and near stone and pickaxe>=1", "do": "DO to mine it", "done": "stone up 2"})
+    assert not rb.same_rule({"when": "coal<2 and near coal and pickaxe>=1", "do": "DO on coal", "done": "coal up 1"},
+                            {"when": "iron<3 and near iron and pickaxe>=2", "do": "DO on iron", "done": "iron up 1"})
+    shoot = {"when": "kills<7 and near enemy", "do": "SHOOT_ARROW", "done": "kills up 1"}
+    assert "bow>=1 and arrows>=1" in rb.tool_missing(shoot) and rb.purpose(shoot)[0] is None
+    assert rb.tool_missing({**shoot, "when": "kills<7 and near enemy and bow>=1 and arrows>0"}) == ""
+    assert "potions>=1" in rb.tool_missing({"when": "drink<=2 and near water", "do": "DRINK_POTION_RED (or face water + DO)", "done": "drink up 9"})
+    assert rb.tool_missing({"when": "dark>=50 and torches>=1", "do": "PLACE_TORCH", "done": "dark down 20"}) == ""
+    assert rb._actions("MOVE_LEFT to the stone, then DO") == rb._actions("MOVE to stone and DO to mine it") == frozenset({"MOVE", "DO"})
     full = book(*[f"when wood<{n} and near tree | do DO | done wood up 1" for n in (1,)])
     limits = rb.Limits(trials=1)
     full["rules"][0]["status"] = "trial"

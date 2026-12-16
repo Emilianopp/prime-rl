@@ -81,7 +81,7 @@ def test_the_forms_the_judge_wrote_parse():
 def test_a_rule_is_worth_writing_only_with_a_purpose_and_room():
     """The write-time terms: what the consequence is for (the game's goals), and room in how the policy plays."""
     def rule(when, done, **kw):
-        got, why = rb.check_rule({**TORCH, "when": when, "done": done, **kw})
+        got, why = rb.check_rule({**TORCH, "when": when, "done": done, "do": TORCH["do"] if "torches>=1" in when else "DO what it takes", **kw})
         assert got is not None, why
         return got
     for when, done, want in (
