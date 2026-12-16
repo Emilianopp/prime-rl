@@ -122,6 +122,8 @@ def test_a_repeat_in_other_numbers_words_or_floors_is_not_new():
     assert rb.tool_missing({**shoot, "when": "kills<7 and near enemy and bow>=1 and arrows>0"}) == ""
     assert "potions>=1" in rb.tool_missing({"when": "drink<=2 and near water", "do": "DRINK_POTION_RED (or face water + DO)", "done": "drink up 9"})
     assert rb.tool_missing({"when": "dark>=50 and torches>=1", "do": "PLACE_TORCH", "done": "dark down 20"}) == ""
+    assert rb.parse("table placed", deltas=True) == rb.parse("near table") == rb.parse("placed a table", deltas=True)
+    assert rb.parse("furnace up 1", deltas=True) == [("near", "furnace")] and rb.parse("stone_pickaxe>=1 and iron near") == rb.parse("pickaxe>=2 and near iron")
     assert rb._actions("MOVE_LEFT to the stone, then DO") == rb._actions("MOVE to stone and DO to mine it") == frozenset({"MOVE", "DO"})
     full = book(*[f"when wood<{n} and near tree | do DO | done wood up 1" for n in (1,)])
     limits = rb.Limits(trials=1)

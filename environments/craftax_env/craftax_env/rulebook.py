@@ -148,6 +148,11 @@ def parse(text: str, deltas: bool = False) -> list[tuple] | None:
     text = re.sub(r"\b(no|not) enemy(?! within)\b", r"\1 near enemy", text)
     text = re.sub(r"\bladder (?:is )?not (open|seen)\b", r"no ladder \1", text)
     text = re.sub(r"\s+on any floor\b", "", text)
+    # more of its forms (trillium smoke 1575583, 2026-12-16): "table placed", "furnace up 1" (a station stands beside
+    # you: near table), "stone_pickaxe>=1", "iron near"
+    text = re.sub(r"\b(table|furnace) (?:placed|up 1|\+ ?1)(?![\w.])|\bplaced (?:an? )?(table|furnace)\b", lambda m: f"near {m.group(1) or m.group(2)}", text)
+    text = re.sub(r"\b(wood|stone|iron|diamond)_(pickaxe|sword)\b", r"\1 \2", text)
+    text = re.sub(r"(?:(?<=^)|(?<=and )|(?<=, ))(" + "|".join(sorted(FEATURES, key=len, reverse=True)) + r") near(?= and|,|$)", r"near \1", text)
     # "iron pickaxe +1": the count is `pickaxe`; "stone pickaxe" held: pickaxe>=2
     text = re.sub(r"\b(?:wood|stone|iron|diamond) (pickaxe|sword)(?=\s*(?:\+|up\b|down\b))", r"\1", text)
     text = re.sub(r"\b(wood|stone|iron|diamond) (pickaxe|sword)\b(?:\s*>=\s*1\b)?(?!\s*[<>=])",

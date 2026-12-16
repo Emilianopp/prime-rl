@@ -815,7 +815,9 @@ states, in any of its lines: a death, a kill or a loss that did not happen, a co
 kills where the record has 3/8), a ladder, station or resource at a place where the full view has none. A statement \
 that is only not found in the logs, or a number of turns that is off, makes "blockers" false but is NOT contradicted. \
 Nor is advice (BRING: food above 5 is no claim that food was above 5), nor a moving creature one or two cells from \
-where the brief puts it. Keep "contradicted" for what would send a later segment wrong.
+where the brief puts it, nor a brief that says it has NOT seen or does not know something that the full view or \
+another branch has (the ladder's place): it is less usable, not contradicted. Keep "contradicted" for what would \
+send a later segment wrong.
 - "usable": true only if it gives a later segment something to act on beyond the milestone's name: what to hold or \
 restore before going (as these logs show the branches that got furthest, or died, were equipped) or where to go, \
 with places that appear in these logs, and nothing that the game's full view contradicts. The place must be of \
