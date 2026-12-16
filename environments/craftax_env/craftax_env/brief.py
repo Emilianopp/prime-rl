@@ -253,10 +253,21 @@ def open_main_steps(achievements: set[str] | list[str]) -> list[str]:
     return [a for a in MAIN_STEPS if a not in have and a not in superseded]
 
 
+def deepest_floor(achievements: set[str] | list[str]) -> int:
+    """The deepest floor these achievements reach (0: the surface). Its down-ladder is the one way on: a ladder of a
+    floor above was used already, and reciting it is no news."""
+    from craftax_env.adherence import FLOOR_ENTRY
+
+    return max((i for i, a in enumerate(FLOOR_ENTRY) if a and a in achievements), default=0)
+
+
 def update_due(current: str, game: Any, explored: Any, names: list[str]) -> bool:
     """Whether this branch can legally write or replace the world's brief (`news`): no brief yet, this branch has
-    reached the brief's milestone, this branch saw a down-ladder the brief does not give, or the brief claims a
-    down-ladder at a cell this branch has explored and saw holds none."""
+    reached the brief's milestone, this branch saw the down-ladder of the deepest floor it has reached and the brief
+    does not give it, or the brief claims a down-ladder at a cell this branch has explored and saw holds none.
+    Only the deepest floor's ladder counts as seen news: with every explored floor counted, a lineage on F1 whose
+    brief gave the F1 ladder was asked for a brief in every segment, because the brief did not recite the F0 ladder
+    it had used long before (cal/due_probe.py, 2026-12-16)."""
     if not (current or "").strip():
         return True
     goal = goal_of(current, names)
@@ -267,12 +278,13 @@ def update_due(current: str, game: Any, explored: Any, names: list[str]) -> bool
 
     said_down = ladders_down_said(current)
     claims = _ladders_down_claims(current)
+    deepest = deepest_floor(game.achievements)
     for f in range(explored.shape[0]):
         if not explored[f].any():
             continue
         down_mask = world._feature_mask(game, f, "ladder down")
         seen_down = down_mask & explored[f]
-        if any((int(r), int(c)) not in said_down for r, c in np.argwhere(seen_down)):
+        if f == deepest and any((int(r), int(c)) not in said_down for r, c in np.argwhere(seen_down)):
             return True
         for cf, r, c in claims:
             if (cf == f or (cf is None and f == game.floor)) and 0 <= r < explored.shape[1] and 0 <= c < explored.shape[2]:
@@ -285,6 +297,9 @@ def news(new: str, current: str, reached: set[str], game_text: str, names: list[
     """With a brief in place, does `new` bring the news that lets it replace it? (1) the brief's milestone is reached,
     so a new one is due; (2) a way down at a place the brief does not give (wrong ones are refused before this);
     (3) the brief gives a ladder where the game has none and `new` does not. Anything else leaves the brief standing.
+    The way down of (2) is the ladder of the deepest floor `reached` holds (`deepest_floor`): the ladder of a floor
+    above was used already, and a brief whose only addition was that old ladder passed here (2026-12-16). A place
+    written without its floor counts when the game's text gives that floor's down-ladder there.
     Why code and not the judge: "a real blocker the brief does not name" was new to the judge, so the world's brief
     with one true bump added ("MOVE_DOWN at F1 (7,37) was blocked by wall") was paid in 14 of 24 groups, and the same
     bump INSTEAD of the brief's places and blockers in 5 of 24 (Haiku, 2026-12-16): a +1 for every segment's latest
@@ -292,11 +307,14 @@ def news(new: str, current: str, reached: set[str], game_text: str, names: list[
     goal = goal_of(current, names)
     if goal is None or goal in reached:
         return True, ""
-    if ladders_down_said(new) - ladders_down_said(current):
-        return True, ""
+    need, have = deepest_floor(reached), ladders_down_said(current)
+    known = {(int(f) if f else None, int(a), int(b)) for f, a, b in _LADDER_DOWN.findall(game_text or "")}
+    for f, r, c in _ladders_down_claims(new):
+        if (r, c) not in have and (f == need or (f is None and any((x, y) == (r, c) and g in (None, need) for g, x, y in known))):
+            return True, ""
     if ladders_wrong(current, game_text) and not ladders_wrong(new, game_text):
         return True, ""
-    return False, f"the world's brief stands: {goal} is not reached, and this gives no way down that it lacks"
+    return False, f"the world's brief stands: {goal} is not reached, and this gives no way down from F{need} that it lacks"
 
 
 _TURNS = re.compile(r"(\d+)\s*\+?\s*turns?\b", re.IGNORECASE)

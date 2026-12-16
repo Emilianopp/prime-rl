@@ -171,7 +171,7 @@ def test_a_brief_needs_an_open_milestone_and_new_words():
     # a brief in place is replaced only for key news: its milestone reached, a way down it lacks, a ladder it has wrong
     bump = a.replace("zombies at 3 HP.", "zombies at 3 HP. MOVE_DOWN at F1 (7,37) was blocked by wall.")
     game = "F1 (Dungeon); down-ladder closed, 4/8 kills on this floor, at F1 (5,6)"
-    assert brief.news(bump, a, {"enter_dungeon"}, game, names) == (False, "the world's brief stands: enter_gnomish_mines is not reached, and this gives no way down that it lacks")
+    assert brief.news(bump, a, {"enter_dungeon"}, game, names) == (False, "the world's brief stands: enter_gnomish_mines is not reached, and this gives no way down from F1 that it lacks")
     assert brief.news(bump, a, {"enter_dungeon", "enter_gnomish_mines"}, game, names) == (True, "")      # a new milestone is due
     lacks = a.replace(", ladder at F1 (5,6)", "")
     assert brief.news(a, lacks, {"enter_dungeon"}, game, names) == (True, "") and not brief.news(lacks, a, {"enter_dungeon"}, game, names)[0]
@@ -216,6 +216,15 @@ def test_f0_optional_guide_prep_passes_without_blocking_descent_or_farming():
     # wood pickaxe held: coal allowed, iron still needs stone pickaxe, furnace allowed with stone
     inv = game.state.inventory.replace(pickaxe=1, stone=1)
     game.state = game.state.replace(inventory=inv)
+    from craftax_env import world as _w
+    for feat in ("coal", "iron"):  # a supply run needs the material seen on the floor: unseen, it is a search
+        explored[0] &= ~_w._feature_mask(game, 0, feat)
+    unseen = step("1. collect_coal from the seam - done when Coal:2")
+    assert unseen.next == 0.0 and "no coal seen" in unseen.next_why
+    for feat in ("coal", "iron"):
+        cells = np.argwhere(_w._feature_mask(game, 0, feat))
+        assert len(cells), feat
+        explored[0, cells[0][0], cells[0][1]] = True
     coal = step("1. collect_coal from the seam - done when Coal:2")
     assert (coal.next, coal.next_kind) == (1.0, "supply")
     iron_early = step("1. collect_iron from the rock - done when Iron:1")
@@ -229,6 +238,20 @@ def test_f0_optional_guide_prep_passes_without_blocking_descent_or_farming():
     assert (step("1. collect_iron - done when Iron:2").next, step("1. collect_iron - done when Iron:2").next_kind) == (1.0, "supply")
     assert step("1. collect_wood - done when Wood:5").next == 0.0
     assert step("1. collect_stone - done when Stone:5").next == 0.0
+    # with no iron seen the run for it is no step, and the search for it toward unseen ground is
+    seen = explored.copy()
+    explored[0] &= ~_w._feature_mask(game, 0, "iron")
+    no_iron = step("1. collect_iron - done when Iron:2")
+    assert no_iron.next == 0.0 and "no iron seen on this floor" in no_iron.next_why
+    explored[0, :, explored.shape[2] // 2:] = False  # unseen ground to the east
+    look = step("1. search for iron toward unexplored ground to the east - done when iron is visible")
+    assert look.next == 1.0, look.next_why
+    explored[:] = seen
+    # supplies serve the first prep item not held (the iron pickaxe: 1 coal, 1 iron), not the armour's three
+    game.state = game.state.replace(inventory=game.state.inventory.replace(coal=1))
+    assert step("1. collect_coal - done when Coal:3").next == 0.0
+    assert step("1. collect_iron - done when Iron:1").next == 1.0
+    game.state = game.state.replace(inventory=game.state.inventory.replace(coal=0))
     # ladder search is not blocked by optional iron gear
     search = step("1. search for the down-ladder east - done when ladder seen")
     assert search.next == 1.0 and search.next_kind == "search"
@@ -287,6 +310,27 @@ def test_writer_sees_retired_and_all_floor_rules_and_gates_brief(tmp_path):
     # reaching the milestone makes an update due
     game.achievements.add("enter_dungeon")
     assert brief.update_due(with_ladder, game, explored, names)
+    # past F0, the F0 ladder the brief does not recite is no news: only the deepest floor's ladder is
+    assert brief.deepest_floor(game.achievements) == 1 and brief.deepest_floor(set()) == 0
+    f1 = np.argwhere(world._feature_mask(game, 1, "ladder down"))
+    r1, c1 = int(f1[0][0]), int(f1[0][1])
+    on_f1 = "MILESTONE: enter_gnomish_mines: 8 kills on F1 open its ladder.\nBLOCKERS: orcs in the dark.\nBRING: a stone sword."
+    explored[1, max(0, r1 - 1), c1] = True  # some of F1 seen, not its ladder
+    explored[1, r1, c1] = False
+    assert not brief.update_due(on_f1, game, explored, names)
+    explored[1, r1, c1] = True
+    assert brief.update_due(on_f1, game, explored, names)
+    with_f1 = on_f1.replace("its ladder.", f"its ladder; it is at F1 ({r1},{c1}).")
+    assert not brief.update_due(with_f1, game, explored, names)
+    # the leader's side of it: a brief whose only addition is the old F0 ladder does not replace the world's brief
+    reached = {"enter_dungeon"}
+    recite = with_f1.replace("BRING:", f"BRING: the ladder down is at F0 ({lr},{lc});")
+    ok, why = brief.news(recite, with_f1, reached, "", names)
+    assert not ok and "no way down from F1" in why
+    assert brief.news(with_f1, on_f1, reached, "", names)[0]
+    bare = on_f1.replace("its ladder.", f"its ladder; the ladder down is at ({r1},{c1}).")
+    assert not brief.news(bare, on_f1, reached, "", names)[0]  # no floor given, and the game's text gives none
+    assert brief.news(bare, on_f1, reached, f"depth: the ladder down of this floor is at F1 ({r1},{c1})", names)[0]
 
     # 4. end-to-end play_segment skips asking for BRIEF when standing brief has no news
     cfg = dict(segment_turns=2, code_facts=True, notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group",

@@ -194,7 +194,11 @@ F0_KIT = frozenset({"make_stone_pickaxe", "make_stone_sword"})
 enter_dungeon (23% and 15% of the base model's plans on the 95 saves, 2026-12-15) and only the descent was."""
 F0_PREP = ("make_iron_pickaxe", "make_iron_sword", "make_iron_armour", "make_torch")
 """Optional surface preparation the F0 guide recommends (coal/iron, furnace, iron tools/armour, torches): allowed as a
-next step on F0 without blocking descent once F0_KIT is held."""
+next step on F0 without blocking descent once F0_KIT is held. A craft whose inputs are in hand may be any of them; a
+supply run or a search serves the FIRST of them not held (in this order), and a supply run needs the material seen
+on the floor: with any of the four counted and nothing seen asked, the constant plans "collect coal", "collect iron"
+and "search for iron east" scored 1 on 69% / 64% / 69% of the trained policy's F0 saves (planrep, 2026-12-16; the
+best constant plan before was 28%)."""
 F0_PREP_MATS = frozenset({"coal", "iron"})
 """Materials optional F0_PREP may supply without re-opening constant wood/stone farming after F0_KIT is held."""
 MAX_TORCHES_PREP = 6
@@ -323,7 +327,7 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
         known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
         return (1.0, "search", "") if directed or known else (0.0, "", f"no {s.thing} seen: name a direction or place with unseen ground")
     if floor == 0:
-        opt_why = ""
+        opt_why, first = "", True
         for opt in F0_PREP:
             if (int(items.get("torches", 0)) >= MAX_TORCHES_PREP if opt == "make_torch" else _held(opt, game, caps, items)):
                 continue
@@ -337,18 +341,36 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
                 if not lacks and not short:
                     return 1.0, "make", ""
                 opt_why = opt_why or f"{a} cannot be done yet: lacks {', '.join(lacks + short)}"
+            if not first:  # supplies and searches: for the first prep item not held only (hold what it takes, then make it)
+                continue
+            first = False
             need_mats = o_mats & F0_PREP_MATS
+
+            def seen_cells(feature: str) -> np.ndarray:
+                return world._feature_mask(game, floor, feature) & explored[floor] if feature in world._FEATURES else np.zeros_like(explored[floor])
+
             if wanted & need_mats:
-                lacks = [c for c in world.REQUIRES.get(f"collect_{sorted(wanted & need_mats)[0]}", ()) if c not in caps]
-                if not lacks:
+                mat = sorted(wanted & need_mats)[0]
+                lacks = [c for c in world.REQUIRES.get(f"collect_{mat}", ()) if c not in caps]
+                feature = world._MATERIAL_FEATURE.get(mat, mat)
+                if lacks:
+                    opt_why = opt_why or f"lacks {', '.join(lacks)} to collect it"
+                elif not seen_cells(feature).any():
+                    opt_why = opt_why or f"no {feature} seen on this floor: search for it first, toward a direction or place with unseen ground"
+                else:
                     return 1.0, "supply", ""
-                opt_why = opt_why or f"lacks {', '.join(lacks)} to collect it"
             need_feats = {world._MATERIAL_FEATURE[m] for m in need_mats if m in world._MATERIAL_FEATURE}
             if s.thing and s.thing in need_feats:
-                known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
-                if directed or known:
-                    return 1.0, "search", ""
-                opt_why = opt_why or f"no {s.thing} seen: name a direction or place with unseen ground"
+                cells = seen_cells(s.thing)
+                if not cells.any():
+                    if directed:
+                        return 1.0, "search", ""
+                    opt_why = opt_why or f"no {s.thing} seen: name a direction or place with unseen ground"
+                elif s.place is not None and s.place[0] == floor and cells[max(0, s.place[1] - 3):s.place[1] + 4,
+                                                                           max(0, s.place[2] - 3):s.place[2] + 4].any():
+                    return 1.0, "search", ""  # the way to a deposit it has seen, by its place
+                else:
+                    opt_why = opt_why or f"{s.thing} is seen on this floor: go to it by its place and collect it"
         if opt_why:
             return 0.0, "", opt_why
     return 0.0, "", (f"{a} is not a step toward {goal} from here" if a else f"names nothing the game knows: {s.goal[:60]}")
