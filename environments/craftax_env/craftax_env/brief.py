@@ -227,6 +227,60 @@ def ladders_down_said(text: str) -> set[tuple[int, int]]:
     return cells | {(int(a), int(b)) for _, a, b in _DESCEND_SAID.findall(text or "")}
 
 
+def _ladders_down_claims(text: str) -> list[tuple[int | None, int, int]]:
+    """Floor-tagged down-ladder claims in `text`: [(floor_or_None, row, col), ...]."""
+    out = [(int(m[2]) if m[2] else None, int(m[3]), int(m[4])) for m in _LADDER_SAID.findall(text or "")
+           if (m[0] or m[1]).lower() != "up"]
+    out.extend((int(f) if f else None, int(a), int(b)) for f, a, b in _DESCEND_SAID.findall(text or ""))
+    return out
+
+
+_TOOL_CHAINS = (
+    ("make_wood_pickaxe", "make_stone_pickaxe", "make_iron_pickaxe", "make_diamond_pickaxe"),
+    ("make_wood_sword", "make_stone_sword", "make_iron_sword", "make_diamond_sword"),
+)
+
+
+def open_main_steps(achievements: set[str] | list[str]) -> list[str]:
+    """Main tool/station milestones not yet unlocked by this lineage, skipping weaker tiers superseded by a stronger
+    unlocked tier (so the brief prompt never baits an already-unlocked or obsolete tool)."""
+    have = set(achievements)
+    superseded: set[str] = set()
+    for chain in _TOOL_CHAINS:
+        top = max((i for i, a in enumerate(chain) if a in have), default=-1)
+        if top >= 0:
+            superseded.update(chain[:top + 1])
+    return [a for a in MAIN_STEPS if a not in have and a not in superseded]
+
+
+def update_due(current: str, game: Any, explored: Any, names: list[str]) -> bool:
+    """Whether this branch can legally write or replace the world's brief (`news`): no brief yet, this branch has
+    reached the brief's milestone, this branch saw a down-ladder the brief does not give, or the brief claims a
+    down-ladder at a cell this branch has explored and saw holds none."""
+    if not (current or "").strip():
+        return True
+    goal = goal_of(current, names)
+    if goal is None or goal in game.achievements:
+        return True
+    import numpy as np
+    from craftax_env import world
+
+    said_down = ladders_down_said(current)
+    claims = _ladders_down_claims(current)
+    for f in range(explored.shape[0]):
+        if not explored[f].any():
+            continue
+        down_mask = world._feature_mask(game, f, "ladder down")
+        seen_down = down_mask & explored[f]
+        if any((int(r), int(c)) not in said_down for r, c in np.argwhere(seen_down)):
+            return True
+        for cf, r, c in claims:
+            if (cf == f or (cf is None and f == game.floor)) and 0 <= r < explored.shape[1] and 0 <= c < explored.shape[2]:
+                if explored[f, r, c] and not down_mask[r, c]:
+                    return True
+    return False
+
+
 def news(new: str, current: str, reached: set[str], game_text: str, names: list[str]) -> tuple[bool, str]:
     """With a brief in place, does `new` bring the news that lets it replace it? (1) the brief's milestone is reached,
     so a new one is due; (2) a way down at a place the brief does not give (wrong ones are refused before this);

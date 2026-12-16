@@ -192,6 +192,13 @@ _COMPASS = {"north": (-1, 0), "south": (1, 0), "east": (0, 1), "west": (0, -1)}
 F0_KIT = frozenset({"make_stone_pickaxe", "make_stone_sword"})
 """On the surface these come before the ladder: without them "collect wood" and "make a pickaxe" were no step toward
 enter_dungeon (23% and 15% of the base model's plans on the 95 saves, 2026-12-15) and only the descent was."""
+F0_PREP = ("make_iron_pickaxe", "make_iron_sword", "make_iron_armour", "make_torch")
+"""Optional surface preparation the F0 guide recommends (coal/iron, furnace, iron tools/armour, torches): allowed as a
+next step on F0 without blocking descent once F0_KIT is held."""
+F0_PREP_MATS = frozenset({"coal", "iron"})
+"""Materials optional F0_PREP may supply without re-opening constant wood/stone farming after F0_KIT is held."""
+MAX_TORCHES_PREP = 6
+MAX_ARMOUR_PREP = 4
 SEARCH_REACH = 16
 """A search direction must have ground the agent has not seen within this many tiles that way."""
 _CLAUSE = re.compile(r",|;|\band\b|\bthen\b|\bbefore\b|\bafter\b|->|\+", re.IGNORECASE)
@@ -315,6 +322,35 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
     if s.thing and s.thing in feats:
         known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
         return (1.0, "search", "") if directed or known else (0.0, "", f"no {s.thing} seen: name a direction or place with unseen ground")
+    if floor == 0:
+        opt_why = ""
+        for opt in F0_PREP:
+            if (int(items.get("torches", 0)) >= MAX_TORCHES_PREP if opt == "make_torch" else _held(opt, game, caps, items)):
+                continue
+            o_chain, o_mats, _ = world.requirements(game, explored, [opt])
+            if a in o_chain and not a.startswith("collect_"):
+                if _held(a, game, caps, items):
+                    opt_why = opt_why or f"{a} is already held"
+                    continue
+                lacks = [c for c in world.REQUIRES.get(a, ()) if c not in caps]
+                short = [k for k, n in world._cost(a).items() if items.get(k, 0) < n]
+                if not lacks and not short:
+                    return 1.0, "make", ""
+                opt_why = opt_why or f"{a} cannot be done yet: lacks {', '.join(lacks + short)}"
+            need_mats = o_mats & F0_PREP_MATS
+            if wanted & need_mats:
+                lacks = [c for c in world.REQUIRES.get(f"collect_{sorted(wanted & need_mats)[0]}", ()) if c not in caps]
+                if not lacks:
+                    return 1.0, "supply", ""
+                opt_why = opt_why or f"lacks {', '.join(lacks)} to collect it"
+            need_feats = {world._MATERIAL_FEATURE[m] for m in need_mats if m in world._MATERIAL_FEATURE}
+            if s.thing and s.thing in need_feats:
+                known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
+                if directed or known:
+                    return 1.0, "search", ""
+                opt_why = opt_why or f"no {s.thing} seen: name a direction or place with unseen ground"
+        if opt_why:
+            return 0.0, "", opt_why
     return 0.0, "", (f"{a} is not a step toward {goal} from here" if a else f"names nothing the game knows: {s.goal[:60]}")
 
 
@@ -322,6 +358,10 @@ def _held(a: str, game: Any, caps: set[str], items: dict[str, int]) -> bool:
     """The achievement's result is in hand now (an achievement unlocked before a death is not)."""
     if a in _TIER:
         return int(items.get(_TIER[a][0], 0)) >= _TIER[a][1]
+    if a == "make_iron_armour":
+        slots = game.snapshot().get("armour_slots")
+        count = sum(1 for x in slots if x > 0) if slots is not None else int(items.get("armour", 0))
+        return count >= MAX_ARMOUR_PREP
     if a in world.PROVIDES:
         return world.PROVIDES[a] in caps
     if a.startswith(("collect_", "make_torch", "make_arrow", "eat_", "place_stone", "place_torch")):

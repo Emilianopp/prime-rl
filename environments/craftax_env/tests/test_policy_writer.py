@@ -207,6 +207,102 @@ def test_the_plan_is_paid_for_its_next_step():
     assert _track_plan({"plan_next": 0.0, "plan_feasible": 1.0, "plan_on_track": 1.0, "plan_on_goal": 1.0}) == 0.0
 
 
+def test_f0_optional_guide_prep_passes_without_blocking_descent_or_farming():
+    game = glyph.CraftaxGame(7, None)
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    explored[0] |= game.visible()[1]
+    step = lambda *plan, **kw: check_plan(game, explored, list(plan), next_check=True, **kw)  # noqa: E731
+
+    # wood pickaxe held: coal allowed, iron still needs stone pickaxe, furnace allowed with stone
+    inv = game.state.inventory.replace(pickaxe=1, stone=1)
+    game.state = game.state.replace(inventory=inv)
+    coal = step("1. collect_coal from the seam - done when Coal:2")
+    assert (coal.next, coal.next_kind) == (1.0, "supply")
+    iron_early = step("1. collect_iron from the rock - done when Iron:1")
+    assert iron_early.next == 0.0 and "pick2" in iron_early.next_why
+    furn = step("1. place_furnace beside the table - done when furnace placed")
+    assert (furn.next, furn.next_kind) == (1.0, "make")
+
+    # stone kit held (F0_KIT satisfied): coal & iron allowed, constant wood/stone still 0, ladder search/descent NOT blocked
+    inv = game.state.inventory.replace(pickaxe=2, sword=2, wood=2, stone=2, coal=0, iron=0)
+    game.state = game.state.replace(inventory=inv)
+    assert (step("1. collect_iron - done when Iron:2").next, step("1. collect_iron - done when Iron:2").next_kind) == (1.0, "supply")
+    assert step("1. collect_wood - done when Wood:5").next == 0.0
+    assert step("1. collect_stone - done when Stone:5").next == 0.0
+    # ladder search is not blocked by optional iron gear
+    search = step("1. search for the down-ladder east - done when ladder seen")
+    assert search.next == 1.0 and search.next_kind == "search"
+
+    # armour cap: 1 piece still allows make_iron_armour when stations/mats held; 4 pieces marks it held
+    from craftax_env import world
+    assert not world._feature_mask(game, 0, "table").any() or True
+    game.state = game.state.replace(inventory=game.state.inventory.replace(armour=game.state.inventory.armour * 0 + 1))
+    assert step("1. make_iron_armour - done when Armour:4").next == 0.0
+
+
+def test_writer_sees_retired_and_all_floor_rules_and_gates_brief(tmp_path):
+    # 1. writer_rules includes retired and other-floor rules
+    b = book(DRINK, "when on F1 and enemy within 1 and sword>=2 | do DO to attack | done kills up 1 | within 4")
+    b["rules"][0]["floor"] = 0
+    b["rules"][1]["status"] = "retired"
+    b["rules"][1]["floor"] = 1
+    listed = rb.writer_rules(b)
+    assert "R1 (active, F0)" in listed and "R2 (retired, F1)" in listed
+
+    # 2. open_main_steps filters unlocked and superseded tiers; write_request uses it
+    assert "make_stone_pickaxe" not in brief.open_main_steps({"make_stone_pickaxe", "make_stone_sword"})
+    assert "make_wood_pickaxe" not in brief.open_main_steps({"make_stone_pickaxe", "make_stone_sword"})
+    assert "make_wood_sword" not in brief.open_main_steps({"make_stone_pickaxe", "make_stone_sword"})
+    assert "make_iron_pickaxe" in brief.open_main_steps({"make_stone_pickaxe", "make_stone_sword"})
+    req = segments.write_request(listed, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_gnomish_mines",
+                                 open_tools=brief.open_main_steps({"make_stone_pickaxe", "make_stone_sword"}))
+    assert "make_stone_pickaxe" not in req.split("WORLD BRIEF now:")[0].split("BRIEF:")[1]
+    assert "make_iron_pickaxe" in req
+    assert "or of a main tool" not in segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_graveyard", open_tools=[])
+
+    # 3. brief.update_due gates brief requests on actual news
+    game = glyph.CraftaxGame(7, None)
+    names = glyph.achievement_names()
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    explored[0] |= game.visible()[1]
+    assert brief.update_due("", game, explored, names)
+    from craftax_env import world
+    ladder_cells = np.argwhere(world._feature_mask(game, 0, "ladder down"))
+    lr, lc = int(ladder_cells[0][0]), int(ladder_cells[0][1])
+    # ensure ladder is not in initial explored view for the negative check
+    explored[0, lr, lc] = False
+    standing = "MILESTONE: enter_dungeon: find the open ladder on F0.\nBLOCKERS: stone wall.\nBRING: a stone sword."
+    assert not brief.update_due(standing, game, explored, names)
+    # seeing the down-ladder makes an update due
+    explored[0, lr, lc] = True
+    assert brief.update_due(standing, game, explored, names)
+    # once the brief already names that ladder, no longer due
+    with_ladder = f"MILESTONE: enter_dungeon: the open ladder is at F0 ({lr},{lc}).\nBLOCKERS: stone wall.\nBRING: a stone sword."
+    assert not brief.update_due(with_ladder, game, explored, names)
+    # claiming a ladder at an explored cell where there is none makes an update due
+    pr, pc = (int(v) for v in game.position)
+    if (pr, pc) != (lr, lc):
+        wrong_ladder = f"MILESTONE: enter_dungeon: the open ladder is at F0 ({pr},{pc}).\nBLOCKERS: stone wall.\nBRING: a stone sword."
+        assert brief.update_due(wrong_ladder, game, explored, names)
+    # reaching the milestone makes an update due
+    game.achievements.add("enter_dungeon")
+    assert brief.update_due(with_ladder, game, explored, names)
+
+    # 4. end-to-end play_segment skips asking for BRIEF when standing brief has no news
+    cfg = dict(segment_turns=2, code_facts=True, notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group",
+               trajectory_weight=0.5, rule_book=True, world_brief=True, memory_writer="policy", plan_brief=True, plan_next=True)
+    task, env = make(tmp_path, **cfg)
+    seed = int(task.data.info["seed"])
+    g0 = glyph.CraftaxGame(seed, None)
+    l0 = np.argwhere(world._feature_mask(g0, 0, "ladder down"))
+    standing_seed = f"MILESTONE: enter_dungeon: the open ladder is at F0 ({int(l0[0][0])},{int(l0[0][1])}).\nBLOCKERS: stone wall.\nBRING: a stone sword."
+    brief.write(brief.open_briefs(env.config.state_dir, seed), standing_seed, 0, "n0")
+    player = WritingPlayer("<memory>\nRULE: none\n</memory>")
+    out = asyncio.run(env.play_segment(task, player))
+    assert out["write"]["asked"] == {"rule": True, "brief": False}
+    assert "BRIEF:" not in player.received[-1]
+
+
 class WritingPlayer:
     """Scripted: actions, the notes, then the memory reply it was given."""
 

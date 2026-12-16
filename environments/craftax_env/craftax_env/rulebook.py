@@ -322,6 +322,18 @@ def rule_row(rule: dict[str, Any]) -> str:
             f"{rate('hidden_done', 'hidden')} not shown; fired {s.get('fired', 0)} times in {s.get('turns', 0)} turns")
 
 
+def writer_rules(book: dict[str, Any]) -> str:
+    """Every rule in the book that `known_as(..., loose=True)` deduplicates against — live and retired, all floors —
+    so the policy writer sees everything it must not repeat."""
+    rules = book.get("rules") or []
+    lines = [rule_row(r) for r in rules if r.get("status") in LIVE]
+    for r in rules:
+        if r.get("status") not in LIVE:
+            floor = "any floor" if r.get("floor") is None else f"F{r['floor']}"
+            lines.append(f"{r['id']} ({r.get('status', 'retired')}, {floor}) when: {r['when']} | do: {r['do']} | done: {r['done']}")
+    return "\n".join(lines)
+
+
 SYSTEM_NOTE = """\
 RULES
 Some turn messages carry a line that starts with [Rule ...]. A reviewer wrote it from how many earlier games went, \

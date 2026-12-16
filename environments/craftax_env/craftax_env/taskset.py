@@ -2065,61 +2065,63 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 elif cfg.memory_writer == "policy" and (rule_tracker is not None or brief_start is not None):
                     # one more reply: the rule and the brief this segment leaves to other games
                     ask_rule = rule_tracker is not None
-                    ask_brief = brief_start is not None and (not brief_start["text"] or random.Random(
-                        f"brief:{node.get('id')}").random() < cfg.judge_write_share)  # the siblings of a saved game agree
-                    request = write_request(
-                        "\n".join(rulebook.rule_row(r) for r in rules_start if r.get("floor") in (None, game.floor)) if ask_rule else None,
-                        brief_start if ask_brief else None, rulebook.CONDITION_HELP, cfg.world_brief_words,
-                        next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None))
-                    limit = cfg.player.max_total_tokens
-                    room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
-                    if room is None or room >= 256:
-                        sampled_before_write = last_sampled()
-                        async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
-                            reply = await interaction.turn(request)
-                        if reply.terminated:
-                            end = "terminated_at_summary"
-                        else:
-                            content, thinking, _ = reply_parts(reply, interaction.trace)
-                            if logging_turns:
-                                notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
-                            def written(content: str | None, thinking: str | None) -> dict[str, Any]:
-                                got = read_write(content, thinking)
-                                out = {"asked": {"rule": ask_rule, "brief": ask_brief}, "raw": (content or "")[:2000],
-                                       "from": sampled_before_write}
-                                if ask_rule:
-                                    out["rule"] = rulebook.written_rule(got["rule"], book_start, WRITE_EXAMPLE_RULE)
-                                if ask_brief:
-                                    out["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
-                                                    else {"state": "keep", "score": 0} if not got["brief"]
-                                                    else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
-                                    if out["brief"]["state"] == "candidate":  # its form, here: the retry can mend it
-                                        _, why = brief.check_brief(got["brief"], got["brief"], 10 ** 6, names=glyph.achievement_names())
-                                        if why:
-                                            out["brief"] = {"state": "unreadable", "score": -1, "why": why, "text": got["brief"][:1200]}
-                                return out
+                    ask_brief = brief_start is not None and brief.update_due(
+                        brief_start["text"], game, explored, glyph.achievement_names())
+                    if ask_rule or ask_brief:
+                        request = write_request(
+                            rulebook.writer_rules(book_start) if ask_rule else None,
+                            brief_start if ask_brief else None, rulebook.CONDITION_HELP, cfg.world_brief_words,
+                            next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None),
+                            open_tools=brief.open_main_steps(game.achievements))
+                        limit = cfg.player.max_total_tokens
+                        room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
+                        if room is None or room >= 256:
+                            sampled_before_write = last_sampled()
+                            async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                                reply = await interaction.turn(request)
+                            if reply.terminated:
+                                end = "terminated_at_summary"
+                            else:
+                                content, thinking, _ = reply_parts(reply, interaction.trace)
+                                if logging_turns:
+                                    notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
+                                def written(content: str | None, thinking: str | None) -> dict[str, Any]:
+                                    got = read_write(content, thinking)
+                                    out = {"asked": {"rule": ask_rule, "brief": ask_brief}, "raw": (content or "")[:2000],
+                                           "from": sampled_before_write}
+                                    if ask_rule:
+                                        out["rule"] = rulebook.written_rule(got["rule"], book_start, WRITE_EXAMPLE_RULE)
+                                    if ask_brief:
+                                        out["brief"] = ({"state": "unreadable", "score": -1, "why": "no BRIEF part"} if got["brief"] is None
+                                                        else {"state": "keep", "score": 0} if not got["brief"]
+                                                        else {"state": "candidate", "score": 0, "text": got["brief"][:1200]})
+                                        if out["brief"]["state"] == "candidate":  # its form, here: the retry can mend it
+                                            _, why = brief.check_brief(got["brief"], got["brief"], 10 ** 6, names=glyph.achievement_names())
+                                            if why:
+                                                out["brief"] = {"state": "unreadable", "score": -1, "why": why, "text": got["brief"][:1200]}
+                                    return out
 
-                            write_info = written(content, thinking)
-                            unread = [(k.upper(), write_info[k].get("why", "")) for k in ("rule", "brief")
-                                      if (write_info.get(k) or {}).get("state") == "unreadable"]
-                            limit = cfg.player.max_total_tokens
-                            room = None if limit is None else limit - interaction.trace.num_total_tokens - 512
-                            if cfg.write_retry and unread and (room is None or room >= 256):
-                                again = WRITE_RETRY.format(part=unread[0][0], why=unread[0][1])
-                                async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
-                                    reply = await interaction.turn(again)
-                                if reply.terminated:
-                                    end = "terminated_at_summary"
-                                else:
-                                    content, thinking, _ = reply_parts(reply, interaction.trace)
-                                    if logging_turns:
-                                        notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
-                                    again_info = written(content, thinking)
-                                    for k in ("rule", "brief"):  # a part the first reply had right is kept (the retry often drops it)
-                                        if (again_info.get(k) or {}).get("state") == "unreadable" and k in write_info \
-                                                and write_info[k].get("state") != "unreadable":
-                                            again_info[k] = write_info[k]
-                                    write_info = {**again_info, "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
+                                write_info = written(content, thinking)
+                                unread = [(k.upper(), write_info[k].get("why", "")) for k in ("rule", "brief")
+                                          if (write_info.get(k) or {}).get("state") == "unreadable"]
+                                limit = cfg.player.max_total_tokens
+                                room = None if limit is None else limit - interaction.trace.num_total_tokens - 512
+                                if cfg.write_retry and unread and (room is None or room >= 256):
+                                    again = WRITE_RETRY.format(part=unread[0][0], why=unread[0][1])
+                                    async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                                        reply = await interaction.turn(again)
+                                    if reply.terminated:
+                                        end = "terminated_at_summary"
+                                    else:
+                                        content, thinking, _ = reply_parts(reply, interaction.trace)
+                                        if logging_turns:
+                                            notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
+                                        again_info = written(content, thinking)
+                                        for k in ("rule", "brief"):  # a part the first reply had right is kept (the retry often drops it)
+                                            if (again_info.get(k) or {}).get("state") == "unreadable" and k in write_info \
+                                                    and write_info[k].get("state") != "unreadable":
+                                                again_info[k] = write_info[k]
+                                        write_info = {**again_info, "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
         trace = interaction.trace
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle

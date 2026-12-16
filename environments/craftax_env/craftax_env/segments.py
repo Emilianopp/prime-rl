@@ -212,13 +212,13 @@ material you had none of, new ground seen or lit in the dark.
 
 {language}
 
-RULE BOOK now (the rules that can fire on this floor):
+RULE BOOK now (live and retired rules across all floors — do not repeat any of these):
 {rules}
 """
 WRITE_BRIEF = """\
 BRIEF: this world's brief, read by every later segment on THIS map, or "keep". {ask} Three lines, at most {words} words:
-MILESTONE: begins with the game's name of the next floor this world has NOT reached{next}, or of a tool it must \
-make before going there (make_stone_pickaxe, make_stone_sword), then what it takes and where, if you know.
+MILESTONE: begins with the game's name of the next floor this world has NOT reached{next}{tools}, then what it takes \
+and where, if you know.
 BLOCKERS: what stopped or killed you on the way to it in this segment, as facts of what happened. No number of turns \
 or moves that you cannot read in the event log; a guess written as a fact counts against you.
 BRING: what to hold or restore before going for it (tools, torches, vitals).
@@ -261,18 +261,26 @@ _NONE = re.compile(r"^\W*(?:none|no rule|keep|n/?a|nothing)\W*$", re.IGNORECASE)
 
 
 def write_request(rules: str | None, brief: dict[str, Any] | None, language: str, words: int = 120,
-                  next_floor: str | None = None) -> str:
-    """The memory request. `rules`: the book's rows of this floor (None: no rule is asked); `brief`: the world's
-    brief as the segment read it, {"text": ...} (None: no brief is asked this time); `next_floor`: the floor entry
-    this lineage has not reached (the base model copied the example's `enter_gnomish_mines` on F0 in a third of
-    its first briefs, 2026-12-15)."""
+                  next_floor: str | None = None, open_tools: list[str] | tuple[str, ...] | None = None) -> str:
+    """The memory request. `rules`: the book's rows (live and retired across all floors; None: no rule is asked);
+    `brief`: the world's brief as the segment read it, {"text": ...} (None: no brief is asked this time);
+    `next_floor`: the floor entry this lineage has not reached (the base model copied the example's
+    `enter_gnomish_mines` on F0 in a third of its first briefs, 2026-12-15); `open_tools`: main tools this lineage
+    has not unlocked yet (None keeps the legacy example list; empty omits tool milestones)."""
     parts, example = [], []
     if rules is not None:
         parts.append(WRITE_RULE.format(language=language, rules=rules or "(none yet)"))
         example.append(f"RULE: {WRITE_EXAMPLE_RULE}")
     if brief is not None:
+        if open_tools is None:
+            tools = ", or of a tool it must make before going there (make_stone_pickaxe, make_stone_sword)"
+        elif open_tools:
+            tools = f", or of a main tool it has NOT unlocked yet ({', '.join(open_tools[:4])})"
+        else:
+            tools = ""
         parts.append(WRITE_BRIEF.format(ask=BRIEF_ASK_NEXT if brief["text"] else BRIEF_ASK_FIRST, words=words,
-                                        brief=brief["text"] or "(none yet)", next=f" (here: {next_floor})" if next_floor else ""))
+                                        brief=brief["text"] or "(none yet)", next=f" (here: {next_floor})" if next_floor else "",
+                                        tools=tools))
         example.append(WRITE_EXAMPLE_BRIEF_F0 if next_floor == "enter_dungeon" else WRITE_EXAMPLE_BRIEF)
     return WRITE_PROMPT.format(parts="\n".join(parts), example="\n".join(example))
 
