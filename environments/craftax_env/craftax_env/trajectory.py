@@ -826,7 +826,10 @@ Nor is advice that would fit any world (find the ladder, bring a sword and food)
 these logs behind it.
 - "new": true only if it tells a later segment something true that the world's brief now does not: a milestone that \
 replaces one this world has reached, a real blocker that brief does not name, a place it lacks or has wrong. The \
-world's brief in other words, or with its lines reordered, is NOT new, however well it is written. With no brief \
+world's brief in other words, or with its lines reordered, is NOT new, however well it is written. A proposal \
+replaces the world's brief whole, so it must carry what still holds of it: one that leaves out the ladder's place, \
+a station's or resource's place or a standing blocker (a wall, water, lava, a closed ladder) that the brief now has \
+and the full view still shows is NOT new, whatever it adds, since the later segments would lose it. With no brief \
 yet, every proposal is new.
 Then "best": the id of the one proposed brief that should become this world's brief. It must pass all four. Judge \
 each brief against the world's brief now, not against the other proposals: when none passes all four, "best" is \

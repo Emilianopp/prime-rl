@@ -135,6 +135,8 @@ def test_a_brief_needs_an_open_milestone_and_new_words():
     floors = tuple(a for a in FLOOR_ENTRY if a)
     assert brief.milestone_open("enter_gnomish_mines", {"enter_dungeon"}, floors) == (True, "")
     assert brief.milestone_open("enter_dungeon", {"enter_dungeon"}, floors)[1] == "this world has reached enter_dungeon"
+    assert brief.milestone_open("enter_sewers", {"enter_dungeon"}, floors) == (False, "the next floor this world has not reached is enter_gnomish_mines, not enter_sewers")
+    assert brief.milestone_open("enter_sewers", {"enter_dungeon", "enter_gnomish_mines"}, floors) == (True, "")
     assert "not a floor entry or a main tool" in brief.milestone_open("collect_sapling", set(), floors)[1]
     assert brief.milestone_open("make_iron_pickaxe", {"enter_dungeon"}, floors)[0] and not brief.milestone_open(None, set(), floors)[0]
     a = "MILESTONE: enter_gnomish_mines: 8 kills on F1, ladder at F1 (5,6).\nBLOCKERS: zombies at 3 HP.\nBRING: a stone sword."
@@ -143,6 +145,17 @@ def test_a_brief_needs_an_open_milestone_and_new_words():
     assert not brief.says_more(reworded, a, names)  # the same places, numbers and things in other words
     assert brief.says_more(a.replace("a stone sword", "a stone sword and 2 torches"), a, names)
     assert brief.says_more(a.replace("(5,6)", "(30,12)"), a, names)
+    # a brief in place is replaced only for key news: its milestone reached, a way down it lacks, a ladder it has wrong
+    bump = a.replace("zombies at 3 HP.", "zombies at 3 HP. MOVE_DOWN at F1 (7,37) was blocked by wall.")
+    game = "F1 (Dungeon); down-ladder closed, 4/8 kills on this floor, at F1 (5,6)"
+    assert brief.news(bump, a, {"enter_dungeon"}, game, names) == (False, "the world's brief stands: enter_gnomish_mines is not reached, and this gives no way down that it lacks")
+    assert brief.news(bump, a, {"enter_dungeon", "enter_gnomish_mines"}, game, names) == (True, "")      # a new milestone is due
+    lacks = a.replace(", ladder at F1 (5,6)", "")
+    assert brief.news(a, lacks, {"enter_dungeon"}, game, names) == (True, "") and not brief.news(lacks, a, {"enter_dungeon"}, game, names)[0]
+    assert not brief.news(lacks.replace("BLOCKERS:", "BLOCKERS: the ladder up is at F1 (9,9);"), lacks, {"enter_dungeon"}, game, names)[0]  # a ladder UP is no news
+    wrong = a.replace("(5,6)", "(30,12)")
+    assert brief.ladders_wrong(wrong, game) and brief.news(lacks, wrong, {"enter_dungeon"}, game, names) == (True, "")  # the correction
+    assert brief.ladders_down_said("descend at F0 (2,3); its ladder; it is at F1 (5,6); ladder up at F1 (9,9)") == {(2, 3), (5, 6)}
     assert not brief.says_enough("MILESTONE: enter_gnomish_mines.\nBLOCKERS: none.\nBRING: nothing.", "enter_gnomish_mines", names)
     assert brief.says_enough(a, "enter_gnomish_mines", names)
     generic = "MILESTONE: enter_gnomish_mines: find the ladder down.\nBLOCKERS: none.\nBRING: a sword and food."
@@ -315,7 +328,7 @@ def test_a_segment_ends_with_the_memory_reply_and_the_group_call_scores_it(tmp_p
     current = brief.open_briefs(env.config.state_dir, 42).read()
     d, e, f = asyncio.run(judge(group("b", again, current["version"], current["text"])))
     wd, we, wf = (t.info["craftax"]["written"] for t in (d, e, f))
-    assert "the book has it as R1" in wd["rule"]["why"] and wd["brief"]["why"] == "the brief it read, in other words"
+    assert "the book has it as R1" in wd["rule"]["why"] and wd["brief"]["why"].startswith("the world's brief stands: enter_dungeon is not reached")
     assert "its trigger came up 0 times" in we["rule"]["why"] and "not a floor entry" in we["brief"]["why"]  # no room; a side milestone
     assert wf["rule"]["score"] == -1 and wf["brief"]["score"] == -1 and "names a place" in wf["brief"]["why"]
     assert len(checks) == n  # nothing was left for the judge

@@ -1181,6 +1181,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             res.update(state="refused", why="names no place of this world")
                         elif brief.turns_claimed(text) > played:
                             res.update(state="refused", why=f"says {brief.turns_claimed(text)} turns: the segment had {played}")
+                        elif current and not brief.news(text, current, reached, game_text, names)[0]:
+                            res.update(state="refused", why=brief.news(text, current, reached, game_text, names)[1])
                         elif current and (brief.same_brief(text, current) or not brief.says_more(text, current, names)):
                             res.update(state="refused", why="the brief it read, in other words")
                         else:

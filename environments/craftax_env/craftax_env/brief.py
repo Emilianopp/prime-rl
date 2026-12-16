@@ -116,6 +116,10 @@ def milestone_open(goal: str | None, furthest: set[str], floor_entries: tuple[st
         return False, f"{goal} is not a floor entry or a main tool"
     if goal in furthest:
         return False, f"this world has reached {goal}"
+    if goal in floor_entries:  # the judge passed enter_sewers as "the right next step" for a world whose deepest floor was F1
+        nxt = next((a for a in floor_entries if a not in furthest), None)
+        if nxt and goal != nxt:
+            return False, f"the next floor this world has not reached is {nxt}, not {goal}"
     return True, ""
 
 
@@ -215,6 +219,30 @@ def ladders_wrong(text: str, game_text: str) -> list[str]:
         if bad and f"({a},{b})" not in wrong:
             wrong.append(f"({a},{b})")
     return wrong
+
+
+def ladders_down_said(text: str) -> set[tuple[int, int]]:
+    """The (row, col) cells the text gives a way down at: every ladder claim that does not say "up"."""
+    cells = {(int(m[3]), int(m[4])) for m in _LADDER_SAID.findall(text or "") if (m[0] or m[1]).lower() != "up"}
+    return cells | {(int(a), int(b)) for _, a, b in _DESCEND_SAID.findall(text or "")}
+
+
+def news(new: str, current: str, reached: set[str], game_text: str, names: list[str]) -> tuple[bool, str]:
+    """With a brief in place, does `new` bring the news that lets it replace it? (1) the brief's milestone is reached,
+    so a new one is due; (2) a way down at a place the brief does not give (wrong ones are refused before this);
+    (3) the brief gives a ladder where the game has none and `new` does not. Anything else leaves the brief standing.
+    Why code and not the judge: "a real blocker the brief does not name" was new to the judge, so the world's brief
+    with one true bump added ("MOVE_DOWN at F1 (7,37) was blocked by wall") was paid in 14 of 24 groups, and the same
+    bump INSTEAD of the brief's places and blockers in 5 of 24 (Haiku, 2026-12-16): a +1 for every segment's latest
+    mishap, and a brief that forgets."""
+    goal = goal_of(current, names)
+    if goal is None or goal in reached:
+        return True, ""
+    if ladders_down_said(new) - ladders_down_said(current):
+        return True, ""
+    if ladders_wrong(current, game_text) and not ladders_wrong(new, game_text):
+        return True, ""
+    return False, f"the world's brief stands: {goal} is not reached, and this gives no way down that it lacks"
 
 
 _TURNS = re.compile(r"(\d+)\s*\+?\s*turns?\b", re.IGNORECASE)

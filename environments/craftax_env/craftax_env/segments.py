@@ -250,8 +250,9 @@ WRITE_EXAMPLE_BRIEF_F0 = ("BRIEF:\nMILESTONE: enter_dungeon: the open ladder dow
 """The example for a world still on the surface: with the F1 example the base model wrote `enter_dungeon: 8 kills on F1
 open its ladder; it is at F1 (29,27)` on F0 (live smoke 2026-12-15). Same two places as the other example."""
 BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
-BRIEF_ASK_NEXT = ("Rewrite it only when this segment showed something it lacks or gets wrong: its milestone was "
-                  "reached, a blocker it does not name, a place it has wrong.")
+BRIEF_ASK_NEXT = ("Rewrite it only when its milestone has been reached, or when this segment saw a ladder down "
+                  "whose place it lacks or has wrong; otherwise answer keep. Your brief replaces it whole: keep "
+                  "every place and blocker of it that still holds, and add yours.")
 WRITE_RETRY = """\
 MEMORY, still: the game could not read your {part}: {why}. Write the memory reply again inside <memory>...</memory>, in \
 the form asked above ("none" and "keep" are allowed). No <action> tag."""
