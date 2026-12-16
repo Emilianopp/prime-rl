@@ -148,7 +148,10 @@ def parse(text: str, deltas: bool = False) -> list[tuple] | None:
     text = re.sub(r"\b(no|not) enemy(?! within)\b", r"\1 near enemy", text)
     text = re.sub(r"\bladder (?:is )?not (open|seen)\b", r"no ladder \1", text)
     text = re.sub(r"\s+on any floor\b", "", text)
-    text = re.sub(r"\b(?:wood|stone|iron|diamond) (pickaxe|sword)\b", r"\1", text)  # "iron pickaxe +1": the count is `pickaxe`
+    # "iron pickaxe +1": the count is `pickaxe`; "stone pickaxe" held: pickaxe>=2
+    text = re.sub(r"\b(?:wood|stone|iron|diamond) (pickaxe|sword)(?=\s*(?:\+|up\b|down\b))", r"\1", text)
+    text = re.sub(r"\b(wood|stone|iron|diamond) (pickaxe|sword)\b(?:\s*>=\s*1\b)?(?!\s*[<>=])",
+                  lambda m: f"{m.group(2)}>={('wood', 'stone', 'iron', 'diamond').index(m.group(1)) + 1}", text)
     if deltas:
         text = re.sub(r"\b([a-z_]+)\s*\+\s*(\d+)\b", r"\1 up \2", text)  # "pickaxe +1"
     parts = [p.strip() for p in re.split(r"\s+and\s+|\s*[,;&]\s*", text) if p.strip()]

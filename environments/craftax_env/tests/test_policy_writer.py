@@ -64,6 +64,8 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     assert rb.parse("kills<8 and ladder not open on any floor") == rb.parse("kills<8 and no ladder open")
     assert rb.parse("near table and furnace and iron>=1") == rb.parse("near table and near furnace and iron>=1")
     assert rb.parse("iron pickaxe +1", deltas=True) == rb.parse("pickaxe up 1", deltas=True) and rb.parse("pickaxe +1") is None
+    assert rb.parse("near coal and stone pickaxe>=1") == rb.parse("near coal and pickaxe>=2") == rb.parse("near coal and stone pickaxe")
+    assert rb.parse("no iron sword and near table") == rb.parse("no sword>=3 and near table")
     assert "(here: enter_dungeon)" in segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_dungeon")
     assert rb.parse("food<=2 or drink<=2") is None and rb.parse("no enemy within 2") == rb.parse("not enemy within 2")
     w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731

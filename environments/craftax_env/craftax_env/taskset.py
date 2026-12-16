@@ -1152,7 +1152,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
             reached = set(furthest.get("achievements") or [])
             sample_places, seen_places = set(brief._PLACE.findall(WRITE_EXAMPLE_BRIEF)), set(brief._PLACE.findall(seen))
-            played = max(int(i.get("turns") or 0) for i in infos) or cfg.segment_turns or 10 ** 6
+            # game turns, not replies: a reply plays up to max_actions_per_turn of them (40 replies were 134 turns live)
+            played = max(int(i.get("turns_lost_of") or 0) for i in infos) or 10 ** 6  # not counted (no code_facts): no check
             game_text = "\n".join([shared["places"], *(str(i["trajectory"].get(k) or "") for i in infos
                                                                 for k in ("depth", "depth_end", "table", "around_end", "way_down"))])
             ask_b: list[tuple[int, str]] = []
