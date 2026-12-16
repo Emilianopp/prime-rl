@@ -67,6 +67,10 @@ def test_the_one_line_rule_is_read_and_checked_as_far_as_one_branch_can():
     assert rb.parse("near coal and stone pickaxe>=1") == rb.parse("near coal and pickaxe>=2") == rb.parse("near coal and stone pickaxe")
     assert rb.parse("no iron sword and near table") == rb.parse("no sword>=3 and near table")
     assert "(here: enter_dungeon)" in segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_dungeon")
+    on_f0 = segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_dungeon")
+    below = segments.write_request(None, {"text": ""}, rb.CONDITION_HELP, next_floor="enter_gnomish_mines")
+    assert "the open ladder down is at F0 (30,12)" in on_f0 and "8 kills on F1" not in on_f0 and "8 kills on F1 open its ladder" in below
+    assert set(bf._PLACE.findall(segments.WRITE_EXAMPLE_BRIEF_F0)) == set(bf._PLACE.findall(segments.WRITE_EXAMPLE_BRIEF))
     assert rb.parse("food<=2 or drink<=2") is None and rb.parse("no enemy within 2") == rb.parse("not enemy within 2")
     w = lambda line, b=None: rb.written_rule(line, b or book(), segments.WRITE_EXAMPLE_RULE)  # noqa: E731
     assert w(None)["score"] == -1 and w("") == {"state": "none", "score": 0}

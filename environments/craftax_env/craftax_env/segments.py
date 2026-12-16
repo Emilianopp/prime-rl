@@ -244,6 +244,11 @@ Reply with <memory>...</memory> only, no <action> tag."""
 WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 open its ladder; it is at F1 (30,12).\n"
                         "BLOCKERS: I went down with drink 2 and no sword, and two zombies near F1 (27,15) killed me at 5 of 8 kills.\n"
                         "BRING: a stone sword, drink and food above 6, 2 torches.")
+WRITE_EXAMPLE_BRIEF_F0 = ("BRIEF:\nMILESTONE: enter_dungeon: the open ladder down is at F0 (30,12).\n"
+                           "BLOCKERS: I walked to it with no pickaxe and no sword, and a zombie near F0 (27,15) killed me on the way.\n"
+                           "BRING: a stone pickaxe, a stone sword, 4 spare wood, food and drink above 6.")
+"""The example for a world still on the surface: with the F1 example the base model wrote `enter_dungeon: 8 kills on F1
+open its ladder; it is at F1 (29,27)` on F0 (live smoke 2026-12-15). Same two places as the other example."""
 BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
 BRIEF_ASK_NEXT = ("Rewrite it only when this segment showed something it lacks or gets wrong: its milestone was "
                   "reached, a blocker it does not name, a place it has wrong.")
@@ -267,7 +272,7 @@ def write_request(rules: str | None, brief: dict[str, Any] | None, language: str
     if brief is not None:
         parts.append(WRITE_BRIEF.format(ask=BRIEF_ASK_NEXT if brief["text"] else BRIEF_ASK_FIRST, words=words,
                                         brief=brief["text"] or "(none yet)", next=f" (here: {next_floor})" if next_floor else ""))
-        example.append(WRITE_EXAMPLE_BRIEF)
+        example.append(WRITE_EXAMPLE_BRIEF_F0 if next_floor == "enter_dungeon" else WRITE_EXAMPLE_BRIEF)
     return WRITE_PROMPT.format(parts="\n".join(parts), example="\n".join(example))
 
 
