@@ -62,7 +62,8 @@ def child_env() -> dict[str, str]:
 
 
 def command(model: str, effort: str, run_dir: str) -> list[str]:
-    exe = os.environ.get("CODEX_JUDGE_BIN") or shutil.which("codex") or "codex"
+    home_bin = os.path.expanduser("~/.local/bin/codex")
+    exe = os.environ.get("CODEX_JUDGE_BIN") or shutil.which("codex") or (home_bin if os.path.exists(home_bin) else "codex")
     cmd = [exe, "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
            "-s", "read-only", "-C", run_dir, "-m", model, "-c", f"model_reasoning_effort={effort}",
            "-c", f"model_instructions_file={os.path.join(run_dir, 'instructions.md')}", "--json"]

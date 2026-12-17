@@ -57,13 +57,19 @@ class CrafterJudgeConfig(vf.JudgeConfig):
     claude_cli runs Claude Code headless on a Claude subscription (crafter_env.claude_cli);
     codex_cli runs the Codex CLI headless on a ChatGPT plan (crafter_env.codex_cli)."""
 
-    fallback_backend: Literal["capi", "claude_cli", "codex_cli"] | None = None
+    fallback_backend: Literal["openai", "capi", "claude_cli", "codex_cli"] | None = None
     """A second judge for when this one fails: a failed call is retried once on it, and a failure that looks like
     a usage or rate limit (429, quota, limit reached) sends every call of this process to it for
     `fallback_cooldown_s` before the main judge is tried again."""
 
     fallback_model: str | None = None
     """The fallback judge's model (default: `model`)."""
+
+    fallback2_backend: Literal["openai", "capi", "claude_cli", "codex_cli"] | None = None
+    """An optional third judge for when both the main judge and `fallback_backend` fail (or hit limits)."""
+
+    fallback2_model: str | None = None
+    """The third judge's model (default: `model`)."""
 
     fallback_cooldown_s: float = 1800.0
 

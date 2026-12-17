@@ -42,11 +42,11 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 
 ## Core 2×2 Matrix (All Non-Guided, `SEGMENT_TURNS = 40`)
 
-Config presets in `jobs/worldmem-1217/`:
-- `x-fz-nomem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes (`PLAN+STATE`) only
-- `x-fz-mem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes + Single-World Board (`world_brief_mode=board`)
-- `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only
-- `x-tr-mem40.txt`: Trained (GRPO), Notes + Single-World Board (`world_brief_mode=board`)
+Config presets in `jobs/worldmem-1217/` (3-tier judge chain: **`claude_cli:haiku` → `openai:gemini-3.5-flash-lite` → `codex_cli:gpt-6-luna`**, balanced 2+2 across two Claude accounts so each account serves one `mem40` + one `nomem40` run):
+- `x-fz-nomem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes (`PLAN+STATE`) only — Claude Account 1 (`~/.claude_judge_token`)
+- `x-fz-mem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes + Single-World Board (`world_brief_mode=board`) — Claude Account 2 (`~/.claude_judge_token2`)
+- `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only — Claude Account 2 (`~/.claude_judge_token2`)
+- `x-tr-mem40.txt`: Trained (GRPO), Notes + Single-World Board (`world_brief_mode=board`) — Claude Account 1 (`~/.claude_judge_token`)
 
 ## Offline Rubric Calibration (2026-12-17, `gemini-3.5-flash-lite`)
 
@@ -66,6 +66,10 @@ Scripts and logs live in `jobs/worldmem-1217/cal/` (`boardcal.py`, `choicecal.py
   - Controlled contrasts on F1–F3: `good_concrete` mean **2.25** vs `collapsed_ladder` **0.38** (raw **1.00**, **`good > collapsed = 8/8 = 100.0%`**), `vague_filler` **0.88** (`7/8 = 87.5%`), `bad_impossible` **0.50** (**`good > bad = 8/8 = 100.0%`**).
   - Real Base-4B F0–F3 notes (`n=128`): rescued **29** valid plans falsely rejected by rigid `plan_next`, caught **13** weak/collapsed plans that passed `plan_next`, and deterministic `notes_crisis_cap` clamped **18/20** urgent vital/HP-ignoring notes where raw LLM gave 1–2 straight to `0`.
   - Repeat reliability on `notes`: exact **82.8% (53/64)**, within ±1 **100.0%**, pairwise ranking agreement **100.0% (64/64)**.
+- **Claude Haiku (`claude_cli:haiku`, `CLAUDE_JUDGE_EFFORT=medium`) head-to-head vs `gemini-3.5-flash-lite`:**
+  - `notescal` (same 16 real F0–F3 groups / 56 calls): near-zero gameplay contamination (`waste` `+0.008` / `97.7%` exact vs Flash-Lite `+0.438` / `47.7%`; `safety` `82.8%` vs `63.3%`; `prospect` `77.3%` vs `64.8%`; `advance` `76.6%` vs `64.8%`), raw crisis catching **`16/20 (80%)`** vs `2/20 (10%)`, **`8/8 (100%)`** across all three synthetic contrasts (`good > collapsed`, `good > vague`, `good > bad_impossible`, with `bad_impossible` raw `0.00` and `collapsed` raw `0.25`), base repeat composite pairwise **`95.7%`**, `notes` repeat pairwise **`97.0%`** (`100.0%` within ±1).
+  - `boardcal` (12 groups, 4 repeats): **`0/84 (0.0%)`** adversarial false positives, **`12/12 (100%)`** true landmarks & sibling `duplicate_of="L1"`, repeat exact `passes` **`95.2%`**, exact `score` **`95.2%`**, `contradicted` **`100.0%`**, within ±1 **`100.0%`**.
+  - Selected as primary judge with 3-tier fallback (`claude_cli:haiku` → `openai:gemini-3.5-flash-lite` → `codex_cli:gpt-6-luna`), split 2+2 across both Claude accounts.
 - **Trillium Base-4B F0–F3 smoke (`1583195`, `NO_TRAINER=1`, `vtv800` worlds, 399 segs across F0=93, F1=87, F2=192, F3=27):**
   - `399/399` clean `PLAN+STATE` notes (`0` `FINDINGS:`), `399/399` valid `<memory>` parse (`0` retries), `384/384` judge calls OK, `16/16` worlds built clean boards with `0` persisted mob/terrain/station landmarks.
   - Simulating `write_repeat_penalty = 0.10` on `1583195` moved `< 0` write outcomes from `6/384 (1.6%)` to `94/384 (24.5%)`, cleanly separating repeat/junk proposals (`-0.10`) from honest `keep`/`none` (`0.0`) while preserving `165/384` positive discoveries (`+0.5`/`+1.0`).

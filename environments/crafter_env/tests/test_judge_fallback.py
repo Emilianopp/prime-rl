@@ -68,3 +68,47 @@ def test_other_failure_falls_back_once(calls):
     assert _run(j)[1] == "codex_cli:gpt-6-luna"
     mode["claude"] = "ok"
     assert _run(j)[1] == "claude_cli:haiku"  # no cooldown after a non-limit failure
+
+
+def test_three_tier_haiku_gemini_codex(calls, monkeypatch):
+    log, mode = calls
+    mode["openai"] = "ok"
+
+    async def fake_vf_complete(self, messages, **kw):
+        log.append(("openai", self.config.model, self.config.base_url, self.config.api_key_var))
+        if mode["openai"] == "limit":
+            raise RuntimeError("HTTP 429 quota exceeded")
+        if mode["openai"] == "bad":
+            raise RuntimeError("bad json")
+        return JudgeResponse(text="gemini")
+
+    monkeypatch.setattr(J.vf.Judge, "complete", fake_vf_complete)
+    j = _judge(
+        fallback_backend="openai", fallback_model="gemini-3.5-flash-lite",
+        fallback2_backend="codex_cli", fallback2_model="gpt-6-luna",
+        fallback_cooldown_s=60,
+    )
+
+    # Normal: Haiku primary
+    assert _run(j) == ("claude", "claude_cli:haiku")
+
+    # Haiku hits 5h limit -> falls back to Gemini (with auto Gemini base_url & GEMINI_API_KEY)
+    mode["claude"] = "limit"
+    assert _run(j) == ("gemini", "openai:gemini-3.5-flash-lite")
+    assert log[-1] == ("openai", "gemini-3.5-flash-lite",
+                       "https://generativelanguage.googleapis.com/v1beta/openai/", "GEMINI_API_KEY")
+
+    # Next call during Haiku cooldown skips Haiku and hits Gemini directly; Gemini hits 429 -> falls back to Codex
+    mode["openai"] = "limit"
+    assert _run(j) == ("codex", "codex_cli:gpt-6-luna")
+
+    # Next call while BOTH Haiku and Gemini are cooled down skips straight to Codex
+    log.clear()
+    assert _run(j) == ("codex", "codex_cli:gpt-6-luna")
+    assert log == [("codex", "gpt-6-luna")]
+
+    # After cooldown expires, returns to Haiku primary
+    mode["claude"] = "ok"
+    t = J.time.time() + 61
+    monkeypatch.setattr(J.time, "time", lambda: t)
+    assert _run(j) == ("claude", "claude_cli:haiku")

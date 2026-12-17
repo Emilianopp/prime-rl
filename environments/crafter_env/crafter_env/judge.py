@@ -235,41 +235,67 @@ class _CrafterJudge(vf.Judge[VerdictT, CrafterJudgeConfig]):
             return await codex_cli_complete(
                 config, self.reward_name, messages, trace=trace, schema=schema, parse=parse, **sampling
             )
-        return await super().complete(messages, trace=trace, schema=schema, parse=parse, **sampling)
+        if config is self.config:
+            return await super().complete(messages, trace=trace, schema=schema, parse=parse, **sampling)
+        if str(config.model).startswith("gemini") and (not config.base_url or config.base_url == vf.JudgeConfig().base_url):
+            config = config.model_copy(update={
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "api_key_var": "GEMINI_API_KEY",
+            })
+        return await vf.Judge(config).complete(messages, trace=trace, schema=schema, parse=parse, **sampling)
 
     async def complete(self, messages, *, trace=None, schema=None, parse=None, **sampling):
         config = self.config
         main = f"{getattr(config, 'backend', 'openai')}:{config.model}"
         fallback = getattr(config, "fallback_backend", None)
+        fallback2 = getattr(config, "fallback2_backend", None)
         kw = dict(trace=trace, schema=schema, parse=parse, **sampling)
-        if not fallback:
+        if not fallback and not fallback2:
             response = await self._complete_on(config, messages, **kw)
             JUDGE_BACKEND_USED.set(main)
             return response
-        if time.time() >= _down_until.get(main, 0.0):
+
+        tiers: list[tuple[str, Any]] = [(main, config)]
+        if fallback:
+            fb1 = config.model_copy(update={
+                "backend": fallback, "model": config.fallback_model or config.model,
+                "fallback_backend": None, "fallback2_backend": None,
+            })
+            tiers.append((f"{fallback}:{fb1.model}", fb1))
+        if fallback2:
+            fb2 = config.model_copy(update={
+                "backend": fallback2, "model": config.fallback2_model or config.model,
+                "fallback_backend": None, "fallback2_backend": None,
+            })
+            tiers.append((f"{fallback2}:{fb2.model}", fb2))
+
+        last_exc: Exception | None = None
+        for idx, (label, cfg) in enumerate(tiers):
+            is_last = idx == len(tiers) - 1 and (fallback2 is not None or _fb2_cap() is None)
+            if not is_last and time.time() < _down_until.get(label, 0.0):
+                continue
             try:
-                response = await self._complete_on(config, messages, **kw)
-                JUDGE_BACKEND_USED.set(main)
+                response = await self._complete_on(cfg, messages, **kw)
+                JUDGE_BACKEND_USED.set(label)
                 return response
             except Exception as exc:
-                text = str(exc).lower()
-                if any(w in text for w in _LIMIT_WORDS):
-                    _down_until[main] = time.time() + config.fallback_cooldown_s
-                    logger.warning("judge %s hit a limit (%s): fallback %s for %.0f s", main, exc, fallback,
-                                   config.fallback_cooldown_s)
+                last_exc = exc
+                if not is_last:
+                    text = str(exc).lower()
+                    nxt = tiers[idx + 1][0] if idx + 1 < len(tiers) else "third judge"
+                    if any(w in text for w in _LIMIT_WORDS):
+                        _down_until[label] = time.time() + config.fallback_cooldown_s
+                        logger.warning("judge %s hit a limit (%s): fallback %s for %.0f s", label, exc, nxt,
+                                       config.fallback_cooldown_s)
+                    else:
+                        logger.warning("judge %s failed (%s): this call goes to the fallback %s", label, exc, nxt)
                 else:
-                    logger.warning("judge %s failed (%s): this call goes to the fallback %s", main, exc, fallback)
-        fb_config = config.model_copy(update={"backend": fallback, "model": config.fallback_model or config.model,
-                                              "fallback_backend": None})
-        try:
-            response = await self._complete_on(fb_config, messages, **kw)
-        except Exception as exc:
-            if _fb2_cap() is None:
-                raise
-            logger.warning("judge fallback %s failed (%s): trying the third judge", fallback, exc)
-            return await self._complete_fb2(config, messages, kw, exc)
-        JUDGE_BACKEND_USED.set(f"{fallback}:{fb_config.model}")
-        return response
+                    raise
+
+        if fallback2 is None and _fb2_cap() is not None:
+            return await self._complete_fb2(config, messages, kw, last_exc)
+        assert last_exc is not None
+        raise last_exc
 
     async def _complete_fb2(self, config, messages, kw, prev_exc):
         """Third judge (12-14): claude_cli on a second subscription token, capped per 5 h by ~/.judge_fb2_cap."""
