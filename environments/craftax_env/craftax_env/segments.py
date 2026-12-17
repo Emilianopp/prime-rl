@@ -339,7 +339,7 @@ def read_write(content: str | None, reasoning: str | None = None) -> dict[str, s
 
 # --- additive single-world collaborative board (`world_brief_mode = "board"`) -----------------
 BOARD_EXAMPLE_F0 = (
-    "MILESTONE: enter_dungeon: find the open down-ladder on F0 and descend once armed.\n"
+    "MILESTONE: enter_dungeon: down-ladder at F0 (30,12); craft stone pickaxe and sword first.\n"
     "LANDMARK: F0 (30,12): down-ladder to F1 (open)\n"
     "LESSON: zombies near F0 (27,15) killed me at night when unarmed; craft a sword before fighting."
 )
@@ -366,7 +366,8 @@ LANDMARK: at most ONE newly discovered PERMANENT map feature from this segment â
 (e.g. down-ladder, chest, fountain, enchantment table, coal/iron/diamond/sapphire/ruby vein, water/lava barrier; \
 NOT crafting tables or furnaces you placed) â€” or "none". Only places you actually saw (from KNOWN PLACES or your view).
 LESSON: at most ONE concise world/floor lesson learned from what actually happened in this segment (a hazard, \
-combat/survival lesson, blocked route, or what worked here), or "none". No general filler and no invented turn counts.
+combat/survival lesson, blocked route, or what worked here), or "none". Do NOT repeat basic game rules already in \
+CONFIRMED RULES, general filler, or invented turn counts.
 
 WORLD MEMORY now:
 {board}

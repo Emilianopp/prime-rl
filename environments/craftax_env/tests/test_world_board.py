@@ -75,16 +75,25 @@ def test_board_write_parsing_and_deterministic_checks(tmp_path):
     # different feature nearby passes
     assert brief.check_board_landmark("F0 (12,14): water lake", ["F0 (11,13): iron vein"], seen, game)[0] is not None
 
-    # lesson checks: valid passes, dup refused, unseen coord -> -1, fake turn count -> 0
+    # lesson checks: valid passes, dup refused, unseen coord -> -1, fake turn count -> 0, example copy -> 0
     ls_ok, _, _ = brief.check_board_lesson("Orcs on F1 hit hard; heal above 6 HP before engaging.", [], seen, game, played_turns=40)
     assert ls_ok is not None
     assert brief.check_board_lesson("Orcs on F1 hit hard; heal above 6 HP before fighting.", [ls_ok], seen, game, played_turns=40)[:2] == (None, 0)
     assert brief.check_board_lesson("Stuck for 88 turns near F0 (10,12) trying to mine.", [], seen, game, played_turns=40)[:2] == (None, 0)
     assert brief.check_board_lesson("Zombie ambushed me at F0 (45,45) at night.", [], seen, game, played_turns=40)[:2] == (None, -1)
+    assert brief.check_board_lesson("Orcs on F1 hit hard; heal above 6 HP before engaging.", [], seen, game, played_turns=40,
+                                    sample_texts=("Orcs on F1 hit hard; heal above 6 HP before fighting.",))[:2] == (None, 0)
+    # milestone example text copy refused (0)
+    names = glyph.achievement_names()
+    floor_entries = tuple(a for a in ("enter_dungeon", "enter_gnomish_mines"))
+    ms_copy, ms_sc, ms_why = brief.check_board_milestone(
+        "enter_dungeon: find the open down-ladder on F0 and descend once armed.", "", seen, set(), floor_entries, game, names,
+        sample_texts=("enter_dungeon: find the open down-ladder on F0 and descend once armed.",),
+    )
+    assert ms_copy is None and ms_sc == 0 and "example" in ms_why
 
     # apply_board_updates: additive merge, shallow-floor landmark evicted first, no milestone regression
     bf = brief.open_briefs(str(tmp_path), 7)
-    names = glyph.achievement_names()
     limits = brief.BoardLimits(max_landmarks=2, max_lessons=2)
     r1 = brief.apply_board_updates(
         bf, milestone="enter_gnomish_mines: kill 8 on F1.",

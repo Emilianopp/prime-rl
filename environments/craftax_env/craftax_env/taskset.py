@@ -1204,6 +1204,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
         reached = set(furthest.get("achievements") or [])
         sample_places = set(brief._PLACE.findall(BOARD_EXAMPLE_F0)) | set(brief._PLACE.findall(BOARD_EXAMPLE_BELOW))
+        sample_ms = tuple(
+            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            if (v := brief._line(ex, "MILESTONE").strip()) and v.lower() not in ("keep", "none")
+        )
+        sample_ls = tuple(
+            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            if (v := brief._line(ex, "LESSON").strip()) and v.lower() not in ("keep", "none")
+        )
         seen_places = set(brief._PLACE.findall(seen))
         played = max(int(i.get("turns_lost_of") or 0) for i in infos) or 10 ** 6
         game_text = "\n".join([
@@ -1234,7 +1242,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     if kind == "milestone":
                         clean, rej_score, why = brief.check_board_milestone(
                             txt, cur_board["milestone"], seen, reached, floor_entries, game_text, names,
-                            sample_places, seen_places, limits)
+                            sample_places, seen_places, limits, sample_ms)
                     elif kind == "landmark":
                         clean, rej_score, why = brief.check_board_landmark(
                             txt, cur_board["landmarks"], seen, game_text, branch_floor,
@@ -1242,7 +1250,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     else:
                         clean, rej_score, why = brief.check_board_lesson(
                             txt, cur_board["lessons"], seen, game_text, played,
-                            sample_places, seen_places, limits)
+                            sample_places, seen_places, limits, sample_ls)
                     if clean is None:
                         res.update(state="refused", score=float(rej_score), why=why)
                     else:

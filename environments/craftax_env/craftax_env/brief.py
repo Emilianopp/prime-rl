@@ -469,6 +469,10 @@ def _copies_example(text: str, sample_places: set[tuple[str, str]], seen_places:
     return any(p in sample_places and p not in seen_places for p in _PLACE.findall(text or ""))
 
 
+def _copies_example_text(text: str, sample_texts: tuple[str, ...]) -> bool:
+    return any(same_brief(text, ex, share=0.7) for ex in sample_texts if ex)
+
+
 def check_board_milestone(
     text: str,
     current_milestone: str,
@@ -480,6 +484,7 @@ def check_board_milestone(
     sample_places: set[tuple[str, str]] = frozenset(),
     seen_places: set[tuple[str, str]] = frozenset(),
     limits: BoardLimits = BoardLimits(),
+    sample_texts: tuple[str, ...] = (),
 ) -> tuple[str | None, int, str]:
     """Deterministic check of a proposed board MILESTONE: returns (cleaned_or_None, score_if_rejected, why)."""
     clean = re.sub(r"^\s*MILESTONE\s*:\s*", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
@@ -489,6 +494,8 @@ def check_board_milestone(
         return None, 0, f"over {limits.milestone_words} words"
     if _copies_example(clean, sample_places, seen_places):
         return None, 0, "the place of the request's example"
+    if _copies_example_text(clean, sample_texts):
+        return None, 0, "copies the request's example"
     goal = goal_of(f"MILESTONE: {clean}", names)
     ok, why = milestone_open(goal, reached, floor_entries)
     if not ok:
@@ -552,6 +559,7 @@ def check_board_lesson(
     sample_places: set[tuple[str, str]] = frozenset(),
     seen_places: set[tuple[str, str]] = frozenset(),
     limits: BoardLimits = BoardLimits(),
+    sample_texts: tuple[str, ...] = (),
 ) -> tuple[str | None, int, str]:
     """Deterministic check of a proposed board LESSON: returns (cleaned_or_None, score_if_rejected, why)."""
     clean = re.sub(r"^\s*(?:LESSONS?\s*:\s*|[-*]\s*)", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
@@ -564,6 +572,8 @@ def check_board_lesson(
         return None, 0, f"over {limits.lesson_words} words"
     if _copies_example(clean, sample_places, seen_places):
         return None, 0, "the place of the request's example"
+    if _copies_example_text(clean, sample_texts):
+        return None, 0, "copies the request's example"
     if unseen := _unseen_coords(clean, seen_text):
         return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
     if wrong := ladders_wrong(clean, game_text):

@@ -1024,7 +1024,10 @@ rewording, or minor restatement of an existing MILESTONE, LANDMARK, or LESSON in
 "new": false and score <= 1. (Compare strictly against WORLD MEMORY now; ignore sibling proposals in this call \
 when judging "new".)
 - "useful": true only if future tries on THIS map will benefit from knowing it (not generic filler like "keep \
-vitals up" or "explore carefully", and not a trivial common tile like a single tree, grass, stone, or empty floor).
+vitals up" or "explore carefully", not a trivial common tile like a single tree, grass, stone, or empty floor, and \
+NOT a basic game mechanic already printed in CONFIRMED RULES such as "DO on tree gives wood" or "DO on grass rarely \
+gives saplings" — LESSONS must capture map-specific routes, hazards, combat outcomes, or discoveries beyond \
+CONFIRMED RULES).
 - "contradicted": true only if the logs, records, or full view show the OPPOSITE (wrong coordinate for a feature, \
 ladder where none exists, event/death that did not happen, false game mechanic). A vague or ungrounded claim is NOT \
 contradicted unless the evidence actually contradicts it.
