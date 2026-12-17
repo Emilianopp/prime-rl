@@ -230,7 +230,9 @@ def test_board_end_to_end_every_segment_and_judge_filtering_and_plan_choice(tmp_
             "items": [
                 {"id": "L1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "real iron"},
                 {"id": "S1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 2, "why": "good hazard note"},
-                {"id": "L2", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": "L1", "score": 3, "why": "same iron"},
+                # Simulate real LLM downgrading sibling duplicate to score=1, new=False while setting duplicate_of="L1":
+                # check_board must still preserve order-invariant passing quality=3 for L2!
+                {"id": "L2", "grounded": True, "new": False, "useful": True, "contradicted": False, "duplicate_of": "L1", "score": 1, "why": "same iron as L1"},
                 {"id": "S2", "grounded": False, "new": True, "useful": False, "contradicted": True, "duplicate_of": None, "score": 0, "why": "no dragon here"},
             ],
             "best_milestone": None,

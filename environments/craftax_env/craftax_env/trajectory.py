@@ -1019,10 +1019,12 @@ grounded, new, and not contradicted enter) AND train the agent to write better m
 For EACH proposed item (M*, L*, S*) return:
 - "grounded": true only if that branch's own turn log, records, or full view supports it (the branch saw the \
 landmark or experienced the event/obstacle behind the lesson, or the milestone matches the furthest branch's state).
-- "new": true only if it adds useful information NOT already present in WORLD MEMORY now (a paraphrase or an \
-already-listed place/lesson is false). Compare against WORLD MEMORY now, NOT against sibling proposals in this call.
+- "new": true ONLY if it adds genuinely new information NOT already present in WORLD MEMORY now. ANY paraphrase, \
+rewording, or minor restatement of an existing MILESTONE, LANDMARK, or LESSON in WORLD MEMORY now MUST get \
+"new": false and score <= 1. (Compare strictly against WORLD MEMORY now; ignore sibling proposals in this call \
+when judging "new".)
 - "useful": true only if future tries on THIS map will benefit from knowing it (not generic filler like "keep \
-vitals up" or "explore carefully", and not a trivial common grass/tree tile on F0).
+vitals up" or "explore carefully", and not a trivial common tile like a single tree, grass, stone, or empty floor).
 - "contradicted": true only if the logs, records, or full view show the OPPOSITE (wrong coordinate for a feature, \
 ladder where none exists, event/death that did not happen, false game mechanic). A vague or ungrounded claim is NOT \
 contradicted unless the evidence actually contradicts it.
@@ -1031,11 +1033,13 @@ that says essentially the same landmark or lesson — so both siblings can still
 is stored.
 - "score" (integer 0-3):
   0 = contradicted/false, or hallucinated place/event that would mislead future tries;
-  1 = not worth storing: already in WORLD MEMORY, generic filler, trivial, or not supported by the branch's log;
-  2 = good (enters memory): grounded, new, and genuinely useful for later tries on this map (real ore/water/fountain \
-landmark, concrete blocked route, or grounded hazard/tactic lesson);
-  3 = high-value (enters memory): grounded, new, and high-impact (down-ladder location, chest/enchantment table/gem, \
-needed milestone update, or a specific survival/combat lesson directly from a real death or major blocker).
+  1 = not worth storing: already in WORLD MEMORY now (including paraphrases), generic filler, trivial common tile, \
+or not supported by the branch's log;
+  2 = good (enters memory): grounded, new vs WORLD MEMORY now, and genuinely useful for later tries on this map \
+(real ore/water/fountain landmark, concrete blocked route, or grounded hazard/tactic lesson);
+  3 = high-value (enters memory): grounded, new vs WORLD MEMORY now, and high-impact (down-ladder location, \
+chest/enchantment table/gem, needed milestone update, or a specific survival/combat lesson directly from a real \
+death or major blocker).
 - "why": one short sentence explaining the score.
 
 Also return "best_milestone": the id (e.g. "M1") of the single best MILESTONE proposal that passes (grounded, new, \
@@ -1084,7 +1088,10 @@ async def check_board(
         contradicted = v.get("contradicted") is True
         dup = v.get("duplicate_of")
         dup_id = str(dup) if isinstance(dup, str) and dup.strip() and dup.strip().lower() != "none" else None
-        passes = grounded and is_new and useful and (not contradicted) and (q >= min_score)
+        # `useful` is kept in the prompt/verdict for rubric reasoning & logging, while `q >= min_score` is the
+        # authoritative usefulness gate (Gemini Flash-Lite occasionally flips the redundant `useful` boolean to false
+        # while giving score=3 + "crucial for progression", boardcal-v3/v4 2026-12-17).
+        passes = grounded and is_new and (not contradicted) and (q >= min_score)
         by_id[iid] = {
             "kind": kind,
             "grounded": grounded,
@@ -1096,6 +1103,19 @@ async def check_board(
             "passes": passes,
             "why": str(v.get("why") or ""),
         }
+    # Enforce sibling order-invariance: if a grounded, uncontradicted proposal is flagged as `duplicate_of` an
+    # earlier passing proposal of the same kind in THIS call, preserve the same passing verdict/quality for reward
+    # fairness while the caller still stores only one copy in WORLD MEMORY.
+    for iid, _, kind, _ in items:
+        v = by_id[iid]
+        ref = v["duplicate_of"]
+        if ref and ref in by_id and ref != iid:
+            rv = by_id[ref]
+            if rv["kind"] == kind and rv["passes"] and v["grounded"] and not v["contradicted"]:
+                v["new"] = True
+                v["useful"] = True
+                v["quality"] = max(v["quality"], rv["quality"])
+                v["passes"] = True
     best_ms = answer.get("best_milestone")
     best_ms_id = str(best_ms) if isinstance(best_ms, str) and best_ms in by_id and by_id[best_ms]["passes"] and by_id[best_ms]["kind"] == "milestone" else None
     if best_ms_id is None:

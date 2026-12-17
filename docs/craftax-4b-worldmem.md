@@ -42,4 +42,18 @@ Config presets in `jobs/worldmem-1217/`:
 - `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only
 - `x-tr-mem40.txt`: Trained (GRPO), Notes + Single-World Board (`world_brief_mode=board`)
 
+## Offline Rubric Calibration (2026-12-17, `gemini-3.5-flash-lite`)
+
+Scripts and logs live in `jobs/worldmem-1217/cal/` (`boardcal.py`, `choicecal.py`) on `groups-v3` (F0/F1/F2):
+
+- **Board memory judge (`check_board` / `BOARD_CHECK`, N=16 groups, 8 repeats):**
+  - Initial `boardcal` caught three real issues before full runs: (1) Gemini flagged sibling duplicates (`L2 duplicate_of="L1"`) accurately (15/16) but downgraded `L2`'s score to `1` (`0/16` passed -> order-dependent reward); (2) trivial single tree/stone tiles passed `4/16`; (3) Gemini occasionally flipped the redundant `useful` boolean to `false` while giving `score=3` ("essential for progression").
+  - Fix in `trajectory.py`: tightened `BOARD_CHECK` anti-paraphrase & trivial-tile wording, inherited passing quality deterministically when `duplicate_of` points to a passing sibling of the same kind, and made `q >= min_score` the authoritative usefulness gate alongside `grounded`, `new`, and `not contradicted`.
+  - Calibrated result (`v3`/`v4`): true landmarks `15-16/16` (94-100%), sibling duplicates `15-16/16` (100% `duplicate_of="L1"`), true lessons `16/16` (100%), valid milestones `7/7` (100%); adversarial false positives: `0/8` stale milestones, `0/8` duplicate milestones, `0/16` board-dup landmarks, `0/16` wrong ladders (`16/16` contradicted), `0/16` trivial tiles, `0/16` generic filler lessons, `0/16` hallucinated lessons (`16/16` contradicted), `1-2/16` paraphrased board-dup lessons. Repeat exact agreement: `90.5-92.9%` (`97.6%` score within ±1).
+- **Plan-following `choice` rubric (`trajectory_plan_choice` / `PLAN_CHOICE_RULES`, N=32 groups, 10 repeats):**
+  - On valid-plan groups (`subgoal 1` done vs ignored): `choice` gap widened (`+1.25 -> +1.31`), pairwise separation `done > none` reached **100.0% (61/61)** while cutting ties from 13 to 5.
+  - On invalid-plan groups (urgent vital crisis ignored by subgoal 1): `alive+progress` kept `2.36` vs `died 0.95` (no unfair penalty for deviating from a bad plan).
+  - Downstream `nmguide` child-outcome pairwise agreement with `{advance:2.0, choice:1.5, prospect:1.0, safety:0.5, waste:0.25}` (`waste_cap=1`): **0.833 (5/6)** vs `0.667 (4/6)` without `PLAN_CHOICE_RULES` and `0.800 (4/5)` equal-weighted.
+  - Repeat pairwise agreement: `choice` **100.0% (120/120)**, `advance` **99.2% (120/121)**, `prospect` **100.0% (123/123)**, weighted composite **95.7% (177/185)**.
+
 Tests: `environments/craftax_env/tests/test_world_board.py`, `tests/unit/orchestrator/test_tree_sampler.py`.
