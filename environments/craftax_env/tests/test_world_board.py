@@ -327,3 +327,168 @@ def test_board_end_to_end_every_segment_and_judge_filtering_and_plan_choice(tmp_
     assert len(updated["landmarks"]) == 1 and "iron" in updated["landmarks"][0]
     assert len(updated["lessons"]) == 1 and "Water west" in updated["lessons"][0]
     assert not any("dragon" in x for x in updated["lessons"])
+
+
+def test_trajectory_notes_grade_and_crisis_cap_and_repeat_penalty(tmp_path, monkeypatch):
+    from craftax_env.plan_check import notes_crisis_cap
+
+    names = glyph.achievement_names()
+    # Deterministic crisis cap checks
+    assert notes_crisis_cap("", [], {"health": 9, "food": 9, "drink": 9, "energy": 9}, names)[0] == 0
+    assert notes_crisis_cap("PLAN:\n1. mine coal", ["1. mine coal"], {"health": 9, "food": 9, "drink": 1, "energy": 9}, names)[0] == 0
+    assert notes_crisis_cap("PLAN:\n1. drink water at fountain", ["1. drink water at fountain"], {"health": 9, "food": 9, "drink": 1, "energy": 9}, names)[0] is None
+    assert notes_crisis_cap("PLAN:\n1. kill lizard", ["1. kill lizard"], {"health": 2, "food": 7, "drink": 7, "energy": 7}, names)[0] == 0
+    assert notes_crisis_cap("PLAN:\n1. retreat and sleep safely to recover HP", ["1. retreat and sleep safely to recover HP"], {"health": 2, "food": 7, "drink": 7, "energy": 7}, names)[0] is None
+    assert notes_crisis_cap("PLAN:\n1. kill 3/8 mobs on F3", ["1. kill 3/8 mobs on F3"], {"health": 7, "food": 5, "drink": 5, "energy": 5}, names)[0] is None
+
+    # End-to-end test: trajectory_notes_grade=True + write_repeat_penalty=0.10
+    cfg = dict(
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group",
+        trajectory_weight=1.0, trajectory_full=True, trajectory_plan_choice=True,
+        trajectory_notes_grade=True, notes_weight=0.5,
+        world_brief=True, world_brief_mode="board", world_board_min_score=2,
+        memory_writer="policy", write_weight=0.5, write_penalty=0.25, write_repeat_penalty=0.10,
+        plan_brief=True, plan_next=True,
+    )
+    task, env = make(tmp_path, **cfg)
+    seed = int(task.data.info["seed"])
+    bf = brief.open_briefs(env.config.state_dir, seed)
+    brief.apply_board_updates(
+        bf, milestone="enter_gnomish_mines: kill 8 on F1 and descend.",
+        landmarks=["F1 (12,14): fountain"],
+        lessons=["Orcs hit for 3 HP; heal before engaging."],
+        node="init",
+    )
+
+    # Play one segment to verify notes_end is populated on info["trajectory"]
+    player = BoardWritingPlayer("<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>")
+    out = asyncio.run(env.play_segment(task, player))
+    assert "PLAN:" in out["trajectory"]["notes_end"]
+    assert "notes_cap" not in out["trajectory"]
+
+    # Now test group call with 4 branches covering:
+    # A: good notes (3), code-refused duplicate landmark (-0.10) + keep/none -> write = -0.10
+    # B: notes raw=3 BUT notes_cap=0 (ignored urgent crisis) -> effective notes=0.0, trajectory_notes_capped=1.0;
+    #    judge-refused repeat/filler lesson (score=1, new=False, not contradicted) -> write = -0.10
+    # C: collapsed notes (1), contradicted lesson (-0.25) -> write = -0.25
+    # D: good notes (2), honest keep/none -> write = 0.0 (strictly beats repeat spam -0.10!)
+    traj_msgs = []
+
+    async def fake_grade(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        traj_msgs.append(messages)
+        grades = [
+            {"branch": "A", "worked_on": "killed 2 orcs", "advance": 2, "choice": 3, "waste": 2, "safety": 3, "prospect": 3, "notes": 3},
+            {"branch": "B", "worked_on": "low hp fight", "advance": 2, "choice": 3, "waste": 2, "safety": 1, "prospect": 2, "notes": 3},
+            {"branch": "C", "worked_on": "wandered", "advance": 0, "choice": 1, "waste": 1, "safety": 3, "prospect": 2, "notes": 1},
+            {"branch": "D", "worked_on": "explored east", "advance": 1, "choice": 2, "waste": 3, "safety": 3, "prospect": 3, "notes": 2},
+        ]
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps({"verdicts": grades}))), usage=None)
+
+    async def fake_board_judge(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        answer = {
+            "items": [
+                # S1 (branch B): true-ish repeat/filler -> score=1, new=False, not contradicted -> -write_repeat_penalty (-0.10)
+                {"id": "S1", "grounded": True, "new": False, "useful": False, "contradicted": False, "duplicate_of": None, "score": 1, "why": "repeats existing orc lesson"},
+                # S2 (branch C): hallucinated/contradicted -> -write_penalty (-0.25)
+                {"id": "S2", "grounded": False, "new": True, "useful": False, "contradicted": True, "duplicate_of": None, "score": 0, "why": "false"},
+            ],
+            "best_milestone": None,
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(answer))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", fake_grade)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_board_judge)
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+
+        def record_reward(self, name, score, weight):
+            self.rewards[name], self.weights[name] = score, weight
+
+        def record_metrics(self, metrics):
+            self.metrics.update(metrics)
+
+    shared = {
+        "turn_log": "t0 F1 (10,12) HP9 | MOVE_RIGHT: moved", "record_end": "GAME RECORD end",
+        "plan": "1. kill remaining orcs (3/8)", "survival": "none", "notes_state": True,
+        "places": "KNOWN PLACES: fountain F1 (12,14)", "next_step": "enter_gnomish_mines",
+        "table": "open achievements table", "seed": seed,
+        "brief": {"text": bf.read()["text"], "version": bf.read()["version"], "mode": "board"},
+        "plan_choice": {"valid": True, "kind": "kills", "why": "", "line": "game check at segment start: subgoal 1 is VALID"},
+    }
+    branch_trajs = [
+        {**shared, "notes_end": "PLAN:\n1. kill 3 more orcs (5/8) on F1\n2. descend ladder\nSTATE:\neast room cleared"},
+        {**shared, "notes_end": "PLAN:\n1. kill orcs\nSTATE:\nnone", "notes_cap": 0, "notes_warn": "URGENT end-state critical health (HP 2/9) ignored by subgoal 1"},
+        {**shared, "notes_end": "PLAN:\n1. enter_gnomish_mines go down ladder\nSTATE:\nnone"},
+        {**shared, "notes_end": "PLAN:\n1. search north for mobs on F1\nSTATE:\nsouth corridor dead-ended"},
+    ]
+    branch_writes = [
+        # A: code-refused duplicate landmark -> -0.10 (NOT 0.0!)
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "candidate", "score": 0, "text": "F1 (12,14): fountain"},
+            "lesson": {"state": "none", "score": 0},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (12,14)", "nodes": []},
+        # B: judge-refused repeat lesson -> -0.10
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "Always keep full health before fighting enemies on dungeon floor one."},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (12,14)", "nodes": []},
+        # C: judge-refused contradicted lesson -> -0.25
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "A dragon guards the stairs on F1."},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (12,14)", "nodes": []},
+        # D: honest keep/none -> 0.0
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "none", "score": 0},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (12,14)", "nodes": []},
+    ]
+    traces = [Trace({"node_id": f"m-{i}", "parent": "p1", "group_key": "p1", "depth": 2, "record_before": "start",
+                     "turns": 40, "turns_lost_of": 40, "trajectory": t, "write": w})
+              for i, (t, w) in enumerate(zip(branch_trajs, branch_writes))]
+
+    rv = GroupRendezvous(str(tmp_path / "groups_notes"), size=4, timeout_s=30, poll_s=0.05)
+
+    async def run_group():
+        async def one(t):
+            await judge_trajectory_group(
+                rv, CraftaxTrajectoryJudge(CrafterJudgeConfig(model="stub")), t,
+                weight=1.0, gate=None, episode_log=None, written=env._check_writes,
+                notes_weight=env.config.notes_weight,
+            )
+            env._pay_write(t)
+        await asyncio.gather(*(one(t) for t in traces))
+
+    asyncio.run(run_group())
+
+    # Prompt included NOTES_GRADE_RULES, NOTES_END, and code warning
+    assert len(traj_msgs) == 1
+    assert "End-of-segment notes (env.trajectory_notes_grade)" in traj_msgs[0]
+    assert "-- notes written at the end for the next segment --" in traj_msgs[0]
+    assert "[code check: URGENT end-state critical health" in traj_msgs[0]
+
+    # `notes` did NOT contaminate gameplay `trajectory` score:
+    # A has advance=2, choice=3, waste=2, safety=3 -> (2+3+2+3)/12 = 10/12 (independent of notes=3!)
+    assert traces[0].rewards["trajectory"] == pytest.approx(10.0 / 12.0)
+    # Notes rewards routed separately with notes_weight=0.5
+    assert traces[0].rewards["notes"] == pytest.approx(1.0) and traces[0].weights["notes"] == 0.5
+    # B had raw notes=3 clamped to 0 by notes_cap=0!
+    assert traces[1].rewards["notes"] == pytest.approx(0.0)
+    assert traces[1].metrics["trajectory_notes"] == 0.0
+    assert traces[1].metrics["trajectory_notes_raw"] == 3.0
+    assert traces[1].metrics["trajectory_notes_capped"] == 1.0
+    assert traces[2].rewards["notes"] == pytest.approx(1.0 / 3.0)
+    assert traces[3].rewards["notes"] == pytest.approx(2.0 / 3.0)
+
+    # Write rewards: honest keep/none (0.0) > repeat/filler (-0.10) > contradicted (-0.25)
+    assert traces[0].rewards["write"] == pytest.approx(-0.10)
+    assert traces[1].rewards["write"] == pytest.approx(-0.10)
+    assert traces[2].rewards["write"] == pytest.approx(-0.25)
+    assert traces[3].rewards["write"] == pytest.approx(0.0)

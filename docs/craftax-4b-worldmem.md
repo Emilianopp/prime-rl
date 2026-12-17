@@ -11,10 +11,14 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
   - Drops 4B-authored `RULE BOOK` DSL (`rule_book = false`), which had a 0.57% acceptance rate in `fir-11057670`.
   - Additive slot merging eliminates full-brief rewrite churn without starving multi-agent sharing across branches.
   - Code checks coordinates (`VIEW_REACH = 5`), wrong ladders (`ladders_wrong`), player-built stations (excluded from permanent landmarks), fake turn counts, and duplicates.
-  - One group judge call (`trajectory.check_board`) scores surviving sibling candidates on **0–3** (`grounded`, `new`, `useful`, `contradicted`, `duplicate_of`) and admits entries with `score >= world_board_min_score` (default `2`). Sibling rewards are order-invariant (`+1.0` for 3, `+0.5` for 2, `-write_penalty` for 0/contradicted/unreadable, `0.0` for keep/none/1), trained via `absolute_terms = ["write"]`.
+  - One group judge call (`trajectory.check_board`) scores surviving sibling candidates on **0–3** (`grounded`, `new`, `useful`, `contradicted`, `duplicate_of`) and admits entries with `score >= world_board_min_score` (default `2`, capped at max 2 new landmarks & 2 new lessons persisted per group call). Sibling rewards are order-invariant (`+1.0` for 3, `+0.5` for 2, `0.0` for honest `keep`/`none`, `-write_repeat_penalty` [`-0.10`] for code- or judge-refused repeats/paraphrases/filler/mob/terrain/station proposals, `-write_penalty` [`-0.25`] for hallucinated/contradicted/unreadable), trained via `absolute_terms = ["write"]`.
 - **Non-guided testbed (`SEGMENT_TURNS = 40`):**
   - `guide = false`, `floor_guide = false`, `trajectory_guide = false`, `world_map = false`, `exploration_aid = false`.
   - `plan_next` (`guided = false`) no longer forces `F0_KIT` (`make_stone_pickaxe` / `make_stone_sword`) before F0 descent; it aligns `PLAN_PROMPT` (`plan_prompt_next`) with atomic subgoal 1 and urgent-vital-first rules while accepting standard F0 tech progression.
+- **Trajectory-judged end-of-segment notes (`trajectory_notes_grade = true`):**
+  - Grades each branch's end-of-segment `<notes>` (`PLAN + STATE`) on **0–3** inside the existing `CraftaxTrajectoryJudge` group call (0 extra API calls), routing `notes / 3.0` exclusively to `<notes>` reply tokens (`request_term_routing`) without affecting gameplay `trajectory_score`.
+  - Prevents collapsed one-line `"enter_<floor> go down the ladder"` plans on F1–F3 when ladders are locked (`< 8/8` kills) or unseen, and rescues valid plans falsely rejected by rigid `plan_next`.
+  - Keeps deterministic code guardrails: `missing_notes_penalty = 1.0`, `plan_places`, and hard clamp `notes_cap = 0` (`plan_check.notes_crisis_cap`) whenever notes/PLAN are empty or subgoal 1 ignores an urgent end-state crisis (`food/drink/energy <= 2` or `HP <= 3`).
 - **Plan-following via calibrated `choice` rubric (`trajectory_plan_choice = true`):**
   - Evaluates the parent plan's subgoal 1 validity at segment start and shows it to the trajectory judge.
   - When subgoal 1 is valid and actionable, working on it (or handling urgent survival first) earns `choice = 3`, while ignoring it without a log-backed reason caps `choice <= 2`. When invalid/missing, falls back to best open progress.
@@ -31,6 +35,8 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 | `env.world_board_max_landmarks` | `6` | Max landmarks per world (evicts oldest shallow-floor landmark first) |
 | `env.world_board_max_lessons` | `6` | Max lessons per world (evicts oldest first) |
 | `env.trajectory_plan_choice` | `false` | Show start-of-segment `plan_next` check to the trajectory judge and grade plan-following & memory use in `choice` |
+| `env.trajectory_notes_grade` | `false` | Grade end-of-segment `<notes>` (`PLAN+STATE`) 0–3 inside the trajectory group call, routed only to `<notes>` tokens with deterministic crisis cap (`notes_crisis_cap`) |
+| `env.write_repeat_penalty` | `0.0` | Small penalty (`0.10` in presets) on rejected repeat/paraphrase/filler/junk `<memory>` slots so honest `keep`/`none` (`0.0`) strictly beats repeat spam (`-0.10`) > hallucinated (`-0.25`) |
 | `env.water_feedback` | `false` | Tell stone holders blocked by water how to cross (`PLACE_STONE`, then mine) |
 | `curriculum.sampler.protect_deepest_worlds` | `0` | Top-`k` deepest active worlds (> F0) exempt from `world_patience` and `world_cull_every` |
 
@@ -55,5 +61,13 @@ Scripts and logs live in `jobs/worldmem-1217/cal/` (`boardcal.py`, `choicecal.py
   - On invalid-plan groups (urgent vital crisis ignored by subgoal 1): `alive+progress` kept `2.36` vs `died 0.95` (no unfair penalty for deviating from a bad plan).
   - Downstream `nmguide` child-outcome pairwise agreement with `{advance:2.0, choice:1.5, prospect:1.0, safety:0.5, waste:0.25}` (`waste_cap=1`): **0.833 (5/6)** vs `0.667 (4/6)` without `PLAN_CHOICE_RULES` and `0.800 (4/5)` equal-weighted.
   - Repeat pairwise agreement: `choice` **100.0% (120/120)**, `advance` **99.2% (120/121)**, `prospect` **100.0% (123/123)**, weighted composite **95.7% (177/185)**.
+- **Trajectory-judged `notes` rubric (`trajectory_notes_grade` / `NOTES_GRADE_RULES`, `notescal.py`, N=16 real F0–F3 groups from Trillium Base-4B smoke `1583195`, 8 repeats, 8 F1–F3 controlled contrasts):**
+  - Zero gameplay contamination: base vs with-notes composite pairwise agreement **90.0% (314/349)** (vs **91.7%** base repeat noise; `advance`/`choice` MAE smaller than repeat noise); with-notes composite repeat pairwise agreement **99.3% (139/140)**.
+  - Controlled contrasts on F1–F3: `good_concrete` mean **2.25** vs `collapsed_ladder` **0.38** (raw **1.00**, **`good > collapsed = 8/8 = 100.0%`**), `vague_filler` **0.88** (`7/8 = 87.5%`), `bad_impossible` **0.50** (**`good > bad = 8/8 = 100.0%`**).
+  - Real Base-4B F0–F3 notes (`n=128`): rescued **29** valid plans falsely rejected by rigid `plan_next`, caught **13** weak/collapsed plans that passed `plan_next`, and deterministic `notes_crisis_cap` clamped **18/20** urgent vital/HP-ignoring notes where raw LLM gave 1–2 straight to `0`.
+  - Repeat reliability on `notes`: exact **82.8% (53/64)**, within ±1 **100.0%**, pairwise ranking agreement **100.0% (64/64)**.
+- **Trillium Base-4B F0–F3 smoke (`1583195`, `NO_TRAINER=1`, `vtv800` worlds, 399 segs across F0=93, F1=87, F2=192, F3=27):**
+  - `399/399` clean `PLAN+STATE` notes (`0` `FINDINGS:`), `399/399` valid `<memory>` parse (`0` retries), `384/384` judge calls OK, `16/16` worlds built clean boards with `0` persisted mob/terrain/station landmarks.
+  - Simulating `write_repeat_penalty = 0.10` on `1583195` moved `< 0` write outcomes from `6/384 (1.6%)` to `94/384 (24.5%)`, cleanly separating repeat/junk proposals (`-0.10`) from honest `keep`/`none` (`0.0`) while preserving `165/384` positive discoveries (`+0.5`/`+1.0`).
 
 Tests: `environments/craftax_env/tests/test_world_board.py`, `tests/unit/orchestrator/test_tree_sampler.py`.

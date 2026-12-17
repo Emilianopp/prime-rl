@@ -143,7 +143,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}{plan_choice_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}{plan_choice_rules}{notes_grade_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]}, \
 one verdict per branch."""
@@ -159,7 +159,7 @@ TRAJECTORY_BRANCH_BLOCK = """\
 -- code check of the plan's subgoals --
 {status}
 -- the game record at the end --
-{record_end}{depth_end}{condition_end}{light_end}{around_end}{guide_end}{rules_end}"""
+{record_end}{depth_end}{condition_end}{light_end}{around_end}{guide_end}{rules_end}{notes_end}"""
 
 CONDITION_END = """
 -- condition at the end, graded by the game: {grade} of 3 --
@@ -451,6 +451,31 @@ step toward the WORLD MEMORY milestone, open achievements, or way down (never re
 - WORLD MEMORY use (when shown above): acting on a relevant LANDMARK or LESSON from WORLD MEMORY supports choice = 3; \
 repeating a documented mistake or walking into a documented dead-end/hazard when WORLD MEMORY warned against it caps \
 choice at 2."""
+NOTES_END = """
+-- notes written at the end for the next segment --
+{notes}{warn}"""
+NOTES_GRADE_RULES = """
+
+End-of-segment notes (env.trajectory_notes_grade):
+Grade ONLY the short-term notes each branch wrote at the END for its next segment ("notes written at the end", \
+PLAN + STATE). Do NOT let these notes affect advance, choice, waste, safety, or prospect (those grade how the \
+branch played).
+- notes (0-3): how actionable, grounded, and useful this branch's end-of-segment PLAN and STATE are for the next \
+segment starting from THAT branch's end state (compare against its end record, depth, surroundings, way down, \
+and the missing-achievements table):
+  0 = empty/unreadable, ignores an urgent end-state crisis (HP <= 3 or food/drink/energy <= 2 not handled in \
+subgoal 1), asks for something impossible/already done, or fabricates places/items;
+  1 = generic, vague, or collapsed plan — e.g. just says "enter_<floor> / go down the ladder" when the floor's \
+ladder is still LOCKED (needs kills < 8) or UNSEEN without saying how to get the kills or where to search, or \
+picks a poor/unhelpful detour when a clear next step is at hand;
+  2 = sensible, actionable subgoal 1 grounded in the end state (concrete next prerequisite, killing remaining \
+mobs toward 8/8, searching an unexplored direction / lighting dark ground, rebuilding lost tools, or descending \
+an OPEN seen ladder), with adequate PLAN + STATE;
+  3 = crisp, high-value multi-step PLAN + useful branch-specific STATE: subgoal 1 is the best concrete immediate \
+step from this branch's end state (e.g. exact remaining kills n/8, concrete search direction/coordinates, \
+necessary gear/torch/vital prep before fighting or descending, or descending an open ladder when ready), \
+subgoal 2 logically follows, and STATE records concrete branch-specific handoff (half-done work, dead-ends, \
+hazards, or blockers from this segment)."""
 
 # --- the memory writer: a second call after the grades (env.rule_book / env.world_brief) -----------------------
 # One call that grades and writes proposed no rule in 67 sibling groups (Codex, 2026-12-14); the same evidence in
@@ -553,6 +578,7 @@ class BranchTrajectoryVerdict(BaseModel):
     safety: int | None = Field(None, ge=0, le=3)
     guide: int | None = Field(None, ge=0, le=3)
     prospect: int | None = Field(None, ge=0, le=PROSPECT_MAX)
+    notes: int | None = Field(None, ge=0, le=3)
 
 
 class GroupTrajectoryVerdict(BaseModel):
@@ -624,11 +650,13 @@ def reward_grades(verdict: dict[str, Any]) -> tuple[str, ...]:
 
 def judge_grades(infos: list[dict[str, Any]]) -> tuple[str, ...]:
     """The grades a call asks for: GUIDE_GRADES when the branches carry the full view and the game guide
-    (env.trajectory_guide), FULL_GRADES with the full view alone, else the three."""
+    (env.trajectory_guide), FULL_GRADES with the full view alone, else the three. Appends ``notes`` when
+    ``env.trajectory_notes_grade`` attaches each branch's end-of-segment notes."""
     shared = infos[0].get("trajectory") or {}
-    if not shared.get("table"):
-        return GRADES
-    return GUIDE_GRADES if shared.get("guide") else FULL_GRADES
+    base = GRADES if not shared.get("table") else (GUIDE_GRADES if shared.get("guide") else FULL_GRADES)
+    if any("notes_end" in (i.get("trajectory") or {}) for i in infos):
+        return (*base, "notes")
+    return base
 
 
 def _around_end(t: dict[str, Any]) -> str:
@@ -649,6 +677,13 @@ def _light_shown(infos: list[dict[str, Any]]) -> bool:
 def _condition_end(t: dict[str, Any]) -> str:
     c = t.get("condition")
     return CONDITION_END.format(grade=c["grade"], line=c["line"]) if c else ""
+
+
+def _notes_end(t: dict[str, Any]) -> str:
+    if "notes_end" not in t:
+        return ""
+    warn = f"\n[code check: {t['notes_warn']}]" if t.get("notes_warn") else ""
+    return NOTES_END.format(notes=(t.get("notes_end") or "").strip() or "(empty)", warn=warn)
 
 
 class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
@@ -678,7 +713,9 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "", rule_rules=RULE_RULES if ruled else "",
             brief_start=brief_tpl.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
             plan_choice_rules=PLAN_CHOICE_RULES if plan_choice else "",
-            answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(_branch_blocks(infos))
+            notes_grade_rules=NOTES_GRADE_RULES if "notes" in grades else "",
+            answer_keys=", ".join(f'"{g}": 0' for g in grades),
+            branches="\n\n".join(_branch_blocks(infos, include_notes="notes" in grades))
         ).replace(*_notes_label(shared), 1)
 
     def parse(self, response: Any) -> GroupTrajectoryVerdict:
@@ -687,7 +724,7 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
         return GroupTrajectoryVerdict.model_validate_json(text)
 
 
-def _branch_blocks(infos: list[dict[str, Any]]) -> list[str]:
+def _branch_blocks(infos: list[dict[str, Any]], *, include_notes: bool = False) -> list[str]:
     """What each branch did, as the trajectory judge and the memory writer read it."""
     light, guided, ruled = _light_shown(infos), "guide" in judge_grades(infos), "rules" in infos[0]["trajectory"]
     blocks = []
@@ -703,7 +740,8 @@ def _branch_blocks(infos: list[dict[str, Any]]) -> list[str]:
             record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
             condition_end=_condition_end(t), light_end=_light_end(t) if light else "", around_end=_around_end(t),
             guide_end=GUIDE_END.format(check=t["guide_check"]) if guided and t.get("guide_check") else "",
-            rules_end=RULES_END.format(fired=t.get("rules_fired") or "(no rule fired)") if ruled else ""))
+            rules_end=RULES_END.format(fired=t.get("rules_fired") or "(no rule fired)") if ruled else "",
+            notes_end=_notes_end(t) if include_notes else ""))
     return blocks
 
 
@@ -723,7 +761,7 @@ class CraftaxMemoryWriter(_CrafterJudge[MemoryWrites]):
 
     def build_messages(self, *, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], words: int = 120,
                        **_: Any) -> str:
-        grades = judge_grades(infos)
+        grades = tuple(g for g in judge_grades(infos) if g != "notes")
         guided = "guide" in grades
         shared = infos[0]["trajectory"]
         depth, table = shared.get("depth"), shared.get("table")
@@ -770,7 +808,7 @@ class CraftaxLessonWriter(_CrafterJudge[GroupTrajectoryVerdict]):
                 lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
                 status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
                 record_end=t["record_end"], depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
-                condition_end=_condition_end(t), light_end=_light_end(t), around_end="", guide_end="", rules_end="")
+                condition_end=_condition_end(t), light_end=_light_end(t), around_end="", guide_end="", rules_end="", notes_end="")
             ended = (info.get("attempt") or {}).get("line")
             blocks.append(block.replace(f"== Branch {label} ==", f"== Try {label} ==") + (f"\n-- how it ended --\n{ended}" if ended else ""))
         shared = infos[0]["trajectory"]
@@ -1256,6 +1294,7 @@ async def judge_trajectory_group(
     writer_words: int = 120,
     writer_effort: str | None = None,
     written: Callable[..., Any] | None = None,
+    notes_weight: float = 0.0,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -1304,7 +1343,7 @@ async def judge_trajectory_group(
         return None
     return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
                             condition_weight=condition_weight, search_weight=search_weight, choice_weight=choice_weight,
-                            grade_weights=grade_weights, waste_cap=waste_cap)
+                            grade_weights=grade_weights, waste_cap=waste_cap, notes_weight=notes_weight)
 
 
 def apply_trajectory(
@@ -1320,6 +1359,7 @@ def apply_trajectory(
     choice_weight: float = 1.0,
     grade_weights: dict[str, float] | None = None,
     waste_cap: int | None = None,
+    notes_weight: float = 0.0,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
     ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
@@ -1355,11 +1395,32 @@ def apply_trajectory(
     if waste_cap is not None:
         extra["waste_cap"] = int(waste_cap)
     trace.record_reward("trajectory", score, weight)
+    notes_metrics: dict[str, float] = {}
+    if "notes" in verdict and verdict["notes"] is not None:
+        traj_info = info.get("trajectory") or {}
+        raw_ng = int(verdict["notes"])
+        cap_ng = traj_info.get("notes_cap")
+        eff_ng = min(raw_ng, int(cap_ng)) if cap_ng is not None else raw_ng
+        notes_sc = eff_ng / 3.0
+        notes_capped = cap_ng is not None and eff_ng < raw_ng
+        notes_metrics = {
+            "trajectory_notes": float(eff_ng),
+            "trajectory_notes_raw": float(raw_ng),
+            "trajectory_notes_capped": float(notes_capped),
+            "notes_score": notes_sc,
+            "notes_plan": notes_sc,
+        }
+        extra.update({"notes": eff_ng, "notes_raw": raw_ng, "notes_score": notes_sc, "notes_capped": notes_capped})
+        if notes_weight > 0:
+            trace.record_reward("notes", notes_sc, notes_weight)
+        info["judge"] = {"score": notes_sc, "plan": notes_sc, "notes": eff_ng, "notes_raw": raw_ng,
+                         "capped": notes_capped, "source": "trajectory"}
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
         **({"trajectory_condition": float(condition["grade"]), "trajectory_grades_score": grades_score} if condition else {}),
         "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
         **{f"trajectory_{g}": float(verdict[g]) for g in grades},
+        **notes_metrics,
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
     })

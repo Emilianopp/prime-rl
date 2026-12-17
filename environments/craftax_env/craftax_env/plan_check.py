@@ -527,3 +527,42 @@ def fix_plan_places(game: Any, explored: np.ndarray, notes: str) -> tuple[str, l
         fixes.append({"feature": feature, "was": written, "now": new, "line": raw.strip()[:160]})
         out.append(raw[:start] + new + (f" - done when {done}" if done else ""))
     return "\n".join(out), fixes
+
+
+_URGENT_HP_FIX = re.compile(
+    r"\b(?:heal|health|hp|potion|sleep|rest|drink|water|fountain|eat|food|cow|plant|bat|snail|flee|retreat|escape|safe)\b",
+    re.IGNORECASE,
+)
+
+
+def notes_crisis_cap(
+    notes: str | None,
+    plan_lines: list[str],
+    vitals: dict[str, Any],
+    names: list[str],
+) -> tuple[int | None, str]:
+    """Deterministic hard guard for `env.trajectory_notes_grade`: returns (cap, warn).
+    Caps the trajectory judge's `notes` grade at 0 when notes/PLAN are empty, or when the branch ends alive
+    in an urgent crisis (food/drink/energy <= URGENT or HP <= 3) and subgoal 1 ignores it."""
+    if not (notes or "").strip() or not plan_lines:
+        return 0, "empty or missing PLAN in notes"
+    hp = int(vitals.get("health", 9))
+    if hp <= 0:
+        return None, ""
+    food, drink, energy = int(vitals.get("food", 9)), int(vitals.get("drink", 9)), int(vitals.get("energy", 9))
+    urgent = [v for v in ("drink", "food", "energy") if int(vitals.get(v, 9)) <= URGENT]
+    if not urgent and hp > 3:
+        return None, ""
+    subgoals = parse_plan(plan_lines, names)
+    first_text = subgoals[0].goal if subgoals else next((ln.strip() for ln in plan_lines if ln.strip()), "")
+    fixes_vital = (
+        any((_restores(subgoals[0], v) if subgoals else bool(re.search(_VITAL_FIX[v][1], first_text, re.IGNORECASE)))
+            for v in urgent)
+        if urgent else False
+    )
+    fixes_hp = bool(_URGENT_HP_FIX.search(first_text))
+    if urgent and not (fixes_vital or (hp <= 3 and fixes_hp)):
+        return 0, f"URGENT end-state vital crisis (HP {hp}/9, Food {food}/9, Drink {drink}/9, Energy {energy}/9) ignored by subgoal 1"
+    if hp <= 3 and not (fixes_hp or fixes_vital):
+        return 0, f"URGENT end-state critical health (HP {hp}/9, Food {food}/9, Drink {drink}/9, Energy {energy}/9) ignored by subgoal 1"
+    return None, ""

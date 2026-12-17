@@ -88,7 +88,7 @@ from craftax_env.segments import (
 from craftax_env import brief, guide, guide_check, rulebook, turn_log, world
 from craftax_env.adherence import FLOOR_ENTRY, AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
-from craftax_env.plan_check import check_plan, fix_plan_places
+from craftax_env.plan_check import check_plan, fix_plan_places, notes_crisis_cap
 from craftax_env.memory_check import check_memory
 from craftax_env.rules import ConfirmedRules
 from craftax_env.judge import (
@@ -454,6 +454,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
     it with the full-view table."""
+    trajectory_notes_grade: bool = False
+    """trajectory judge: grade each branch's end-of-segment `<notes>` (PLAN + STATE) 0-3 inside the existing
+    trajectory group judge call, routing the normalized `notes` reward (notes / 3) exclusively to `<notes>` tokens
+    instead of running a separate `_grade_notes` call. Deterministic code guards still clamp empty notes or ignored
+    urgent vital/HP crises to 0, and `notes` never enters `trajectory_score`."""
     notes_state: bool = False
     """code_facts: the notes are PLAN and STATE (segments.notes_request_state): the policy writes no `if ... then`
     SURVIVAL rules; STATE is what only this branch knows (work left half done, what failed here, why it left the plan)."""
@@ -487,6 +492,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     check) costs. 1.0 as designed. At step 0 a reply earns +1 in 2% and -1 in 18% (base model) to 50% (trained
     without memory) of its briefs, so writing is worth less than "none" / "keep" (0) until it improves: lower
     this if the policy stops writing."""
+    write_repeat_penalty: float = Field(0.0, ge=0.0, le=1.0)
+    """memory_writer = "policy", world_brief_mode = "board": small penalty for a non-empty slot that is rejected as a
+    repeat, paraphrase, trivial/mob/station landmark, or low-value filler (score 1 / new=false, not contradicted).
+    Keeps honest `keep`/`none` (0.0) strictly above repeat spam (-write_repeat_penalty) and both above hallucinated /
+    contradicted writes (-write_penalty)."""
     write_retry: bool = True
     """memory_writer = "policy": a memory reply the game cannot read (-1) gets one more try with the reason; the
     second reply is the one scored. 13% of the base model's first replies were unreadable (2026-12-15)."""
@@ -780,6 +790,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError('world_brief_mode = "board" needs world_brief')
         if self.trajectory_plan_choice and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_plan_choice needs trajectory_weight > 0")
+        if self.trajectory_notes_grade and (self.trajectory_weight <= 0) and not self.trajectory_keep:
+            raise ValueError("trajectory_notes_grade needs trajectory_weight > 0")
         if self.plan_brief and not (self.world_brief and self.code_facts):
             raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
         if self.memory_writer == "policy" and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
@@ -1107,7 +1119,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                              and cfg.memory_writer == "judge" else None),
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
                                      writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
-                                     written=self._check_writes if cfg.memory_writer == "policy" else None)
+                                     written=self._check_writes if cfg.memory_writer == "policy" else None,
+                                     notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
         self._pay_write(trace)
 
     def _pay_write(self, trace: Any) -> None:
@@ -1252,7 +1265,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             txt, cur_board["lessons"], seen, game_text, played,
                             sample_places, seen_places, limits, sample_ls)
                     if clean is None:
-                        res.update(state="refused", score=float(rej_score), why=why)
+                        slot_sc = -float(cfg.write_penalty) if rej_score < 0 else -float(cfg.write_repeat_penalty)
+                        res.update(state="refused", score=slot_sc, why=why)
                     else:
                         counts[kind] += 1
                         iid = f"{prefix[kind]}{counts[kind]}"
@@ -1310,9 +1324,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             entered = iid in entered_ids
                         res.update(state="judged", score=slot_score, entered=entered, **v)
                     elif v["contradicted"] or v["quality"] == 0:
-                        res.update(state="judged", score=-1.0, entered=False, **v)
+                        res.update(state="judged", score=-float(cfg.write_penalty), entered=False, **v)
                     else:
-                        res.update(state="judged", score=0.0, entered=False, **v)
+                        res.update(state="judged", score=-float(cfg.write_repeat_penalty), entered=False, **v)
                 if win_ms or win_lms or win_lss:
                     await asyncio.to_thread(
                         brief.apply_board_updates, briefs_file,
@@ -1324,7 +1338,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if (row.get("board") or {}).get("state") == "unreadable":
                 continue
             vals = [float((row["slots"].get(k) or {}).get("score") or 0.0) for k in ("milestone", "landmark", "lesson")]
-            raw_sum = sum(v if v >= 0 else v * cfg.write_penalty for v in vals)
+            raw_sum = sum(vals)
             row["score"] = float(max(-2.0 * cfg.write_penalty, min(1.0, raw_sum)))
         return out
 
@@ -1528,7 +1542,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return
         try:
             if self._group_meets():
-                self._rendezvous().mark_gone(key, member)
+                if not cfg.trajectory_notes_grade:
+                    self._rendezvous().mark_gone(key, member)
                 if self.adhering() and cfg.adherence_mode == "judge":
                     self._adherence_rendezvous().mark_gone(key, member)
             if self.trajectory_on() and cfg.state_dir and cfg.tree_depth == 0:
@@ -1549,7 +1564,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 self._mark_gone(task, str(info.get("node_id") or getattr(trace, "id", None) or uuid.uuid4().hex))
                 continue
             jobs = [self._grade_adherence(trace, rendezvous=True), self._grade_trajectory(trace)]
-            if cfg.judge is not None and "judge" not in info:
+            if cfg.judge is not None and "judge" not in info and not cfg.trajectory_notes_grade:
                 jobs.append(self._grade_notes(trace, rendezvous=True))
             await asyncio.gather(*jobs)
             self._save_plan_score(trace)
@@ -1561,7 +1576,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return
         trace = result["trace"]
         jobs = [self._grade_adherence(trace, rendezvous=False)]
-        if self.config.judge is not None:
+        if self.config.judge is not None and not self.config.trajectory_notes_grade:
             jobs.append(self._grade_notes(trace, rendezvous=False))
         await asyncio.gather(*jobs)
         self._judged(result)
@@ -1578,7 +1593,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
     async def _notes_group(self, done: list[dict[str, Any]]) -> None:
         cfg = self.config
-        if cfg.judge is None:
+        if cfg.judge is None or cfg.trajectory_notes_grade:
             return
         with_notes = [r for r in done if (r["trace"].info.get("craftax") or {}).get("notes")]
         for r in done:
@@ -1648,7 +1663,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 apply_trajectory(r["trace"], verdicts[i], weight=cfg.trajectory_weight, timing=timing,
                                  episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition,
                                  search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
-                                 grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap)
+                                 grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap,
+                                 notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):
@@ -2707,6 +2723,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     info["trajectory"]["guide_check"] = guide_check.check_text(
                         game, guide_track["floor"], guide_track["start"], guide_check.state(game), guide_track["descents"],
                         guide_track["sleeps"], len(deaths) + ended_dead)
+                if cfg.trajectory_notes_grade:
+                    cap, warn = notes_crisis_cap(notes, sections["PLAN"], game.snapshot()["vitals"], glyph.achievement_names())
+                    info["trajectory"]["notes_end"] = (notes or "").strip()[:900]
+                    if cap is not None:
+                        info["trajectory"]["notes_cap"] = cap
+                    if warn:
+                        info["trajectory"]["notes_warn"] = warn
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {
