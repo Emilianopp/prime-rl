@@ -42,11 +42,11 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 
 ## Core 2×2 Matrix (All Non-Guided, `SEGMENT_TURNS = 40`)
 
-Config presets in `jobs/worldmem-1217/` (3-tier judge chain: **`claude_cli:haiku` → `openai:gemini-3.5-flash-lite` → `codex_cli:gpt-6-luna`**, balanced 2+2 across two Claude accounts so each account serves one `mem40` + one `nomem40` run):
-- `x-fz-nomem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes (`PLAN+STATE`) only — Claude Account 1 (`~/.claude_judge_token`)
-- `x-fz-mem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes + Single-World Board (`world_brief_mode=board`) — Claude Account 2 (`~/.claude_judge_token2`)
-- `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only — Claude Account 2 (`~/.claude_judge_token2`)
-- `x-tr-mem40.txt`: Trained (GRPO), Notes + Single-World Board (`world_brief_mode=board`) — Claude Account 1 (`~/.claude_judge_token`)
+Config presets in `jobs/worldmem-1217/` (3-tier judge chain: **`claude_cli:haiku` → `codex_cli:gpt-6-luna` → `openai:gemini-3.5-flash-lite`**, split across Mila and UdeM Claude accounts):
+- `x-tr-mem40.txt`: Trained (GRPO), Notes + Single-World Board (`world_brief_mode=board`) — Mila (`~/.claude_judge_token`)
+- `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only — UdeM (`~/.claude_judge_token2`)
+- `x-fz-mem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes + Single-World Board (`world_brief_mode=board`) — UdeM (`~/.claude_judge_token2`)
+- `x-fz-nomem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes (`PLAN+STATE`) only — UdeM (`~/.claude_judge_token2`)
 
 ## Offline Rubric Calibration (2026-12-17, `gemini-3.5-flash-lite`)
 
