@@ -1024,13 +1024,15 @@ rewording, or minor restatement of an existing MILESTONE, LANDMARK, or LESSON in
 "new": false and score <= 1. (Compare strictly against WORLD MEMORY now; ignore sibling proposals in this call \
 when judging "new".)
 - "useful": true only if future tries on THIS map will benefit from knowing it (not generic filler like "keep \
-vitals up" or "explore carefully", not a trivial common tile like a single tree, grass, stone, or empty floor, and \
-NOT a basic game mechanic already printed in CONFIRMED RULES such as "DO on tree gives wood" or "DO on grass rarely \
-gives saplings" — LESSONS must capture map-specific routes, hazards, combat outcomes, or discoveries beyond \
-CONFIRMED RULES).
+vitals up" or "explore carefully", not a trivial common tile like a single tree, grass, stone, or empty floor, not \
+a trivial one-tile wall/stone bump right beside the start, not incoherent or stuttering text like "west west west", \
+and NOT a basic game mechanic already printed in CONFIRMED RULES such as "DO on tree gives wood" or "DO on grass \
+rarely gives saplings" — LESSONS must capture meaningful map-specific routes, hazards, combat outcomes, or \
+discoveries beyond CONFIRMED RULES).
 - "contradicted": true only if the logs, records, or full view show the OPPOSITE (wrong coordinate for a feature, \
-ladder where none exists, event/death that did not happen, false game mechanic). A vague or ungrounded claim is NOT \
-contradicted unless the evidence actually contradicts it.
+ladder where none exists, MILESTONE for floor N+1 naming a ladder on the wrong floor, event/death that did not \
+happen, false game mechanic). A vague or ungrounded claim is NOT contradicted unless the evidence actually \
+contradicts it.
 - "duplicate_of": null, OR the id of an EARLIER proposed item of the same kind in this call (e.g. "L1" or "S1") \
 that says essentially the same landmark or lesson — so both siblings can still be fairly scored while only one copy \
 is stored.

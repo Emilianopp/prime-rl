@@ -60,9 +60,13 @@ def test_board_write_parsing_and_deterministic_checks(tmp_path):
     # bare (r,c) gets normalized to default_floor
     ok_bare, _, _ = brief.check_board_landmark("(11,13): coal deposit", [], seen, game, default_floor=0)
     assert ok_bare == "F0 (11,13): coal deposit"
-    # player-built station refused (0), enchantment table allowed
+    # player-built station refused (0), enchantment table allowed, moving mobs & trivial terrain refused (0)
     assert brief.check_board_landmark("F0 (11,13): crafting table", [], seen, game)[0] is None
     assert brief.check_board_landmark("F0 (11,13): furnace next to stone", [], seen, game)[0] is None
+    assert brief.check_board_landmark("F0 (11,13): zombie (hostile mob)", [], seen, game)[:2] == (None, 0)
+    assert brief.check_board_landmark("F0 (11,13): cow for food", [], seen, game)[:2] == (None, 0)
+    assert brief.check_board_landmark("F1 (20,22): stone vein", [], seen, game)[:2] == (None, 0)
+    assert brief.check_board_landmark("F0 (11,13): tree", [], seen, game)[:2] == (None, 0)
     assert brief.check_board_landmark("F3 (15,15): ice enchantment table", [], seen, game)[0] == "F3 (15,15): ice enchantment table"
     # unseen coordinate -> score -1
     bad_lm, bad_sc, bad_why = brief.check_board_landmark("F0 (45,45): diamond vein", [], seen, game)

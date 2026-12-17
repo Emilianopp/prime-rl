@@ -364,6 +364,17 @@ repeating earlier tries' mistakes.
 _FLOOR_PLACE = re.compile(r"\bF\s*(\d)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
 _ENCHANT_TABLE = re.compile(r"\b(?:ice|fire)?\s*enchant(?:ment|ing)?\s+table\b", re.IGNORECASE)
 _PLAYER_STATION = re.compile(r"\b(?:crafting\s+table|table|furnace)\b", re.IGNORECASE)
+_PERM_LANDMARK = re.compile(
+    r"\b(?:ladder|down[- ]?ladder|up[- ]?ladder|chest|fountain|enchant(?:ment|ing)?\s+table|"
+    r"coal|iron|diamond|sapphire|ruby|lava|water)\b",
+    re.IGNORECASE,
+)
+_MOVING_MOB = re.compile(
+    r"\b(?:zombie|skeleton|cow|orc|gnome|bat|snail|slime|kobold|lizard|knight|archer|troll|"
+    r"pigman|elemental|necromancer|deep\s+thing|mob|creature|monster)\b",
+    re.IGNORECASE,
+)
+_TRIVIAL_TILE = re.compile(r"\b(?:tree|trees|grass|sand|path|stone|stones|wall|walls)\b", re.IGNORECASE)
 _LM_STOP = frozenset({"the", "a", "an", "at", "on", "to", "of", "for", "in", "by", "and", "or", "is", "was", "near",
                       "from", "with", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"})
 
@@ -541,6 +552,11 @@ def check_board_landmark(
         return None, 0, "the place of the request's example"
     if _is_player_station(clean):
         return None, 0, "player-built tables and furnaces are branch-specific, not world landmarks"
+    if not _PERM_LANDMARK.search(clean):
+        if _MOVING_MOB.search(clean):
+            return None, 0, "moving creatures are not permanent map landmarks"
+        if _TRIVIAL_TILE.search(clean):
+            return None, 0, "common terrain (tree/stone/wall/grass) is not a world landmark"
     if unseen := _unseen_coords(clean, seen_text):
         return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
     if wrong := ladders_wrong(clean, game_text):

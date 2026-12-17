@@ -1272,24 +1272,42 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 win_ms: str | None = None
                 win_lms: list[str] = []
                 win_lss: list[str] = []
+                # Select highest-quality distinct landmarks/lessons to persist (at most 2 per kind per group call so
+                # one step of similar sibling branches cannot flood all 6 slots at once). All passing siblings still
+                # receive their full order-invariant reward below.
+                lm_cands = sorted(
+                    ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
+                     if kind == "landmark" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
+                    key=lambda x: -x[0],
+                )
+                entered_ids: set[str] = set()
+                for _, iid, clean in lm_cands:
+                    if len(win_lms) >= 2:
+                        break
+                    if not brief._landmark_dup(clean, win_lms):
+                        win_lms.append(clean)
+                        entered_ids.add(iid)
+                ls_cands = sorted(
+                    ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
+                     if kind == "lesson" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
+                    key=lambda x: -x[0],
+                )
+                for _, iid, clean in ls_cands:
+                    if len(win_lss) >= 2:
+                        break
+                    if not brief._lesson_dup(clean, win_lss, share=0.45):
+                        win_lss.append(clean)
+                        entered_ids.add(iid)
                 for iid, b, kind, clean in ask_items:
                     v = by_id[iid]
                     res = out[b]["slots"][kind]
                     if v["passes"]:
                         slot_score = 1.0 if v["quality"] >= 3 else 0.5
-                        entered = False
-                        if kind == "milestone":
-                            if iid == best_ms_id:
-                                win_ms = clean
-                                entered = True
-                        elif kind == "landmark":
-                            if v["duplicate_of"] is None:
-                                win_lms.append(clean)
-                                entered = True
+                        if kind == "milestone" and iid == best_ms_id:
+                            win_ms = clean
+                            entered = True
                         else:
-                            if v["duplicate_of"] is None:
-                                win_lss.append(clean)
-                                entered = True
+                            entered = iid in entered_ids
                         res.update(state="judged", score=slot_score, entered=entered, **v)
                     elif v["contradicted"] or v["quality"] == 0:
                         res.update(state="judged", score=-1.0, entered=False, **v)
