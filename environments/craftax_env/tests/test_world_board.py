@@ -1,0 +1,314 @@
+"""Tests for craftax-4b-worldmem: additive single-world collaborative memory (`world_brief_mode = "board"`),
+clean PLAN+STATE notes without rule_book, non-guided `plan_next`, and `trajectory_plan_choice`."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from craftax_env import brief, glyph, segments
+from craftax_env.adherence import FLOOR_ENTRY
+from craftax_env.plan_check import check_plan
+from craftax_env.trajectory import CraftaxMemoryWriter, CraftaxTrajectoryJudge, judge_trajectory_group
+from crafter_env.capi import CrafterJudgeConfig
+from crafter_env.judge import GroupRendezvous
+
+from test_segments import ACTIONS, FakeTrace, make
+
+PLAN_STATE_NOTES = """\
+<notes>
+PLAN:
+1. collect_wood from trees nearby - done when Wood:3
+2. place_table on open grass - done when table placed
+STATE:
+west path blocked by water
+</notes>"""
+
+
+def test_board_write_parsing_and_deterministic_checks(tmp_path):
+    # parsing: clean, markdown/plural, omitted slot -> "", keep/none -> "", unreadable -> None
+    got = segments.read_board_write(
+        "<memory>\n**MILESTONE:** enter_dungeon: find open ladder.\n"
+        "LANDMARKS: - F0 (12,14): coal vein\n"
+        "LESSON: none\n</memory>"
+    )
+    assert got == {"milestone": "enter_dungeon: find open ladder.", "landmark": "F0 (12,14): coal vein", "lesson": ""}
+    assert segments.read_board_write("<memory>\nMILESTONE: keep\nLANDMARK: F1 (9,8): fountain\n</memory>") == {
+        "milestone": "", "landmark": "F1 (9,8): fountain", "lesson": "",
+    }
+    assert segments.read_board_write("<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>") == {
+        "milestone": "", "landmark": "", "lesson": "",
+    }
+    assert segments.read_board_write("I will walk east and look around.") is None
+    assert segments.read_board_write("", "MILESTONE: keep\nLANDMARK: none\nLESSON: none") == {
+        "milestone": "", "landmark": "", "lesson": "",
+    }
+
+    # board request has no guide-specific "4 spare wood"
+    req_f0 = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon", open_tools=["make_stone_pickaxe"])
+    assert "4 spare wood" not in req_f0 and "There is no milestone yet" in req_f0 and "(here: enter_dungeon)" in req_f0
+    req_f1 = segments.board_write_request("MILESTONE: enter_gnomish_mines: kill 8.", has_milestone=True, next_floor="enter_gnomish_mines", open_tools=[])
+    assert "Rewrite ONLY if" in req_f1 and "F1 (29,18): fountain" in req_f1
+
+    # landmark checks: permanent features pass, player stations rejected, enchantment table passes, unseen -> -1, dup -> 0
+    seen = "I stood at F0 (10,12) and F1 (20,22) and F3 (15,15)"
+    game = "F1 (Dungeon); down-ladder closed, 0/8 kills, at F1 (22,22)\n- ladder up: F1 (19,20)"
+    ok, sc, why = brief.check_board_landmark("F0 (11,13): iron vein", [], seen, game, default_floor=0)
+    assert ok == "F0 (11,13): iron vein" and sc == 0 and why == ""
+    # bare (r,c) gets normalized to default_floor
+    ok_bare, _, _ = brief.check_board_landmark("(11,13): coal deposit", [], seen, game, default_floor=0)
+    assert ok_bare == "F0 (11,13): coal deposit"
+    # player-built station refused (0), enchantment table allowed
+    assert brief.check_board_landmark("F0 (11,13): crafting table", [], seen, game)[0] is None
+    assert brief.check_board_landmark("F0 (11,13): furnace next to stone", [], seen, game)[0] is None
+    assert brief.check_board_landmark("F3 (15,15): ice enchantment table", [], seen, game)[0] == "F3 (15,15): ice enchantment table"
+    # unseen coordinate -> score -1
+    bad_lm, bad_sc, bad_why = brief.check_board_landmark("F0 (45,45): diamond vein", [], seen, game)
+    assert bad_lm is None and bad_sc == -1 and "(45,45)" in bad_why
+    # wrong ladder -> score -1
+    wl, wl_sc, _ = brief.check_board_landmark("F1 (19,20): ladder down to F2", [], seen, game)
+    assert wl is None and wl_sc == -1
+    # duplicate landmark (exact or within 2 tiles + same feature) -> 0
+    assert brief.check_board_landmark("F0 (12,14): iron vein", ["F0 (11,13): iron vein"], seen, game)[:2] == (None, 0)
+    # different feature nearby passes
+    assert brief.check_board_landmark("F0 (12,14): water lake", ["F0 (11,13): iron vein"], seen, game)[0] is not None
+
+    # lesson checks: valid passes, dup refused, unseen coord -> -1, fake turn count -> 0
+    ls_ok, _, _ = brief.check_board_lesson("Orcs on F1 hit hard; heal above 6 HP before engaging.", [], seen, game, played_turns=40)
+    assert ls_ok is not None
+    assert brief.check_board_lesson("Orcs on F1 hit hard; heal above 6 HP before fighting.", [ls_ok], seen, game, played_turns=40)[:2] == (None, 0)
+    assert brief.check_board_lesson("Stuck for 88 turns near F0 (10,12) trying to mine.", [], seen, game, played_turns=40)[:2] == (None, 0)
+    assert brief.check_board_lesson("Zombie ambushed me at F0 (45,45) at night.", [], seen, game, played_turns=40)[:2] == (None, -1)
+
+    # apply_board_updates: additive merge, shallow-floor landmark evicted first, no milestone regression
+    bf = brief.open_briefs(str(tmp_path), 7)
+    names = glyph.achievement_names()
+    limits = brief.BoardLimits(max_landmarks=2, max_lessons=2)
+    r1 = brief.apply_board_updates(
+        bf, milestone="enter_gnomish_mines: kill 8 on F1.",
+        landmarks=["F0 (10,12): down-ladder", "F1 (20,22): fountain"],
+        lessons=["Orcs hit hard on F1.", "Drink at fountains before fights."],
+        reached={"enter_dungeon"}, names=names, limits=limits, node="n1",
+    )
+    assert r1["changed"] and r1["version"] == 1 and r1["landmarks"] == 2 and r1["lessons"] == 2
+    # try regressing milestone back to enter_dungeon + add a 3rd landmark on F1 -> F0 landmark evicted, milestone kept
+    r2 = brief.apply_board_updates(
+        bf, milestone="enter_dungeon: go down from F0.",
+        landmarks=["F1 (22,22): chest"],
+        lessons=["Place torches before exploring dark rooms."],
+        reached={"enter_dungeon"}, names=names, limits=limits, node="n2",
+    )
+    assert r2["changed"] and not r2["milestone"] and r2["landmarks"] == 1 and r2["lessons"] == 1
+    board = brief.board_of(bf.read())
+    assert board["milestone"].startswith("enter_gnomish_mines")
+    assert board["landmarks"] == ["F1 (20,22): fountain", "F1 (22,22): chest"]
+    assert len(board["lessons"]) == 2 and "torches" in board["lessons"][-1]
+    rendered = bf.read()["text"]
+    assert "MILESTONE:" in rendered and "LANDMARKS:" in rendered and "LESSONS:" in rendered
+
+
+def test_nonguided_plan_next_and_clean_plan_state_notes():
+    game = glyph.CraftaxGame(7, None)
+    explored = np.zeros(np.asarray(game.state.map).shape, dtype=bool)
+    explored[0] |= game.visible()[1]
+    # Make east half unexplored so directed search works
+    explored[0, :, explored.shape[2] // 2:] = False
+
+    # Guided=True blocks ladder search on F0 without F0_KIT (stone pickaxe + stone sword)
+    guided_search = check_plan(game, explored, ["1. search for the down-ladder east - done when ladder seen"], next_check=True, guided=True)
+    assert guided_search.next == 0.0 and "comes before the ladder" in guided_search.next_why
+
+    # Guided=False does NOT force F0_KIT: both searching for ladder AND starting tool progression pass!
+    ng_search = check_plan(game, explored, ["1. search for the down-ladder east - done when ladder seen"], next_check=True, guided=False)
+    assert ng_search.next == 1.0 and ng_search.next_kind == "search"
+
+    # Make sure a tree is seen so wood supply passes
+    from craftax_env import world
+    trees = np.argwhere(world._feature_mask(game, 0, "tree"))
+    explored[0, trees[0][0], trees[0][1]] = True
+    ng_wood = check_plan(game, explored, ["1. collect_wood from trees - done when Wood:3"], next_check=True, guided=False)
+    assert ng_wood.next == 1.0 and ng_wood.next_kind == "supply"
+
+    # Multi-thing subgoal 1 and ignored urgent vital still score 0 under guided=False
+    assert check_plan(game, explored, ["1. collect_wood and make_wood_pickaxe - done when pickaxe"], next_check=True, guided=False).next == 0.0
+    game.state = game.state.replace(player_energy=game.state.player_energy * 0 + 1)
+    assert check_plan(game, explored, ["1. collect_wood from trees - done when Wood:3"], next_check=True, guided=False).next == 0.0
+    assert check_plan(game, explored, ["1. sleep in a safe spot - done when Energy:9"], next_check=True, guided=False).next == 1.0
+
+    # PLAN_PROMPT alignment + STATE without rule_book mention
+    prompt = segments.notes_request_state(segments.plan_prompt_next(segments.PLAN_PROMPT_NO_FINDINGS), has_rule_book=False)
+    assert "FINDINGS:" not in prompt and "SURVIVAL" not in prompt and "[Rule ...]" not in prompt
+    assert "ONE single concrete step" in prompt and "lowest urgent vital" in prompt and "STATE:" in prompt
+
+
+class BoardWritingPlayer:
+    def __init__(self, memory):
+        self.received, self.systems, self.memory = [], [], memory
+
+    def interaction(self, task):
+        from contextlib import asynccontextmanager
+
+        player = self
+
+        @asynccontextmanager
+        async def run():
+            player.systems.append(task.data.system_prompt)
+            trace = FakeTrace(f"seg{len(player.systems)}")
+
+            class Interaction:
+                def __init__(self):
+                    self.trace, self.n = trace, 0
+
+                async def turn(self, message=None):
+                    player.received.append(message)
+                    if message.startswith("MEMORY."):
+                        reply = player.memory
+                    elif message.startswith("MEMORY, still:"):
+                        reply = "<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>"
+                    elif message.startswith("END OF SEGMENT"):
+                        reply = PLAN_STATE_NOTES
+                    else:
+                        reply = ACTIONS[self.n % len(ACTIONS)]
+                        self.n += 1
+                    return SimpleNamespace(last_reply=reply, terminated=False)
+
+            yield Interaction()
+
+        return run()
+
+
+def test_board_end_to_end_every_segment_and_judge_filtering_and_plan_choice(tmp_path, monkeypatch):
+    cfg = dict(
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group",
+        trajectory_weight=1.0, trajectory_full=True, trajectory_plan_choice=True,
+        world_brief=True, world_brief_mode="board", world_board_min_score=2,
+        memory_writer="policy", write_weight=0.5, write_penalty=0.25,
+        plan_brief=True, plan_next=True,
+    )
+    task, env = make(tmp_path, **cfg)
+    seed = int(task.data.info["seed"])
+
+    # Pre-seed an existing standing milestone (even with no ladder/milestone news, board mode MUST still ask at segment end!)
+    bf = brief.open_briefs(env.config.state_dir, seed)
+    brief.apply_board_updates(bf, milestone="enter_dungeon: find the open ladder on F0.", node="init")
+
+    player = BoardWritingPlayer("<memory>\nMILESTONE: keep\nLANDMARK: F0 (20,20): coal vein\nLESSON: water blocks movement on F0.\n</memory>")
+    out = asyncio.run(env.play_segment(task, player))
+
+    # System prompt showed WORLD MEMORY at start; memory write asked at segment end; notes_format == 1.0 for PLAN+STATE
+    assert "WORLD MEMORY (shared across all tries on this map)" in player.systems[0]
+    assert "MILESTONE: enter_dungeon: find the open ladder on F0." in player.systems[0]
+    assert player.received[-1].startswith("MEMORY.") and "LANDMARK:" in player.received[-1]
+    assert out["write"]["mode"] == "board" and out["write"]["slots"]["landmark"]["state"] == "candidate"
+    assert out["trace"].metrics["notes_format"] == 1.0
+
+    # Verify unreadable reply triggers retry once and recovers
+    retry_task, retry_env = make(tmp_path / "retry", **cfg)
+    bad_player = BoardWritingPlayer("I forgot the headers completely.")
+    out_r = asyncio.run(retry_env.play_segment(retry_task, bad_player))
+    assert any(m.startswith("MEMORY, still:") for m in bad_player.received)
+    assert out_r["write"]["board"]["state"] == "ok" and out_r["write"]["retried"]
+
+    # Verify trajectory judge prompt carries plan_choice check and WORLD MEMORY header
+    traj_msgs = []
+    board_msgs = []
+
+    async def fake_grade(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        traj_msgs.append(messages)
+        grades = [{"branch": lbl, "worked_on": "wood", "advance": 2, "choice": 3, "waste": 2, "safety": 3, "prospect": 3}
+                  for lbl in "ABC"]
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps({"verdicts": grades}))), usage=None)
+
+    async def fake_board_judge(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        board_msgs.append(messages)
+        # L1 (branch A): high-value score 3; S1 (branch A): good score 2;
+        # L2 (branch B): duplicate of L1, still score 3 (order-invariant reward!); S2 (branch B): contradicted score 0
+        answer = {
+            "items": [
+                {"id": "L1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "real iron"},
+                {"id": "S1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 2, "why": "good hazard note"},
+                {"id": "L2", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": "L1", "score": 3, "why": "same iron"},
+                {"id": "S2", "grounded": False, "new": True, "useful": False, "contradicted": True, "duplicate_of": None, "score": 0, "why": "no dragon here"},
+            ],
+            "best_milestone": None,
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(answer))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", fake_grade)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_board_judge)
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+
+        def record_reward(self, name, score, weight):
+            self.rewards[name], self.weights[name] = score, weight
+
+        def record_metrics(self, metrics):
+            self.metrics.update(metrics)
+
+    shared = {
+        "turn_log": "t0 F0 (10,12) HP9 | MOVE_RIGHT: moved", "record_end": "GAME RECORD end",
+        "plan": "1. collect_wood from trees", "survival": "west blocked", "notes_state": True,
+        "places": "KNOWN PLACES: iron F0 (12,12)", "next_step": "make_wood_pickaxe",
+        "table": "open achievements table", "seed": seed,
+        "brief": {"text": bf.read()["text"], "version": bf.read()["version"], "mode": "board"},
+        "plan_choice": {"valid": True, "kind": "supply", "why": "", "line": "game check at segment start: subgoal 1 is VALID and actionable now (supply)"},
+    }
+    branch_writes = [
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "candidate", "score": 0, "text": "F0 (12,12): iron deposit"},
+            "lesson": {"state": "candidate", "score": 0, "text": "Water west of F0 (10,12) blocks movement; go north."},
+        }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "candidate", "score": 0, "text": "F0 (12,12): iron ore vein"},
+            "lesson": {"state": "candidate", "score": 0, "text": "A fire dragon attacked me on the Overworld."},
+        }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0},
+            "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "none", "score": 0},
+        }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+    ]
+    traces = [Trace({"node_id": f"n-{i}", "parent": "p0", "group_key": "p0", "depth": 2, "record_before": "start",
+                     "turns": 40, "turns_lost_of": 40, "trajectory": dict(shared), "write": w})
+              for i, w in enumerate(branch_writes)]
+
+    rendezvous = GroupRendezvous(str(tmp_path / "groups"), size=3, timeout_s=30, poll_s=0.05)
+
+    async def run_group():
+        async def one(t):
+            await judge_trajectory_group(
+                rendezvous, CraftaxTrajectoryJudge(CrafterJudgeConfig(model="stub")), t,
+                weight=1.0, gate=None, episode_log=None, written=env._check_writes,
+            )
+            env._pay_write(t)
+        await asyncio.gather(*(one(t) for t in traces))
+
+    asyncio.run(run_group())
+
+    # Trajectory judge saw PLAN_CHOICE_RULES + WORLD MEMORY header
+    assert len(traj_msgs) == 1
+    assert "Following the plan and world memory" in traj_msgs[0]
+    assert "subgoal 1 is VALID and actionable now" in traj_msgs[0]
+    assert "The WORLD MEMORY every branch read" in traj_msgs[0]
+
+    # Board judge ran once; rewards are order-invariant & clipped; shared store merged only non-duplicate passing entries
+    assert len(board_msgs) == 1
+    # A: landmark (+1.0) + lesson (+0.5) -> clipped to +1.0
+    assert traces[0].rewards["write"] == 1.0
+    # B: duplicate landmark (+1.0) + contradicted lesson (-0.25) -> +0.75 (not penalized by sibling order!)
+    assert traces[1].rewards["write"] == pytest.approx(0.75)
+    # C: all keep/none -> 0.0
+    assert traces[2].rewards["write"] == 0.0 and traces[2].metrics["write_board_keep"] == 1.0
+
+    # Shared board persisted exactly 1 iron landmark + 1 valid lesson (contradicted lesson & duplicate landmark stayed out!)
+    updated = brief.board_of(bf.read())
+    assert len(updated["landmarks"]) == 1 and "iron" in updated["landmarks"][0]
+    assert len(updated["lessons"]) == 1 and "Water west" in updated["lessons"][0]
+    assert not any("dragon" in x for x in updated["lessons"])

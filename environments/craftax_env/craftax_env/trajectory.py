@@ -113,7 +113,7 @@ turn log. Use the whole scale when the branches differ, and give branches that p
 
 == The plan every branch was given (the agent wrote it at the end of the previous segment) ==
 PLAN:
-{plan}
+{plan}{plan_check_start}
 SURVIVAL:
 {survival}
 
@@ -143,7 +143,7 @@ state called for (drinking at 1/9, fleeing at low health).
 - waste (0-3): the turns that changed nothing and could have been avoided (the same blocked move or failed craft \
 again and again, walking back and forth, standing still). A move blocked once, or a search that found nothing, is \
 not waste.
-  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}
+  0 = most of the segment; 1 = a large part; 2 = some; 3 = almost none.{depth_rules}{condition_rules}{light_rules}{full_rules}{guide_rules}{rule_rules}{plan_choice_rules}
 
 Answer with JSON only: {"verdicts": [{"branch": "A", "worked_on": "...", {answer_keys}}, ...]}, \
 one verdict per branch."""
@@ -430,6 +430,27 @@ BRIEF_START = """
 
 == The world brief every branch read: the long-term goal of this world, written after an earlier call ==
 {brief}"""
+BOARD_START = """
+
+== The WORLD MEMORY every branch read: shared across all tries on this map (MILESTONE, LANDMARKS, LESSONS) ==
+{brief}"""
+PLAN_CHOICE_RULES = """
+
+Following the plan and world memory (env.trajectory_plan_choice — OVERRIDES earlier choice rules where they conflict):
+- Check the game's start-of-segment check right under PLAN above, and each branch's "code check of the plan's subgoals".
+- When subgoal 1 is VALID and actionable at the start:
+  * choice = 3: the branch works directly on subgoal 1 (moving to subgoal 2 once subgoal 1 is done), OR handles an \
+urgent survival crisis first (food/drink/energy <= 2, HP <= 3, or an immediate hostile) and then returns to the plan, \
+OR opportunistically takes a high-value find right beside it (open ladder, chest) or adapts when its log shows subgoal 1 \
+is genuinely blocked.
+  * choice <= 2: the branch does other useful work, but ignores or abandons a valid, unblocked subgoal 1 with no \
+survival reason or obstacle shown in its log.
+  * choice <= 1: it wanders, repeats already-unlocked work, or chases a detour while ignoring a valid subgoal 1.
+- When subgoal 1 is NOT valid (or missing / already done): grade choice on whether the branch picks the best actionable \
+step toward the WORLD MEMORY milestone, open achievements, or way down (never reward following a broken plan).
+- WORLD MEMORY use (when shown above): acting on a relevant LANDMARK or LESSON from WORLD MEMORY supports choice = 3; \
+repeating a documented mistake or walking into a documented dead-end/hazard when WORLD MEMORY warned against it caps \
+choice at 2."""
 
 # --- the memory writer: a second call after the grades (env.rule_book / env.world_brief) -----------------------
 # One call that grades and writes proposed no rule in 67 sibling groups (Codex, 2026-12-14); the same evidence in
@@ -639,10 +660,14 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
         shared = infos[0]["trajectory"]
         depth, table = shared.get("depth"), shared.get("table")
         ruled, briefed = "rules" in shared, "brief" in shared
+        brief_tpl = BOARD_START if briefed and shared["brief"].get("mode") == "board" else BRIEF_START
+        plan_choice = shared.get("plan_choice")
+        plan_check_start = f"\n-- {plan_choice['line']} --" if plan_choice else ""
         return super().build_messages(
             n=len(infos), guide=CF_GUIDE_TOLD + FULL_GUIDE_TOLD if guided else CF_GUIDE + (FULL_GUIDE if table else ""),
             record_before=infos[0].get("record_before") or "(not recorded)",
-            plan=shared["plan"], survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
+            plan=shared["plan"], plan_check_start=plan_check_start,
+            survival=shared["survival"], places=shared["places"], next_step=shared["next_step"],
             depth_start=DEPTH_START.format(depth=depth) if depth else "",
             depth_rules=(DEPTH_RULES_GUIDE if guided else DEPTH_RULES) if depth else "",
             guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
@@ -651,7 +676,8 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
             light_rules=LIGHT_RULES if _light_shown(infos) else "",
             table_start=TABLE_START.format(table=table) if table else "", full_rules=FULL_RULES if table else "",
             rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "", rule_rules=RULE_RULES if ruled else "",
-            brief_start=BRIEF_START.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
+            brief_start=brief_tpl.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
+            plan_choice_rules=PLAN_CHOICE_RULES if plan_choice else "",
             answer_keys=", ".join(f'"{g}": 0' for g in grades), branches="\n\n".join(_branch_blocks(infos))
         ).replace(*_notes_label(shared), 1)
 
@@ -956,6 +982,128 @@ async def pick_brief(judge: CraftaxMemoryWriter, infos: list[dict[str, Any]], br
         out.append({"score": 1 if best else -1 if v.get("contradicted") is True else 0,
                     **{k: v.get(k) for k in ("milestone", "blockers", "contradicted", "usable", "new", "why")}})
     return out
+
+
+# --- additive single-world collaborative board judge (`world_brief_mode = "board"`) ------------
+BOARD_CHECK = """\
+You are reviewing proposed updates to the SHARED WORLD MEMORY of one Craftax world (one map). The {n} branches \
+below started from the same saved game and each played its own segment. At the end of its segment, each branch \
+may propose at most one line per slot:
+- MILESTONE (ids M1, M2, ...): updates the world's next long-term goal (the next floor or main tool this world \
+has not reached, and its ladder place if known).
+- LANDMARK (ids L1, L2, ...): adds a newly discovered PERMANENT map feature on this world (`F<floor> (row,col): ...`: \
+down-ladder, chest, fountain, enchantment table, coal/iron/diamond/sapphire/ruby vein, key water/lava barrier; NOT \
+player-built tables or furnaces).
+- LESSON (ids S1, S2, ...): adds a concise world/floor lesson learned from what actually happened in that branch \
+(hazards, combat/survival findings, blocked routes, or what worked here).
+
+Your scores BOTH filter which entries enter the shared WORLD MEMORY (only items with score >= {min_score} that are \
+grounded, new, and not contradicted enter) AND train the agent to write better memory.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== Places the game gave every branch ==
+{places}{table_start}
+
+{branches}
+
+== WORLD MEMORY now (what every branch already read) ==
+{current}
+
+== Proposed memory updates ==
+{items}
+
+For EACH proposed item (M*, L*, S*) return:
+- "grounded": true only if that branch's own turn log, records, or full view supports it (the branch saw the \
+landmark or experienced the event/obstacle behind the lesson, or the milestone matches the furthest branch's state).
+- "new": true only if it adds useful information NOT already present in WORLD MEMORY now (a paraphrase or an \
+already-listed place/lesson is false). Compare against WORLD MEMORY now, NOT against sibling proposals in this call.
+- "useful": true only if future tries on THIS map will benefit from knowing it (not generic filler like "keep \
+vitals up" or "explore carefully", and not a trivial common grass/tree tile on F0).
+- "contradicted": true only if the logs, records, or full view show the OPPOSITE (wrong coordinate for a feature, \
+ladder where none exists, event/death that did not happen, false game mechanic). A vague or ungrounded claim is NOT \
+contradicted unless the evidence actually contradicts it.
+- "duplicate_of": null, OR the id of an EARLIER proposed item of the same kind in this call (e.g. "L1" or "S1") \
+that says essentially the same landmark or lesson — so both siblings can still be fairly scored while only one copy \
+is stored.
+- "score" (integer 0-3):
+  0 = contradicted/false, or hallucinated place/event that would mislead future tries;
+  1 = not worth storing: already in WORLD MEMORY, generic filler, trivial, or not supported by the branch's log;
+  2 = good (enters memory): grounded, new, and genuinely useful for later tries on this map (real ore/water/fountain \
+landmark, concrete blocked route, or grounded hazard/tactic lesson);
+  3 = high-value (enters memory): grounded, new, and high-impact (down-ladder location, chest/enchantment table/gem, \
+needed milestone update, or a specific survival/combat lesson directly from a real death or major blocker).
+- "why": one short sentence explaining the score.
+
+Also return "best_milestone": the id (e.g. "M1") of the single best MILESTONE proposal that passes (grounded, new, \
+not contradicted, score >= {min_score}), or null if no milestone proposal passes (or none were proposed).
+
+Answer with JSON only: {{"items": [{{"id": "L1", "grounded": true, "new": true, "useful": true, "contradicted": false, "duplicate_of": null, "score": 3, "why": "..."}}, ...], "best_milestone": null}}"""
+
+
+async def check_board(
+    judge: CraftaxMemoryWriter,
+    infos: list[dict[str, Any]],
+    items: list[tuple[str, int, str, str]],
+    current: str,
+    *,
+    min_score: int = 2,
+    gate: asyncio.Semaphore | None,
+    price: tuple[float, float, float] | None,
+    costs: list | None,
+    effort: str | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None] | None:
+    """Score proposed single-world board updates in one judge call.
+    `items`: [(id, branch_idx, kind, text), ...] where kind in ("milestone", "landmark", "lesson").
+    Returns ({id: verdict_dict}, best_milestone_id) or None if the judge call failed."""
+    shared = infos[0]["trajectory"]
+    table = shared.get("table")
+    frame = _check_frame(infos)
+    frame["guide"] = CF_GUIDE + (FULL_GUIDE if table else "")
+    frame["table_start"] = TABLE_START.format(table=table) if table else ""
+    listed = "\n".join(f"{iid}. [{kind.upper()}] proposed by branch {LABELS[b]}: {txt}"
+                       for iid, b, kind, txt in items)
+    prompt = _fill(BOARD_CHECK, **frame, current=current or "(none yet)", items=listed, min_score=str(min_score))
+    answer = await _check_call(judge, prompt, gate=gate, price=price, costs=costs, effort=effort)
+    if answer is None:
+        return None
+    by_id: dict[str, dict[str, Any]] = {}
+    raw_items = {str(x.get("id")): x for x in (answer.get("items") or []) if isinstance(x, dict)}
+    for iid, _, kind, _ in items:
+        v = raw_items.get(iid) or {}
+        try:
+            q = max(0, min(3, int(v.get("score", 1))))
+        except (TypeError, ValueError):
+            q = 1
+        grounded = v.get("grounded") is True
+        is_new = v.get("new") is True
+        useful = v.get("useful") is True
+        contradicted = v.get("contradicted") is True
+        dup = v.get("duplicate_of")
+        dup_id = str(dup) if isinstance(dup, str) and dup.strip() and dup.strip().lower() != "none" else None
+        passes = grounded and is_new and useful and (not contradicted) and (q >= min_score)
+        by_id[iid] = {
+            "kind": kind,
+            "grounded": grounded,
+            "new": is_new,
+            "useful": useful,
+            "contradicted": contradicted,
+            "duplicate_of": dup_id,
+            "quality": q,
+            "passes": passes,
+            "why": str(v.get("why") or ""),
+        }
+    best_ms = answer.get("best_milestone")
+    best_ms_id = str(best_ms) if isinstance(best_ms, str) and best_ms in by_id and by_id[best_ms]["passes"] and by_id[best_ms]["kind"] == "milestone" else None
+    if best_ms_id is None:
+        # fallback: highest-quality passing milestone if judge omitted best_milestone
+        passing_ms = [(by_id[iid]["quality"], iid) for iid, _, kind, _ in items if kind == "milestone" and by_id[iid]["passes"]]
+        if passing_ms:
+            best_ms_id = max(passing_ms, key=lambda x: x[0])[1]
+    return by_id, best_ms_id
 
 
 async def write_memory(writer: CraftaxMemoryWriter, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], *,

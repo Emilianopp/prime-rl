@@ -169,15 +169,24 @@ asked above, with places as KNOWN PLACES writes them. Do not output an <action> 
 PLAN_RETRY_NO_FINDINGS = PLAN_RETRY.replace("the headers FINDINGS, PLAN and SURVIVAL", "the headers PLAN and SURVIVAL")
 
 STATE_SECTIONS = ("FINDINGS", "PLAN", "STATE")
+STATE_SECTIONS_NO_FINDINGS = ("PLAN", "STATE")
 """The notes' sections under `notes_state`."""
+_STATE_DESC_RULEBOOK = (
+    "STATE: one or two lines of what only this branch knows and the game's record will not show: work left half "
+    "done and where, what you tried here that did not work, why you left the plan. Places from KNOWN PLACES. No "
+    "general rules (`if ... then ...`): the game shows the rules that apply as [Rule ...] lines when their "
+    'situation comes up. "none" is a normal answer.'
+)
+_STATE_DESC_PLAIN = (
+    "STATE: one or two short lines of what only this branch knows right now and the game's record will not show: "
+    "work left half done and where, what you just tried here that failed, or why you detoured from your plan. "
+    'Places from KNOWN PLACES. Do not repeat world-wide lessons or landmarks here. "none" is a normal answer.'
+)
 _STATE = (
     ("(in PLAN k or SURVIVAL k)", "(in PLAN k)"),
     (" or as a SURVIVAL rule, and name where at the end.", ", and name where at the end."),
     ("SURVIVAL: one or two rules, each `if <vital or condition> then <what to do, where>`, with places from KNOWN PLACES.",
-     "STATE: one or two lines of what only this branch knows and the game's record will not show: work left half "
-     "done and where, what you tried here that did not work, why you left the plan. Places from KNOWN PLACES. No "
-     "general rules (`if ... then ...`): the game shows the rules that apply as [Rule ...] lines when their "
-     'situation comes up. "none" is a normal answer.'),
+     _STATE_DESC_RULEBOOK),
     ("-> be at the table by dusk (in SURVIVAL 2)", "-> be at the table by dusk (in PLAN 2)"),
     ("SURVIVAL:\nif drink < 4 then drink at the water F0 (27,26)\n"
      "if it is night then wall in with stone next to the table F0 (25,30) and sleep",
@@ -186,6 +195,22 @@ _STATE = (
     ("the headers FINDINGS, PLAN and SURVIVAL", "the headers FINDINGS, PLAN and STATE"),
     ("the headers PLAN and SURVIVAL", "the headers PLAN and STATE"),
 )
+
+_PLAN_NEXT_RULE = (
+    " Subgoal 1 must be ONE single concrete step you can take RIGHT NOW (never combine two targets or actions in "
+    "subgoal 1). If food, drink, or energy is 2 or less, subgoal 1 MUST restore the lowest urgent vital first. "
+    "Only make subgoal 1 a craft/placement if its materials and stations are already in hand; otherwise make "
+    "subgoal 1 gathering one missing material or searching one unexplored direction (e.g. north/south/east/west) "
+    "for it. Use subgoals 2-3 for the steps that follow."
+)
+
+
+def plan_prompt_next(prompt: str) -> str:
+    """Align the notes request's PLAN instructions with `plan_check.next_step` (`env.plan_next`)."""
+    anchor = "and make sure each subgoal has its tools and station from the inventory or an earlier subgoal."
+    if anchor not in prompt:
+        return prompt
+    return prompt.replace(anchor, anchor + _PLAN_NEXT_RULE, 1)
 
 
 # --- the policy writes the rule book and the world brief (`memory_writer = "policy"`, 2026-12-15) ---------
@@ -246,7 +271,7 @@ WRITE_EXAMPLE_BRIEF = ("BRIEF:\nMILESTONE: enter_gnomish_mines: 8 kills on F1 op
                         "BRING: a stone sword, drink and food above 6, 2 torches.")
 WRITE_EXAMPLE_BRIEF_F0 = ("BRIEF:\nMILESTONE: enter_dungeon: the open ladder down is at F0 (30,12).\n"
                            "BLOCKERS: I walked to it with no pickaxe and no sword, and a zombie near F0 (27,15) killed me on the way.\n"
-                           "BRING: a stone pickaxe, a stone sword, 4 spare wood, food and drink above 6.")
+                           "BRING: a stone pickaxe, a stone sword, food and drink above 6.")
 """The example for a world still on the surface: with the F1 example the base model wrote `enter_dungeon: 8 kills on F1
 open its ladder; it is at F1 (29,27)` on F0 (live smoke 2026-12-15). Same two places as the other example."""
 BRIEF_ASK_FIRST = "There is no brief yet: write the first one."
@@ -312,13 +337,118 @@ def read_write(content: str | None, reasoning: str | None = None) -> dict[str, s
     return out
 
 
-def notes_request_state(prompt: str) -> str:
-    """A notes request (or its retry) with STATE in SURVIVAL's place (`notes_state`): the policy no longer writes
-    `if ... then ...` rules, the judge's rule book holds those and the game shows them when they apply; the notes
-    keep what only this branch knows. 38% of the SURVIVAL rules of the 2026-11-29 audit were durable rules of the
-    game, the same in every world."""
+# --- additive single-world collaborative board (`world_brief_mode = "board"`) -----------------
+BOARD_EXAMPLE_F0 = (
+    "MILESTONE: enter_dungeon: find the open down-ladder on F0 and descend once armed.\n"
+    "LANDMARK: F0 (30,12): down-ladder to F1 (open)\n"
+    "LESSON: zombies near F0 (27,15) killed me at night when unarmed; craft a sword before fighting."
+)
+BOARD_EXAMPLE_BELOW = (
+    "MILESTONE: keep\n"
+    "LANDMARK: F1 (29,18): fountain for drinking\n"
+    "LESSON: orcs on F1 hit hard; engage only with a stone sword and HP>=6, and drink first."
+)
+BOARD_MILESTONE_FIRST = "There is no milestone yet: write the first one."
+BOARD_MILESTONE_NEXT = ('Rewrite ONLY if the current milestone was reached or this segment saw the deepest floor\'s '
+                        'down-ladder that MILESTONE lacks or has wrong; otherwise answer "keep".')
+BOARD_WRITE_PROMPT = """\
+MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
+serve only your own next segment; what you write here updates this world's SHARED WORLD MEMORY, which every later \
+try on THIS map reads at its start. A reviewer who sees the whole map scores each item you propose (0-3) and only \
+grounded, new, useful items enter the shared memory. Answering "keep" or "none" is normal and costs nothing; \
+invented places, false claims, or unreadable formatting count against you.
+
+Update any of these three slots with what THIS segment newly discovered (at most ONE line per slot; do NOT repeat \
+anything already in WORLD MEMORY below):
+MILESTONE: {milestone_ask} Begins with the game's name of the next floor this world has NOT reached{next}{tools}, \
+then what it takes and where (if known), or "keep".
+LANDMARK: at most ONE newly discovered PERMANENT map feature from this segment — `F<floor> (row,col): <what it is>` \
+(e.g. down-ladder, chest, fountain, enchantment table, coal/iron/diamond/sapphire/ruby vein, water/lava barrier; \
+NOT crafting tables or furnaces you placed) — or "none". Only places you actually saw (from KNOWN PLACES or your view).
+LESSON: at most ONE concise world/floor lesson learned from what actually happened in this segment (a hazard, \
+combat/survival lesson, blocked route, or what worked here), or "none". No general filler and no invented turn counts.
+
+WORLD MEMORY now:
+{board}
+
+An example from a different game (do not copy its places or facts):
+<memory>
+{example}
+</memory>
+
+Reply with <memory>...</memory> only, no <action> tag."""
+
+BOARD_WRITE_RETRY = """\
+MEMORY, still: the game could not read your memory reply ({why}). Write your reply inside <memory>...</memory> \
+using the headers MILESTONE:, LANDMARK:, and LESSON: ("keep" and "none" are allowed). No <action> tag."""
+
+
+def board_write_request(
+    board_text: str,
+    *,
+    has_milestone: bool,
+    next_floor: str | None = None,
+    open_tools: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """The per-segment single-world memory update request (`world_brief_mode = "board"`)."""
+    if open_tools is None:
+        tools = ", or of a main tool not unlocked yet"
+    elif open_tools:
+        tools = f", or of a main tool it has NOT unlocked yet ({', '.join(open_tools[:4])})"
+    else:
+        tools = ""
+    return BOARD_WRITE_PROMPT.format(
+        milestone_ask=BOARD_MILESTONE_NEXT if has_milestone else BOARD_MILESTONE_FIRST,
+        next=f" (here: {next_floor})" if next_floor else "",
+        tools=tools,
+        board=board_text.strip() if board_text and board_text.strip() else "(none yet)",
+        example=BOARD_EXAMPLE_F0 if next_floor == "enter_dungeon" else BOARD_EXAMPLE_BELOW,
+    )
+
+
+def read_board_write(content: str | None, reasoning: str | None = None) -> dict[str, str | None] | None:
+    """Parse `<memory>` delta reply -> {"milestone": str, "landmark": str, "lesson": str} ("" for keep/none),
+    or None if no recognized slot header appeared at all (unreadable)."""
+    text = content or ""
+    if not text.strip() and reasoning:
+        text = reasoning
+    found = _MEMORY.findall(text)
+    body = found[-1] if found else text
+    out: dict[str, str | None] = {"milestone": None, "landmark": None, "lesson": None}
+    current: str | None = None
+    for raw in body.splitlines():
+        line = raw.strip().strip("`").strip()
+        if not line:
+            continue
+        m = re.match(r"^(?:[-*#\s]*)(?:\*\*)?(MILESTONE|LANDMARKS?|LESSONS?)(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.*)$",
+                     line, re.IGNORECASE)
+        if m:
+            tag = m.group(1).lower()
+            key = "milestone" if tag.startswith("milestone") else "landmark" if tag.startswith("landmark") else "lesson"
+            current = key
+            val = m.group(2).strip().lstrip("-* ").strip()
+            if out[key] is None:
+                out[key] = val
+            elif val and not out[key]:
+                out[key] = val
+        elif current is not None and not out[current]:
+            out[current] = line.lstrip("-* ").strip()
+    if all(v is None for v in out.values()):
+        return None
+    cleaned: dict[str, str | None] = {}
+    for k, v in out.items():
+        if v is None or not v.strip() or _NONE.match(v.strip()):
+            cleaned[k] = ""
+        else:
+            cleaned[k] = v.strip()
+    return cleaned
+
+
+def notes_request_state(prompt: str, has_rule_book: bool = True) -> str:
+    """A notes request (or its retry) with STATE in SURVIVAL's place (`notes_state`): the notes keep what only
+    this branch knows (work left half done, what failed here, why it left the plan)."""
     for old, new in _STATE:
-        prompt = prompt.replace(old, new)
+        prompt = prompt.replace(old, _STATE_DESC_PLAIN if (not has_rule_book and new == _STATE_DESC_RULEBOOK) else new)
     if "SURVIVAL" in prompt or "STATE" not in prompt:
         raise ValueError("notes_request_state: the notes request changed, update _STATE")
     return prompt

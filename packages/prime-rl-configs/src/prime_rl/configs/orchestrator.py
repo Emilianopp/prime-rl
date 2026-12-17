@@ -276,6 +276,10 @@ class TreeSamplerConfig(BaseConfig):
     world_cull_min_expansions: int = Field(24, ge=0)
     """`world_cull_every`: a world is not dropped before this many expansions of its own (the grace period)."""
 
+    protect_deepest_worlds: int = Field(0, ge=0)
+    """`puct_scope = "world"`: keep the top `k` deepest active worlds (among worlds with a saved game above level 0,
+    ranked by deepest level then best value) exempt from `world_patience` retirement and `world_cull_every`."""
+
     puct_c: float = Field(1.0, ge=0)
     """The exploration coefficient of the `puct` rule."""
 

@@ -323,11 +323,29 @@ class TreeSampler(TaskSampler):
         held = max((self._level(n) for n in self.archive.values() if n["root"] == root), default=0.0)
         return (held, float(world.get("tier", -1)), float(world.get("deepest", 0.0)), float(world.get("best", 0.0)))
 
+    def _protected_worlds(self, extra_root: str | None = None, extra_top: float = 0.0) -> set[str]:
+        """Top `protect_deepest_worlds` active worlds above level 0, ranked by (deepest held level, best value)."""
+        k = self.config.protect_deepest_worlds
+        if k <= 0:
+            return set()
+        levels: dict[str, float] = {}
+        for n in self.archive.values():
+            r = n["root"]
+            lv = self._level(n)
+            if lv > levels.get(r, 0.0):
+                levels[r] = lv
+        if extra_root is not None and extra_top > levels.get(extra_root, 0.0):
+            levels[extra_root] = extra_top
+        deep = [r for r in self.worlds if levels.get(r, 0.0) > 0]
+        deep.sort(key=lambda r: (levels[r], float(self.worlds[r].get("best", 0.0)), r), reverse=True)
+        return set(deep[:k])
+
     def _cull(self) -> bool:
         """Drop the worst world that has had its grace period and has nothing in flight (True when one was dropped)."""
         flying = {sent.get("root") for sent in self.puct_inflight.values()}
+        protected = self._protected_worlds()
         ready = [r for r, w in self.worlds.items()
-                 if r not in flying and w.get("e", w["n"]) >= self.config.world_cull_min_expansions]
+                 if r not in flying and r not in protected and w.get("e", w["n"]) >= self.config.world_cull_min_expansions]
         if not ready:
             return False
         root = min(ready, key=self._cull_key)
@@ -655,7 +673,7 @@ class TreeSampler(TaskSampler):
             patience = self.config.world_patience_levels[min(int(top), len(self.config.world_patience_levels) - 1)]
         else:
             patience = self.config.world_patience * self.config.level_patience_factor ** top
-        if world["stale"] >= patience and not still_flying:
+        if world["stale"] >= patience and not still_flying and root not in self._protected_worlds(root, top):
             self._retire_world(root, branches)
             return False
         return True

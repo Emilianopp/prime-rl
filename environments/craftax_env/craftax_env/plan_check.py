@@ -80,11 +80,12 @@ def _on_path(s: Subgoal, achs: list[str], mats: set[str], feats: set[str]) -> bo
 
 
 def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tuple[int, int, int] | None = None,
-               brief: str | None = None, next_check: bool = False) -> PlanCheck:
+               brief: str | None = None, next_check: bool = False, guided: bool = True) -> PlanCheck:
     """`brief` (plan_brief): the world brief's text; the plan is then also checked against its MILESTONE and the
     urgent vitals (`against_brief`). `next_check` (plan_next): subgoal 1 is checked as the next step toward that
     milestone (`next_step`); a world with no brief yet, or a brief whose milestone this lineage has, is held to
-    the next floor."""
+    the next floor. `guided`: True enforces the F0 guide kit (`F0_KIT`) before descending; False (non-guided)
+    does not force any F0 kit and lets the agent either descend or climb standard tool progression."""
     names = [a.name.lower() for a in game._rt["achievements"]]
     subgoals = parse_plan(plan_lines, names, game.floor, view=view)
     achs, _, _ = world.critical_path(game, explored, steps=1)
@@ -121,9 +122,9 @@ def check_plan(game: Any, explored: np.ndarray, plan_lines: list[str], view: tup
 
         goal = extra.get("goal") or (FLOOR_ENTRY[game.floor + 1] if game.floor + 1 < len(FLOOR_ENTRY) else None)
         prep = brief_mod.prep_of(brief, names) if brief else set()
-        if game.floor == 0:  # the F0 guide's kit for going down, whatever the brief says (guide_check.f0_kit)
+        if guided and game.floor == 0:  # the F0 guide's kit for going down, whatever the brief says (guide_check.f0_kit)
             prep = prep | F0_KIT
-        score, kind, why = next_step(game, explored, subgoals, goal, prep)
+        score, kind, why = next_step(game, explored, subgoals, goal, prep, guided=guided)
         extra.update(next=score, next_kind=kind, next_why=why)
     return PlanCheck(feasible=ok / named if named else None, on_path=on_path, critical=achs, lines=lines,
                      on_track=on_track, target=target, target_n=target_n, **extra)
@@ -250,8 +251,15 @@ def _search_way(game: Any, explored: np.ndarray, s: Subgoal) -> bool:
     return False
 
 
-def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: str | None, prep: set[str] = frozenset()
-              ) -> tuple[float, str, str]:
+NONGUIDED_F0_TECH = (
+    "make_wood_pickaxe", "make_stone_pickaxe", "make_stone_sword",
+    "make_iron_pickaxe", "make_iron_sword", "make_iron_armour", "make_torch",
+)
+"""Non-guided F0 optional tech progression: accepted as subgoal 1 without blocking descent when no kit is forced."""
+
+
+def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: str | None, prep: set[str] = frozenset(),
+              guided: bool = True) -> tuple[float, str, str]:
     """(score, kind, why): is subgoal 1 a step that can be taken now toward `goal` (the brief's milestone)?
 
     1 when subgoal 1 is one of (the kind returned):
@@ -327,8 +335,9 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
         known = (world._feature_mask(game, floor, s.thing) & explored[floor]).any() if s.thing in world._FEATURES else False
         return (1.0, "search", "") if directed or known else (0.0, "", f"no {s.thing} seen: name a direction or place with unseen ground")
     if floor == 0:
+        opt_list = F0_PREP if guided else NONGUIDED_F0_TECH
         opt_why, first = "", True
-        for opt in F0_PREP:
+        for opt in opt_list:
             if (int(items.get("torches", 0)) >= MAX_TORCHES_PREP if opt == "make_torch" else _held(opt, game, caps, items)):
                 continue
             o_chain, o_mats, _ = world.requirements(game, explored, [opt])
@@ -344,7 +353,7 @@ def next_step(game: Any, explored: np.ndarray, subgoals: list[Subgoal], goal: st
             if not first:  # supplies and searches: for the first prep item not held only (hold what it takes, then make it)
                 continue
             first = False
-            need_mats = o_mats & F0_PREP_MATS
+            need_mats = (o_mats & F0_PREP_MATS) if guided else o_mats
 
             def seen_cells(feature: str) -> np.ndarray:
                 return world._feature_mask(game, floor, feature) & explored[floor] if feature in world._FEATURES else np.zeros_like(explored[floor])

@@ -184,6 +184,7 @@ _LADDER_SAID = re.compile(  # "ladder at F1 (3,4)", "its ladder; it is at F1 (3,
     r"(?:\b(down|up)[- ]?)?ladder(?:\s+(down|up))?(?:(?:\s*[;,:]\s*it)?\s*(?:(?:is|was)\s+)?(?:(?:seen|located|open|closed)\s+)?(?:at|on)\s+|\s*\(\s*(?=F\d))"
     + _AT, re.IGNORECASE)
 _DESCEND_SAID = re.compile(r"\bdescend(?:\s+(?:at|via|from))?\s+" + _AT, re.IGNORECASE)
+_PLACE_LADDER = re.compile(_AT + r"\s*[:=-]\s*(?:a\s+|the\s+)?(?:(down|up)[- ]?)?ladder(?:\s+(down|up))?", re.IGNORECASE)
 _LADDER_DOWN = re.compile(r"(?:ladder down|down-ladder)[^\n()]{0,80}?" + _AT, re.IGNORECASE)
 _LADDER_UP = re.compile(r"(?:ladder up|up-ladder)[^\n()]{0,80}?" + _AT, re.IGNORECASE)
 _BARE = re.compile(r"(?<![\d(,.-])\b(\d{1,2}),(\d{1,2})\b(?![\d,)/-])")  # "46,18", not "above 6, 2 torches"
@@ -208,7 +209,11 @@ def ladders_wrong(text: str, game_text: str) -> list[str]:
         return any((a, b) == (x, y) and (f is None or g is None or f == g) for g, x, y in group)
 
     wrong = []
-    claims = [(m[0] or m[1], m[2:]) for m in _LADDER_SAID.findall(text or "")] + [("down", m) for m in _DESCEND_SAID.findall(text or "")]
+    claims = (
+        [(m[0] or m[1], m[2:]) for m in _LADDER_SAID.findall(text or "")]
+        + [("down", m) for m in _DESCEND_SAID.findall(text or "")]
+        + [(m[3] or m[4], m[:3]) for m in _PLACE_LADDER.findall(text or "")]
+    )
     for way, (f, a, b) in claims:
         cell = (int(f) if f else None, int(a), int(b))
         if way.lower() == "up":
@@ -224,6 +229,7 @@ def ladders_wrong(text: str, game_text: str) -> list[str]:
 def ladders_down_said(text: str) -> set[tuple[int, int]]:
     """The (row, col) cells the text gives a way down at: every ladder claim that does not say "up"."""
     cells = {(int(m[3]), int(m[4])) for m in _LADDER_SAID.findall(text or "") if (m[0] or m[1]).lower() != "up"}
+    cells |= {(int(m[1]), int(m[2])) for m in _PLACE_LADDER.findall(text or "") if (m[3] or m[4]).lower() != "up"}
     return cells | {(int(a), int(b)) for _, a, b in _DESCEND_SAID.findall(text or "")}
 
 
@@ -231,6 +237,8 @@ def _ladders_down_claims(text: str) -> list[tuple[int | None, int, int]]:
     """Floor-tagged down-ladder claims in `text`: [(floor_or_None, row, col), ...]."""
     out = [(int(m[2]) if m[2] else None, int(m[3]), int(m[4])) for m in _LADDER_SAID.findall(text or "")
            if (m[0] or m[1]).lower() != "up"]
+    out.extend((int(m[0]) if m[0] else None, int(m[1]), int(m[2])) for m in _PLACE_LADDER.findall(text or "")
+               if (m[3] or m[4]).lower() != "up")
     out.extend((int(f) if f else None, int(a), int(b)) for f, a, b in _DESCEND_SAID.findall(text or ""))
     return out
 
@@ -336,3 +344,304 @@ def write(briefs: JsonFile, text: str, base_version: int, node: str | None = Non
         doc.update(text=text, version=base_version + 1, node=node, at=time.time())
         return True, [{"version": base_version + 1, "text": text, "node": node}]
     return bool(briefs.update(change))
+
+
+# --- additive single-world collaborative memory (`world_brief_mode = "board"`) -----------------
+# Instead of rewriting the whole brief (which caused churn/forgetting and forced strict gating),
+# every branch writes a tiny 3-slot delta at the end of every segment: MILESTONE / LANDMARK / LESSON.
+# Code checks coordinates, ladders, stations and duplicates; the judge scores surviving candidates
+# (0-3) and only grounded, new, useful entries above `min_score` merge into the world's shared board.
+
+BOARD_BLOCK = """\
+WORLD MEMORY (shared across all tries on this map)
+Written by earlier tries of this world (yours and other branches'). Every try on this map reads the same memory. \
+Use MILESTONE as the world's long-term goal (make your PLAN the next steps toward it from where you stand now), \
+LANDMARKS for permanent map places earlier tries found (you may not have seen them yet), and LESSONS to avoid \
+repeating earlier tries' mistakes.
+{text}"""
+"""The system prompt's block under `world_brief_mode = "board"`."""
+
+_FLOOR_PLACE = re.compile(r"\bF\s*(\d)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
+_ENCHANT_TABLE = re.compile(r"\b(?:ice|fire)?\s*enchant(?:ment|ing)?\s+table\b", re.IGNORECASE)
+_PLAYER_STATION = re.compile(r"\b(?:crafting\s+table|table|furnace)\b", re.IGNORECASE)
+_LM_STOP = frozenset({"the", "a", "an", "at", "on", "to", "of", "for", "in", "by", "and", "or", "is", "was", "near",
+                      "from", "with", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"})
+
+
+class BoardLimits:
+    """Capacity and per-item word limits of a world's shared memory board."""
+
+    def __init__(self, max_landmarks: int = 6, max_lessons: int = 6, milestone_words: int = 40,
+                 landmark_words: int = 24, lesson_words: int = 35) -> None:
+        self.max_landmarks = max_landmarks
+        self.max_lessons = max_lessons
+        self.milestone_words = milestone_words
+        self.landmark_words = landmark_words
+        self.lesson_words = lesson_words
+
+
+def empty_board() -> dict[str, Any]:
+    return {"milestone": "", "landmarks": [], "lessons": []}
+
+
+def board_of(doc: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract the normalized structured board from a world brief JSON doc (backwards compatible with text-only docs)."""
+    if not isinstance(doc, dict):
+        return empty_board()
+    raw = doc.get("board")
+    if isinstance(raw, dict):
+        return {
+            "milestone": str(raw.get("milestone") or "").strip(),
+            "landmarks": [str(x).strip() for x in (raw.get("landmarks") or []) if str(x).strip()],
+            "lessons": [str(x).strip() for x in (raw.get("lessons") or []) if str(x).strip()],
+        }
+    ms = _line(str(doc.get("text") or ""), "MILESTONE").strip()
+    return {"milestone": ms, "landmarks": [], "lessons": []}
+
+
+def render_board(board: dict[str, Any]) -> str:
+    """Render the world board for the system prompt and judge; "" when empty."""
+    ms = str(board.get("milestone") or "").strip()
+    lms = [str(x).strip() for x in (board.get("landmarks") or []) if str(x).strip()]
+    lss = [str(x).strip() for x in (board.get("lessons") or []) if str(x).strip()]
+    parts: list[str] = []
+    if ms:
+        parts.append(f"MILESTONE: {ms}")
+    if lms:
+        parts.append("LANDMARKS:\n" + "\n".join(f"- {x}" for x in lms))
+    if lss:
+        parts.append("LESSONS:\n" + "\n".join(f"- {x}" for x in lss))
+    return "\n".join(parts)
+
+
+def _unseen_coords(text: str, seen_text: str, reach: int = VIEW_REACH) -> list[str]:
+    known = {(int(a), int(b)) for a, b in _PLACE.findall(seen_text or "")}
+    said = _PLACE.findall(text or "") + _BARE.findall(text or "")
+    return [f"({a},{b})" for a, b in said if (int(a), int(b)) not in known
+            and not (reach and any(max(abs(int(a) - x), abs(int(b) - y)) <= reach for x, y in known))]
+
+
+def _is_player_station(text: str) -> bool:
+    """True if `text` names a player-placed crafting table or furnace (not an enchantment table)."""
+    cleaned = _ENCHANT_TABLE.sub(" ", text or "")
+    return bool(_PLAYER_STATION.search(cleaned))
+
+
+def _landmark_coords(text: str) -> list[tuple[int | None, int, int]]:
+    out = [(int(f), int(r), int(c)) for f, r, c in _FLOOR_PLACE.findall(text or "")]
+    if not out:
+        out = [(None, int(r), int(c)) for r, c in _PLACE.findall(text or "")]
+    return out
+
+
+def _feature_words(text: str) -> set[str]:
+    """Non-stopword alphabetic feature tokens in a landmark line (excluding digits and F<n> tags)."""
+    cleaned = _FLOOR_PLACE.sub(" ", text or "")
+    cleaned = _PLACE.sub(" ", cleaned)
+    return {w for w in re.findall(r"[a-z_]+", cleaned.lower()) if len(w) > 2 and w not in _LM_STOP}
+
+
+def _landmark_dup(cand: str, existing: list[str]) -> bool:
+    """True if `cand` duplicates an existing landmark: exact same coordinate on the same floor, or within 2 tiles
+    on the same floor with an overlapping feature word."""
+    c_coords = _landmark_coords(cand)
+    c_words = _feature_words(cand)
+    for old in existing:
+        if same_brief(cand, old, share=0.7):
+            return True
+        o_coords = _landmark_coords(old)
+        o_words = _feature_words(old)
+        for cf, cr, cc in c_coords:
+            for of, or_, oc in o_coords:
+                if cf is not None and of is not None and cf != of:
+                    continue
+                dist = max(abs(cr - or_), abs(cc - oc))
+                if dist == 0 or (dist <= 2 and bool(c_words & o_words)):
+                    return True
+    return False
+
+
+def _lesson_dup(cand: str, existing: list[str], share: float = 0.65) -> bool:
+    return any(same_brief(cand, old, share=share) for old in existing)
+
+
+def _copies_example(text: str, sample_places: set[tuple[str, str]], seen_places: set[tuple[str, str]]) -> bool:
+    return any(p in sample_places and p not in seen_places for p in _PLACE.findall(text or ""))
+
+
+def check_board_milestone(
+    text: str,
+    current_milestone: str,
+    seen_text: str,
+    reached: set[str],
+    floor_entries: tuple[str, ...],
+    game_text: str,
+    names: list[str],
+    sample_places: set[tuple[str, str]] = frozenset(),
+    seen_places: set[tuple[str, str]] = frozenset(),
+    limits: BoardLimits = BoardLimits(),
+) -> tuple[str | None, int, str]:
+    """Deterministic check of a proposed board MILESTONE: returns (cleaned_or_None, score_if_rejected, why)."""
+    clean = re.sub(r"^\s*MILESTONE\s*:\s*", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
+    if not clean:
+        return None, 0, "empty"
+    if len(clean.split()) > limits.milestone_words:
+        return None, 0, f"over {limits.milestone_words} words"
+    if _copies_example(clean, sample_places, seen_places):
+        return None, 0, "the place of the request's example"
+    goal = goal_of(f"MILESTONE: {clean}", names)
+    ok, why = milestone_open(goal, reached, floor_entries)
+    if not ok:
+        return None, 0, why
+    if unseen := _unseen_coords(clean, seen_text):
+        return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
+    if wrong := ladders_wrong(clean, game_text):
+        return None, -1, f"says a ladder at {', '.join(wrong[:2])}: the game has none there"
+    if current_milestone:
+        if same_brief(clean, current_milestone) or not says_more(clean, current_milestone, names):
+            return None, 0, "the milestone it read, in other words"
+        ok_news, why_news = news(f"MILESTONE: {clean}", f"MILESTONE: {current_milestone}", reached, game_text, names)
+        if not ok_news:
+            return None, 0, why_news
+    return clean, 0, ""
+
+
+def check_board_landmark(
+    text: str,
+    existing_landmarks: list[str],
+    seen_text: str,
+    game_text: str,
+    default_floor: int | None = None,
+    sample_places: set[tuple[str, str]] = frozenset(),
+    seen_places: set[tuple[str, str]] = frozenset(),
+    limits: BoardLimits = BoardLimits(),
+) -> tuple[str | None, int, str]:
+    """Deterministic check of a proposed board LANDMARK: returns (cleaned_or_None, score_if_rejected, why)."""
+    clean = re.sub(r"^\s*(?:LANDMARKS?\s*:\s*|[-*]\s*)", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
+    if not clean:
+        return None, 0, "empty"
+    if len(clean.split()) > limits.landmark_words:
+        return None, 0, f"over {limits.landmark_words} words"
+    if len(clean.split()) < 2:
+        return None, 0, "too short to name a landmark"
+    if not _FLOOR_PLACE.search(clean):
+        m = _PLACE.search(clean)
+        if m and default_floor is not None:
+            clean = clean[:m.start()] + f"F{int(default_floor)} ({m.group(1)},{m.group(2)})" + clean[m.end():]
+        else:
+            return None, 0, "names no coordinate F<floor> (row,col)"
+    if _copies_example(clean, sample_places, seen_places):
+        return None, 0, "the place of the request's example"
+    if _is_player_station(clean):
+        return None, 0, "player-built tables and furnaces are branch-specific, not world landmarks"
+    if unseen := _unseen_coords(clean, seen_text):
+        return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
+    if wrong := ladders_wrong(clean, game_text):
+        return None, -1, f"says a ladder at {', '.join(wrong[:2])}: the game has none there"
+    if _landmark_dup(clean, existing_landmarks):
+        return None, 0, "already in LANDMARKS"
+    return clean, 0, ""
+
+
+def check_board_lesson(
+    text: str,
+    existing_lessons: list[str],
+    seen_text: str,
+    game_text: str,
+    played_turns: int = 10**6,
+    sample_places: set[tuple[str, str]] = frozenset(),
+    seen_places: set[tuple[str, str]] = frozenset(),
+    limits: BoardLimits = BoardLimits(),
+) -> tuple[str | None, int, str]:
+    """Deterministic check of a proposed board LESSON: returns (cleaned_or_None, score_if_rejected, why)."""
+    clean = re.sub(r"^\s*(?:LESSONS?\s*:\s*|[-*]\s*)", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
+    if not clean:
+        return None, 0, "empty"
+    words = clean.split()
+    if len(words) < 4:
+        return None, 0, "too short to be a lesson"
+    if len(words) > limits.lesson_words:
+        return None, 0, f"over {limits.lesson_words} words"
+    if _copies_example(clean, sample_places, seen_places):
+        return None, 0, "the place of the request's example"
+    if unseen := _unseen_coords(clean, seen_text):
+        return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
+    if wrong := ladders_wrong(clean, game_text):
+        return None, -1, f"says a ladder at {', '.join(wrong[:2])}: the game has none there"
+    if turns_claimed(clean) > played_turns:
+        return None, 0, f"says {turns_claimed(clean)} turns: the segment had {played_turns}"
+    if _lesson_dup(clean, existing_lessons):
+        return None, 0, "already in LESSONS"
+    return clean, 0, ""
+
+
+def _landmark_floor(text: str) -> int:
+    m = _FLOOR_PLACE.search(text or "")
+    return int(m.group(1)) if m else 0
+
+
+def apply_board_updates(
+    briefs: JsonFile,
+    *,
+    milestone: str | None = None,
+    landmarks: list[str] = (),
+    lessons: list[str] = (),
+    reached: set[str] = frozenset(),
+    names: list[str] | None = None,
+    limits: BoardLimits = BoardLimits(),
+    node: str | None = None,
+) -> dict[str, Any]:
+    """Merge accepted MILESTONE / LANDMARKS / LESSONS into the world's shared board under lock.
+    Returns counts of what entered and the new version."""
+    from craftax_env.adherence import FLOOR_ENTRY
+
+    floor_rank = {a: i for i, a in enumerate(FLOOR_ENTRY) if a}
+
+    def change(doc: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        board = board_of(doc)
+        added_ms = False
+        added_lm: list[str] = []
+        added_ls: list[str] = []
+        evicted: list[str] = []
+        if milestone:
+            cur_ms = board["milestone"]
+            regress = False
+            if cur_ms and names:
+                cur_g = goal_of(f"MILESTONE: {cur_ms}", names)
+                new_g = goal_of(f"MILESTONE: {milestone}", names)
+                if cur_g in floor_rank and new_g in floor_rank and floor_rank[new_g] < floor_rank[cur_g]:
+                    regress = True
+            if not regress and milestone != cur_ms:
+                board["milestone"] = milestone
+                added_ms = True
+        cur_deep = deepest_floor(reached)
+        for lm in landmarks:
+            if _landmark_dup(lm, board["landmarks"]):
+                continue
+            board["landmarks"].append(lm)
+            added_lm.append(lm)
+            while len(board["landmarks"]) > limits.max_landmarks:
+                # prefer evicting the oldest landmark from a shallower floor before evicting current-floor landmarks
+                shallow = [i for i, x in enumerate(board["landmarks"]) if _landmark_floor(x) < cur_deep]
+                idx = shallow[0] if shallow else 0
+                evicted.append(f"landmark:{board['landmarks'].pop(idx)}")
+        for ls in lessons:
+            if _lesson_dup(ls, board["lessons"]):
+                continue
+            board["lessons"].append(ls)
+            added_ls.append(ls)
+            while len(board["lessons"]) > limits.max_lessons:
+                evicted.append(f"lesson:{board['lessons'].pop(0)}")
+        if not (added_ms or added_lm or added_ls):
+            return {"changed": False, "version": int(doc.get("version", 0)), "milestone": False,
+                    "landmarks": 0, "lessons": 0}, []
+        ver = int(doc.get("version", 0)) + 1
+        text = render_board(board)
+        doc.update(board=board, text=text, version=ver, node=node, at=time.time())
+        row = {"version": ver, "node": node, "milestone": milestone if added_ms else None,
+               "landmarks_added": added_lm, "lessons_added": added_ls,
+               **({"evicted": evicted} if evicted else {}), "text": text}
+        return {"changed": True, "version": ver, "milestone": added_ms,
+                "landmarks": len(added_lm), "lessons": len(added_ls)}, [row]
+
+    return briefs.update(change)

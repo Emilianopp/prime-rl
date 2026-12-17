@@ -406,8 +406,8 @@ def test_the_notes_keep_state_and_the_plan_is_held_to_the_brief(tmp_path):
     assert _track_plan({"plan_feasible": 1.0, "plan_on_track": 1.0, "plan_on_goal": None, "plan_vital_first": 0.0}) == 0.75
     assert _track_plan({"plan_feasible": 1.0, "plan_on_track": 1.0}) == 1.0
 
-    with pytest.raises(ValueError, match="notes_state needs rule_book"):
-        make(tmp_path / "a", segment_turns=3, code_facts=True, notes_judge="code", notes_state=True)
+    with pytest.raises(ValueError, match="notes_state needs code_facts"):
+        make(tmp_path / "a", segment_turns=3, code_facts=False, notes_judge="code", notes_state=True)
     task, env = make(tmp_path / "b", segment_turns=3, code_facts=True, notes_judge="code", rule_book=True, notes_state=True)
     player = SegmentPlayer()
     out = asyncio.run(env.play_segment(task, player))

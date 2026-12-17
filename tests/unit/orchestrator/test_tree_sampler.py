@@ -994,3 +994,25 @@ def test_world_cull_survives_a_checkpoint(tmp_path):
     assert all("e" in w for w in resumed.worlds.values())
     resumed.set_step(7)
     assert resumed.worlds_culled == 1
+
+
+def test_protect_deepest_worlds_exempts_top_k_from_patience_and_cull(tmp_path):
+    sampler = world_sampler(
+        tmp_path, fresh_root_share=0.0, max_roots=3, world_patience=2, level_key="floor",
+        fill_worlds=True, protect_deepest_worlds=1, world_cull_every=5, world_cull_min_expansions=1,
+    )
+    order = grow_worlds(sampler, tmp_path, {0: 0, 1: 1, 2: 2}, rounds=1)
+    f0 = next(r for r, i in order.items() if i == 0)
+    f1 = next(r for r, i in order.items() if i == 1)
+    f2 = next(r for r, i in order.items() if i == 2)
+    # Stall all three worlds past patience=2 (with lower scores so no progress)
+    for _ in range(9):
+        task = next(sampler)
+        r = task.data.info["node"]["root"]
+        fl = 2 if r == f2 else 1 if r == f1 else 0
+        sampler.observe([floored(task, tmp_path, 0.5, fl)])
+    # Deepest world (f2) MUST survive even though its stale count exceeded patience, while f0 retired
+    assert f2 in sampler.worlds and f0 not in sampler.worlds
+    # Cull also skips f2 when it is protected
+    sampler.set_step(5)
+    assert f2 in sampler.worlds

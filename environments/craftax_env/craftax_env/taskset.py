@@ -54,12 +54,19 @@ from craftax_env.segments import (
     PLAN_PROMPT_NO_FINDINGS,
     PLAN_RETRY,
     PLAN_RETRY_NO_FINDINGS,
+    plan_prompt_next,
     plan_prompt_no_direction,
     PLAN_SECTIONS,
     SECTIONS,
     STATE_SECTIONS,
+    STATE_SECTIONS_NO_FINDINGS,
     notes_request_state,
+    read_board_write,
     read_write,
+    BOARD_EXAMPLE_BELOW,
+    BOARD_EXAMPLE_F0,
+    BOARD_WRITE_RETRY,
+    board_write_request,
     WRITE_EXAMPLE_BRIEF,
     WRITE_EXAMPLE_RULE,
     WRITE_RETRY,
@@ -432,10 +439,24 @@ class CraftaxEnvConfig(vf.EnvConfig):
     judge's sibling-group call may replace it. Needs trajectory_weight > 0."""
     world_brief_words: int = Field(120, ge=20)
     """world_brief: a longer brief is refused."""
+    world_brief_mode: Literal["brief", "board"] = "brief"
+    """world_brief: ``brief`` is the 3-line MILESTONE/BLOCKERS/BRING full-rewrite brief; ``board`` is the additive
+    single-world collaborative memory (MILESTONE + LANDMARKS + LESSONS), asked at every segment end and filtered by
+    the judge's 0-3 quality score (`world_board_min_score`)."""
+    world_board_min_score: int = Field(2, ge=1, le=3)
+    """world_brief_mode = "board": minimum judge quality score (0-3) for a grounded, new, useful entry to enter the
+    world's shared memory."""
+    world_board_max_landmarks: int = Field(6, ge=1)
+    """world_brief_mode = "board": maximum LANDMARKS kept per world (oldest shallow-floor landmark evicted first)."""
+    world_board_max_lessons: int = Field(6, ge=1)
+    """world_brief_mode = "board": maximum LESSONS kept per world (oldest evicted first)."""
+    trajectory_plan_choice: bool = False
+    """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
+    calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
+    it with the full-view table."""
     notes_state: bool = False
-    """rule_book: the notes are PLAN and STATE (segments.notes_request_state): the policy writes no `if ... then`
-    SURVIVAL rules any more (the rule book holds the rules, and the game shows them when they apply); STATE is what
-    only this branch knows (work left half done, what failed here, why it left the plan)."""
+    """code_facts: the notes are PLAN and STATE (segments.notes_request_state): the policy writes no `if ... then`
+    SURVIVAL rules; STATE is what only this branch knows (work left half done, what failed here, why it left the plan)."""
     plan_brief: bool = False
     """world_brief: the plan check holds the PLAN to the brief (plan_check.against_brief). The notes reward's
     on_track becomes on_goal, whether the first subgoal works toward the achievement the brief's MILESTONE names,
@@ -753,8 +774,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
         if self.rule_book and not (self.state_dir and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("rule_book needs segments and state_dir (the book is a file under it)")
-        if self.notes_state and not (self.rule_book and self.code_facts):
-            raise ValueError("notes_state needs rule_book and code_facts (the rules leave the notes for the rule book)")
+        if self.notes_state and not self.code_facts:
+            raise ValueError("notes_state needs code_facts")
+        if self.world_brief_mode == "board" and not self.world_brief:
+            raise ValueError('world_brief_mode = "board" needs world_brief')
+        if self.trajectory_plan_choice and (self.trajectory_weight <= 0) and not self.trajectory_keep:
+            raise ValueError("trajectory_plan_choice needs trajectory_weight > 0")
         if self.plan_brief and not (self.world_brief and self.code_facts):
             raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
         if self.memory_writer == "policy" and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
@@ -1093,6 +1118,39 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         wrote, verdict = info.get("write"), (info.get("trajectory_judge") or {}).get("written")
         if cfg.memory_writer != "policy" or not wrote or "write_score" in info:
             return
+        if wrote.get("mode") == "board":
+            if not verdict:  # no group verdict (lone branch / failed call): score only unreadable or local checks
+                b_info = wrote.get("board") or {}
+                if b_info.get("state") == "unreadable":
+                    verdict = {"mode": "board", "board": dict(b_info), "score": -float(cfg.write_penalty), "unjudged": True}
+                else:
+                    verdict = {"mode": "board", "slots": {k: dict(v) for k, v in (wrote.get("slots") or {}).items()},
+                               "score": 0.0, "unjudged": True}
+            score = float(verdict["score"])
+            info["write_score"] = score
+            info["written"] = verdict
+            trace.record_reward("write", score, cfg.write_weight)
+            if wrote.get("nodes"):
+                request_term_routing(trace, {"write": list(wrote["nodes"])})
+            slots = verdict.get("slots") or {}
+            unreadable = (verdict.get("board") or {}).get("state") == "unreadable"
+            all_keep = (not unreadable) and all((slots.get(k) or {}).get("state") in ("keep", "none")
+                                                for k in ("milestone", "landmark", "lesson"))
+            trace.record_metrics({
+                "write_score": score,
+                "write_board_unreadable": float(unreadable),
+                "write_board_keep": float(all_keep),
+                "write_board_plus": float(score > 0),
+                "write_board_minus": float(score < 0),
+                **{f"write_board_{k}_entered": float(bool((slots.get(k) or {}).get("entered")))
+                   for k in ("milestone", "landmark", "lesson")},
+                **{f"write_board_{k}_plus": float(float((slots.get(k) or {}).get("score") or 0) > 0)
+                   for k in ("milestone", "landmark", "lesson")},
+                **{f"write_board_{k}_minus": float(float((slots.get(k) or {}).get("score") or 0) < 0)
+                   for k in ("milestone", "landmark", "lesson")},
+            })
+            trace.info["craftax"] = info
+            return
         if not verdict:  # no group verdict (a lone branch, a failed call): what this branch's own checks said
             verdict = {k: {x: v for x, v in wrote[k].items() if x != "rule"} for k in ("rule", "brief") if wrote.get(k)}
             verdict["score"] = float(sum(p if p >= 0 else p * cfg.write_penalty for p in (int(v.get("score") or 0) for v in verdict.values())))
@@ -1110,6 +1168,140 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                               "write_brief_keep": float(parts["brief"].get("state") == "keep")})
         trace.info["craftax"] = info
 
+    async def _check_board_writes(
+        self,
+        infos: list[dict[str, Any]],
+        writes: list[dict[str, Any]],
+        *,
+        gate: Any,
+        price: Any,
+        costs: list | None,
+    ) -> list[dict[str, Any]]:
+        """memory_writer = "policy", world_brief_mode = "board": score each branch's MILESTONE/LANDMARK/LESSON
+        deltas by code + one judge call, filter by `world_board_min_score`, and merge accepted items into the world
+        board under lock."""
+        from craftax_env.adherence import FLOOR_ENTRY
+        from craftax_env.trajectory import check_board
+
+        cfg, shared = self.config, infos[0]["trajectory"]
+        judge = CraftaxMemoryWriter(cfg.judge)
+        node = str(infos[0].get("node_id"))
+        effort = cfg.judge_write_effort or None
+        seed = int(shared["seed"])
+        briefs_file = brief.open_briefs(cfg.state_dir, seed)
+        live_doc = await asyncio.to_thread(briefs_file.read)
+        cur_board = brief.board_of(live_doc)
+        cur_text = brief.render_board(cur_board)
+        names = glyph.achievement_names()
+        floor_entries = tuple(a for a in FLOOR_ENTRY if a)
+        limits = brief.BoardLimits(max_landmarks=cfg.world_board_max_landmarks, max_lessons=cfg.world_board_max_lessons)
+
+        seen = "\n".join([
+            shared["places"], shared["brief"]["text"], cur_text, str(infos[0].get("record_before") or ""),
+            *(f"{i['trajectory']['turn_log']}\n{i['trajectory']['record_end']}" for i in infos),
+            *(str(w.get("places") or "") for w in writes),
+        ])
+        furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
+        reached = set(furthest.get("achievements") or [])
+        sample_places = set(brief._PLACE.findall(BOARD_EXAMPLE_F0)) | set(brief._PLACE.findall(BOARD_EXAMPLE_BELOW))
+        seen_places = set(brief._PLACE.findall(seen))
+        played = max(int(i.get("turns_lost_of") or 0) for i in infos) or 10 ** 6
+        game_text = "\n".join([
+            shared["places"],
+            *(str(i["trajectory"].get(k) or "") for i in infos for k in ("depth", "depth_end", "table", "around_end", "way_down")),
+        ])
+
+        out: list[dict[str, Any]] = []
+        ask_items: list[tuple[str, int, str, str]] = []
+        counts = {"milestone": 0, "landmark": 0, "lesson": 0}
+        prefix = {"milestone": "M", "landmark": "L", "lesson": "S"}
+        for b, w in enumerate(writes):
+            if not w or w.get("mode") != "board":
+                out.append({"mode": "board", "slots": {}, "score": 0.0})
+                continue
+            b_info = w.get("board") or {}
+            if b_info.get("state") == "unreadable":
+                out.append({"mode": "board", "board": dict(b_info), "slots": {}, "score": -float(cfg.write_penalty)})
+                continue
+            slots_in = w.get("slots") or {}
+            slots_out: dict[str, dict[str, Any]] = {}
+            branch_floor = int(w.get("floor") or 0)
+            for kind in ("milestone", "landmark", "lesson"):
+                r = slots_in.get(kind) or {"state": "keep" if kind == "milestone" else "none", "score": 0}
+                res = {k: r.get(k) for k in ("state", "score", "why", "text") if r.get(k) is not None}
+                if r.get("state") == "candidate":
+                    txt = str(r.get("text") or "")
+                    if kind == "milestone":
+                        clean, rej_score, why = brief.check_board_milestone(
+                            txt, cur_board["milestone"], seen, reached, floor_entries, game_text, names,
+                            sample_places, seen_places, limits)
+                    elif kind == "landmark":
+                        clean, rej_score, why = brief.check_board_landmark(
+                            txt, cur_board["landmarks"], seen, game_text, branch_floor,
+                            sample_places, seen_places, limits)
+                    else:
+                        clean, rej_score, why = brief.check_board_lesson(
+                            txt, cur_board["lessons"], seen, game_text, played,
+                            sample_places, seen_places, limits)
+                    if clean is None:
+                        res.update(state="refused", score=float(rej_score), why=why)
+                    else:
+                        counts[kind] += 1
+                        iid = f"{prefix[kind]}{counts[kind]}"
+                        res.update(text=clean, id=iid)
+                        ask_items.append((iid, b, kind, clean))
+                slots_out[kind] = res
+            out.append({"mode": "board", "slots": slots_out, "score": 0.0})
+
+        if ask_items:
+            checked = await check_board(judge, infos, ask_items, cur_text, min_score=cfg.world_board_min_score,
+                                        gate=gate, price=price, costs=costs, effort=effort)
+            if checked is None:
+                for iid, b, kind, _ in ask_items:
+                    out[b]["slots"][kind].update(state="unjudged", score=0.0, why="the judge's check failed")
+            else:
+                by_id, best_ms_id = checked
+                win_ms: str | None = None
+                win_lms: list[str] = []
+                win_lss: list[str] = []
+                for iid, b, kind, clean in ask_items:
+                    v = by_id[iid]
+                    res = out[b]["slots"][kind]
+                    if v["passes"]:
+                        slot_score = 1.0 if v["quality"] >= 3 else 0.5
+                        entered = False
+                        if kind == "milestone":
+                            if iid == best_ms_id:
+                                win_ms = clean
+                                entered = True
+                        elif kind == "landmark":
+                            if v["duplicate_of"] is None:
+                                win_lms.append(clean)
+                                entered = True
+                        else:
+                            if v["duplicate_of"] is None:
+                                win_lss.append(clean)
+                                entered = True
+                        res.update(state="judged", score=slot_score, entered=entered, **v)
+                    elif v["contradicted"] or v["quality"] == 0:
+                        res.update(state="judged", score=-1.0, entered=False, **v)
+                    else:
+                        res.update(state="judged", score=0.0, entered=False, **v)
+                if win_ms or win_lms or win_lss:
+                    await asyncio.to_thread(
+                        brief.apply_board_updates, briefs_file,
+                        milestone=win_ms, landmarks=win_lms, lessons=win_lss,
+                        reached=reached, names=names, limits=limits, node=node,
+                    )
+
+        for row in out:
+            if (row.get("board") or {}).get("state") == "unreadable":
+                continue
+            vals = [float((row["slots"].get(k) or {}).get("score") or 0.0) for k in ("milestone", "landmark", "lesson")]
+            raw_sum = sum(v if v >= 0 else v * cfg.write_penalty for v in vals)
+            row["score"] = float(max(-2.0 * cfg.write_penalty, min(1.0, raw_sum)))
+        return out
+
     async def _check_writes(self, infos: list[dict[str, Any]], *, gate: Any, price: Any, costs: list | None
                             ) -> list[dict[str, Any]] | None:
         """memory_writer = "policy": the leader of a sibling-group call scores what each branch wrote. Per branch
@@ -1121,6 +1313,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         writes = [i.get("write") or {} for i in infos]
         if not any(writes):
             return None
+        if cfg.world_brief and cfg.world_brief_mode == "board" and "brief" in shared and not cfg.rule_book:
+            return await self._check_board_writes(infos, writes, gate=gate, price=price, costs=costs)
         judge, limits, node = CraftaxMemoryWriter(cfg.judge), rulebook.Limits(), str(infos[0].get("node_id"))
         out: list[dict[str, Any]] = [{} for _ in infos]
         effort = cfg.judge_write_effort or None
@@ -1616,8 +1810,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             assert marked in plan_prompt
             plan_prompt = plan_prompt.replace(marked, "Subgoal 1 is one of the OPEN GOALS, whichever you can reach best, unless")
         plan_retry = PLAN_RETRY if findings else PLAN_RETRY_NO_FINDINGS
+        if cfg.plan_next:
+            plan_prompt = plan_prompt_next(plan_prompt)
         if cfg.notes_state:
-            plan_prompt, plan_retry = notes_request_state(plan_prompt), notes_request_state(plan_retry)
+            plan_prompt = notes_request_state(plan_prompt, has_rule_book=cfg.rule_book)
+            plan_retry = notes_request_state(plan_retry, has_rule_book=cfg.rule_book)
         if memory is not None:
             plan_prompt = with_memory_request(plan_prompt, lessons_only=cfg.code_rules)
         # code_rules: what this lineage confirmed so far, inherited from the parent's save
@@ -1656,12 +1853,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             note = (rulebook.SYSTEM_NOTE if cfg.rule_show_share > 0 else "") if cued else rulebook.static_block(rules_start, cfg.rule_form)
             if note:
                 task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{note}")
-        # world_brief: this world's long-term goal, the same text for every branch of its tree
+        # world_brief: this world's long-term goal / collaborative board, the same text for every branch of its tree
         brief_start = None
         if segmented and cfg.world_brief:
             brief_start = await asyncio.to_thread(brief.open_briefs(cfg.state_dir, seed).read)
             if brief_start["text"]:
-                task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{brief.BLOCK.format(text=brief_start['text'])}")
+                tpl = brief.BOARD_BLOCK if cfg.world_brief_mode == "board" else brief.BLOCK
+                task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{tpl.format(text=brief_start['text'])}")
 
         def rules_fire(reply: int) -> list[str]:
             """rule_book: the rules whose trigger just became true and that this branch is shown, added to the
@@ -1732,7 +1930,25 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 traj_start["rules"] = "\n".join(rulebook.rule_row(r) for r in rules_start
                                                 if r.get("floor") in (None, game.floor)) or "(none yet)"
             if brief_start is not None:
-                traj_start["brief"] = {"text": brief_start["text"], "version": int(brief_start["version"])}
+                traj_start["brief"] = {"text": brief_start["text"], "version": int(brief_start["version"]),
+                                       "mode": cfg.world_brief_mode}
+            if cfg.trajectory_plan_choice:
+                if parent_notes["PLAN"]:
+                    is_guided = bool(getattr(cfg.taskset, "guide", False)) or cfg.floor_guide
+                    pchk = check_plan(
+                        game, explored, parent_notes["PLAN"], view=(game.floor, *map(int, game.position)),
+                        brief=brief_start["text"] if (cfg.plan_brief and brief_start and brief_start["text"]) else None,
+                        next_check=True, guided=is_guided,
+                    )
+                    if pchk.next == 1.0:
+                        pline = f"game check at segment start: subgoal 1 is VALID and actionable now ({pchk.next_kind})"
+                    else:
+                        pline = (f"game check at segment start: subgoal 1 is NOT actionable as written ({pchk.next_why}); "
+                                 "branches may deviate to the best open progress")
+                    traj_start["plan_choice"] = {"valid": bool(pchk.next == 1.0), "kind": pchk.next_kind, "why": pchk.next_why, "line": pline}
+                else:
+                    traj_start["plan_choice"] = {"valid": False, "kind": "", "why": "no parent plan",
+                                                 "line": "game check at segment start: no parent plan yet; grade choice on best open progress"}
             traj_start["seed"] = seed
             traj_cells = int(explored.sum())
             traj_light: list[float] = []  # trajectory_light: the share of the view lit after each reply
@@ -2100,6 +2316,60 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             notes = again or notes
                 if reply.terminated:
                     end = "terminated_at_summary"
+                elif cfg.memory_writer == "policy" and cfg.world_brief and cfg.world_brief_mode == "board" and brief_start is not None and not cfg.rule_book:
+                    # additive single-world collaborative board: asked at EVERY segment end
+                    cur_board = brief.board_of(brief_start)
+                    request = board_write_request(
+                        brief_start["text"],
+                        has_milestone=bool(cur_board["milestone"]),
+                        next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None),
+                        open_tools=brief.open_main_steps(game.achievements),
+                    )
+                    limit = cfg.player.max_total_tokens
+                    room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
+                    if room is None or room >= 256:
+                        sampled_before_write = last_sampled()
+                        async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                            reply = await interaction.turn(request)
+                        if reply.terminated:
+                            end = "terminated_at_summary"
+                        else:
+                            content, thinking, _ = reply_parts(reply, interaction.trace)
+                            if logging_turns:
+                                notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
+
+                            def parse_board(content: str | None, thinking: str | None) -> dict[str, Any]:
+                                got = read_board_write(content, thinking)
+                                base = {"mode": "board", "asked": {"board": True}, "raw": (content or "")[:2000],
+                                        "from": sampled_before_write}
+                                if got is None:
+                                    return {**base, "board": {"state": "unreadable", "score": -1,
+                                                              "why": "no MILESTONE, LANDMARK, or LESSON header"},
+                                            "slots": {}}
+                                slots = {}
+                                for k in ("milestone", "landmark", "lesson"):
+                                    v = got.get(k) or ""
+                                    if not v:
+                                        slots[k] = {"state": "keep" if k == "milestone" else "none", "score": 0}
+                                    else:
+                                        slots[k] = {"state": "candidate", "score": 0, "text": v[:500]}
+                                return {**base, "board": {"state": "ok"}, "slots": slots}
+
+                            write_info = parse_board(content, thinking)
+                            limit = cfg.player.max_total_tokens
+                            room = None if limit is None else limit - interaction.trace.num_total_tokens - 512
+                            if cfg.write_retry and write_info["board"].get("state") == "unreadable" and (room is None or room >= 256):
+                                again = BOARD_WRITE_RETRY.format(why=write_info["board"]["why"])
+                                async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
+                                    reply = await interaction.turn(again)
+                                if reply.terminated:
+                                    end = "terminated_at_summary"
+                                else:
+                                    content, thinking, _ = reply_parts(reply, interaction.trace)
+                                    if logging_turns:
+                                        notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
+                                    again_info = parse_board(content, thinking)
+                                    write_info = {**again_info, "retried": [write_info["board"]["why"]], "first": write_info["raw"][:600]}
                 elif cfg.memory_writer == "policy" and (rule_tracker is not None or brief_start is not None):
                     # one more reply: the rule and the brief this segment leaves to other games
                     ask_rule = rule_tracker is not None
@@ -2230,9 +2500,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      "unchecked": claims.unchecked},
             }
             if cfg.code_facts:
+                is_guided = bool(getattr(cfg.taskset, "guide", False)) or cfg.floor_guide
                 check = check_plan(game, explored, sections["PLAN"], view=view,
                                    brief=brief_start["text"] if cfg.plan_brief and brief_start and brief_start["text"] else None,
-                                   next_check=cfg.plan_next)
+                                   next_check=cfg.plan_next, guided=is_guided)
                 judge_inputs.update({"plan_on_goal": check.on_goal, "plan_goal": check.goal, "plan_vital_first": check.vital_first,
                                      **({"plan_next": check.next, "plan_next_kind": check.next_kind, "plan_next_why": check.next_why}
                                         if cfg.plan_next else {}),
@@ -2281,7 +2552,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "rules_closed": float(len(rules_done["occasions"])),
                     **({"rules_score": float(rules_done["score"])} if rules_done["score"] is not None else {})}
                    if rules_done is not None else {}),
-                **({"world_brief_version": float(brief_start["version"])} if brief_start is not None else {}),
+                **({"world_brief_version": float(brief_start["version"]),
+                    **({"world_board_landmarks": float(len(brief.board_of(brief_start)["landmarks"])),
+                        "world_board_lessons": float(len(brief.board_of(brief_start)["lessons"]))}
+                       if cfg.world_brief_mode == "board" else {})} if brief_start is not None else {}),
                 "forfeits": float(sum(forfeits.values())),
                 "first_try_forfeits": float(sum(first_try.values())),
                 "forfeit_penalized": float(forfeit_penalized),
@@ -2319,7 +2593,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "notes_retried": float(notes_retried),
                     "plan_places_fixed": float(len(plan_fixes)),
                     **{f"notes_retry_{r}": float(notes_retried and retry_reason == r) for r in NOTES_RETRY_REASONS},
-                    "notes_format": notes_format(sections, STATE_SECTIONS if cfg.notes_state else PLAN_SECTIONS if cfg.code_facts else SECTIONS),
+                    "notes_format": notes_format(
+                        sections,
+                        (STATE_SECTIONS if findings else STATE_SECTIONS_NO_FINDINGS) if cfg.notes_state
+                        else (PLAN_SECTIONS if findings else ("PLAN", "SURVIVAL")) if cfg.code_facts else SECTIONS,
+                    ),
                     "explored_cells": float(explored.sum()),
                     "lit_new_below": float(int(explored[1:].sum()) - lit_below_start),
                     "dark_uncovered": float(dark_uncovered),
