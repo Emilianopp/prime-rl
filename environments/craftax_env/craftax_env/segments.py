@@ -351,12 +351,17 @@ BOARD_EXAMPLE_BELOW = (
 BOARD_MILESTONE_FIRST = "There is no milestone yet: write the first one."
 BOARD_MILESTONE_NEXT = ('Rewrite ONLY if the current milestone was reached or this segment saw the deepest floor\'s '
                         'down-ladder that MILESTONE lacks or has wrong; otherwise answer "keep".')
+BOARD_SHAPLEY_NOTE = (
+    " Other branches on this map are writing updates at the same time: prefer specific, distinctive discoveries "
+    "from your own path (rare features, deep-floor landmarks, concrete lessons) over obvious basics that other "
+    "branches will also report."
+)
 BOARD_WRITE_PROMPT = """\
 MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
 serve only your own next segment; what you write here updates this world's SHARED WORLD MEMORY, which every later \
 try on THIS map reads at its start. A reviewer who sees the whole map scores each item you propose (0-3) and only \
 grounded, new, useful items enter the shared memory. Answering "keep" or "none" is normal and costs nothing; \
-invented places, false claims, or unreadable formatting count against you.
+invented places, false claims, or unreadable formatting count against you.{shapley_note}
 
 Update any of these three slots with what THIS segment newly discovered (at most ONE line per slot; do NOT repeat \
 anything already in WORLD MEMORY below):
@@ -390,6 +395,7 @@ def board_write_request(
     has_milestone: bool,
     next_floor: str | None = None,
     open_tools: list[str] | tuple[str, ...] | None = None,
+    shapley_prompt: bool = False,
 ) -> str:
     """The per-segment single-world memory update request (`world_brief_mode = "board"`)."""
     if open_tools is None:
@@ -399,6 +405,7 @@ def board_write_request(
     else:
         tools = ""
     return BOARD_WRITE_PROMPT.format(
+        shapley_note=BOARD_SHAPLEY_NOTE if shapley_prompt else "",
         milestone_ask=BOARD_MILESTONE_NEXT if has_milestone else BOARD_MILESTONE_FIRST,
         next=f" (here: {next_floor})" if next_floor else "",
         tools=tools,

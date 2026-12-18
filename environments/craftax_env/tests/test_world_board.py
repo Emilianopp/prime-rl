@@ -684,3 +684,183 @@ def test_board_eval_modes_code_only_and_board_judge_only(tmp_path, monkeypatch):
     assert any("coal vein" in s for s in lin_player.systems[2:])
     summ = eval_linear.summarize(rows, attempts=2)
     assert "1" in summ["by_attempt"] and "2" in summ["by_attempt"] and summ["best_of_attempts"]["n"] == 1
+
+
+def test_board_shapley_credit_assignment_and_prompt(tmp_path, monkeypatch):
+    from craftax_env.taskset import _board_duplicate_clusters
+
+    names = glyph.achievement_names()
+    # 1. Prompt purity: default control prompt unchanged; shapley_prompt=True adds concurrency note
+    p_ctrl = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon")
+    p_shap = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon", shapley_prompt=True)
+    assert "Other branches on this map are writing updates at the same time" not in p_ctrl
+    assert "Other branches on this map are writing updates at the same time" in p_shap
+
+    # 2. Pure cluster helper: transitive duplicate_of chains, failing-root isolation, and code-dup fallback
+    ask = [
+        ("L1", 0, "landmark", "F0 (10,12): iron vein"),
+        ("L2", 1, "landmark", "F0 (10,12): iron ore"),
+        ("L3", 2, "landmark", "F0 (11,12): iron deposit"),
+        ("L4", 3, "landmark", "F0 (30,30): chest"),
+        ("L5", 4, "landmark", "F0 (30,30): wooden chest"),
+        ("M1", 0, "milestone", "enter_dungeon: find open ladder"),
+        ("M2", 1, "milestone", "enter_dungeon: descend down-ladder at F0 (20,20)"),
+        ("M3", 2, "milestone", "make_stone_pickaxe: mine stone first"),
+    ]
+    by_id = {
+        "L1": {"passes": True, "duplicate_of": None},
+        "L2": {"passes": True, "duplicate_of": "L1"},
+        "L3": {"passes": True, "duplicate_of": "L2"},  # transitive chain L3 -> L2 -> L1
+        "L4": {"passes": True, "duplicate_of": None},
+        "L5": {"passes": True, "duplicate_of": None},  # judge missed dup; code-dup catches exact coord
+        "M1": {"passes": True, "duplicate_of": None},
+        "M2": {"passes": True, "duplicate_of": None},  # judge missed dup; code-dup catches same goal_of
+        "M3": {"passes": True, "duplicate_of": None},  # different goal_of -> distinct cluster
+    }
+    c_all = _board_duplicate_clusters(ask, by_id, names, use_code_dup=True)
+    assert c_all == {"L1": 3, "L2": 3, "L3": 3, "L4": 2, "L5": 2, "M1": 2, "M2": 2, "M3": 1}
+    c_judge_only = _board_duplicate_clusters(ask, by_id, names, use_code_dup=False)
+    assert c_judge_only == {"L1": 3, "L2": 3, "L3": 3, "L4": 1, "L5": 1, "M1": 1, "M2": 1, "M3": 1}
+
+    # Failing item referenced by duplicate_of does not inflate cluster size
+    by_id_fail = {"L1": {"passes": False, "duplicate_of": None}, "L2": {"passes": True, "duplicate_of": "L1"}}
+    assert _board_duplicate_clusters(ask[:2], by_id_fail, names, use_code_dup=True) == {"L2": 1}
+
+    # 3. End-to-end _check_board_writes + _pay_write: Shapley vs control, clipping unblock, zero free-riding, metrics
+    async def run_case(subdir, *, shapley: bool, beta: float = 0.5):
+        task, env = make(
+            tmp_path / subdir,
+            code_facts=True, notes_findings=False, notes_state=True, plan_brief=True,
+            world_brief=True, world_brief_mode="board", memory_writer="policy",
+            write_weight=0.25, write_penalty=0.25, write_repeat_penalty=0.05,
+            world_board_shapley=shapley, world_board_shapley_beta=beta,
+            judge=CrafterJudgeConfig(model="stub"), judge_mode="group",
+        )
+        seed = int(task.data.info["seed"])
+
+        async def fake_board(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+            ans = {
+                "items": [
+                    # 3 siblings propose same enter_dungeon milestone (M2/M3 omit duplicate_of -> code-dup merges to k=3)
+                    {"id": "M1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "good"},
+                    {"id": "M2", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "good"},
+                    {"id": "M3", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "good"},
+                    # L1 unique landmark (score 2 -> base 0.5); L2 contradicted (-0.25)
+                    {"id": "L1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 2, "why": "real iron"},
+                    {"id": "L2", "grounded": False, "new": True, "useful": False, "contradicted": True, "duplicate_of": None, "score": 0, "why": "fake"},
+                    # S1 & S2 duplicate lessons (k=2, score 2 -> base 0.5); S3 unique lesson (k=1, score 2 -> base 0.5)
+                    {"id": "S1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 2, "why": "useful"},
+                    {"id": "S2", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": "S1", "score": 1, "why": "dup of S1"},
+                    {"id": "S3", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 2, "why": "distinct"},
+                ],
+                "best_milestone": "M1",
+            }
+            return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+        monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_board)
+
+        class Trace:
+            def __init__(self, info):
+                self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+            def record_reward(self, name, score, weight):
+                self.rewards[name], self.weights[name] = score, weight
+            def record_metrics(self, metrics):
+                self.metrics.update(metrics)
+
+        shared = {
+            "turn_log": "t0 F0 (10,12) HP9 | MOVE_RIGHT: moved", "record_end": "end",
+            "plan": "1. collect_wood", "survival": "none", "notes_state": True,
+            "places": "KNOWN PLACES: iron F0 (12,12), coal F0 (14,12)", "next_step": "make_wood_pickaxe",
+            "table": "table", "seed": seed,
+            "brief": {"text": "", "version": 0, "mode": "board"},
+        }
+        writes = [
+            # B0: milestone (k=3) + unique landmark (k=1) -> unblocks 1.0 clip vs B1!
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "candidate", "score": 0, "text": "enter_dungeon: find open ladder on F0"},
+                "landmark": {"state": "candidate", "score": 0, "text": "F0 (12,12): iron vein"},
+                "lesson": {"state": "none", "score": 0},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B1: milestone (k=3) only
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "candidate", "score": 0, "text": "enter_dungeon: locate ladder down"},
+                "landmark": {"state": "none", "score": 0},
+                "lesson": {"state": "none", "score": 0},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B2: milestone (k=3) + dup lesson S1 (k=2)
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "candidate", "score": 0, "text": "enter_dungeon: go down ladder"},
+                "landmark": {"state": "none", "score": 0},
+                "lesson": {"state": "candidate", "score": 0, "text": "Night zombies near spawn hit hard without a sword."},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B3: dup lesson S2 (k=2) only
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "keep", "score": 0},
+                "landmark": {"state": "none", "score": 0},
+                "lesson": {"state": "candidate", "score": 0, "text": "Zombies near spawn hurt badly if unarmed at night."},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B4: unique lesson S3 (k=1) only
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "keep", "score": 0},
+                "landmark": {"state": "none", "score": 0},
+                "lesson": {"state": "candidate", "score": 0, "text": "Water west of spawn blocks movement until bridged with stone."},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B5: all keep/none (must stay 0.0 -> zero free-riding!)
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "keep", "score": 0},
+                "landmark": {"state": "none", "score": 0},
+                "lesson": {"state": "none", "score": 0},
+            }, "achievements": [], "floor": 0, "places": "F0 (12,12)", "nodes": []},
+            # B6: contradicted landmark (-0.25)
+            {"mode": "board", "board": {"state": "ok"}, "slots": {
+                "milestone": {"state": "keep", "score": 0},
+                "landmark": {"state": "candidate", "score": 0, "text": "F0 (14,12): diamond vein"},
+                "lesson": {"state": "none", "score": 0},
+            }, "achievements": [], "floor": 0, "places": "F0 (14,12)", "nodes": []},
+        ]
+        infos = [{"node_id": f"n-{i}", "record_before": "start", "turns_lost_of": 40,
+                  "trajectory": dict(shared), "write": w} for i, w in enumerate(writes)]
+        verdicts = await env._check_writes(infos, gate=None, price=None, costs=None)
+        traces = []
+        for info, v in zip(infos, verdicts):
+            info["trajectory_judge"] = {"written": v}
+            t = Trace(info)
+            env._pay_write(t)
+            traces.append(t)
+        return traces
+
+    ctrl = asyncio.run(run_case("ctrl", shapley=False))
+    ctrl_b1 = asyncio.run(run_case("ctrl_b1", shapley=True, beta=1.0))
+    shap = asyncio.run(run_case("shap", shapley=True, beta=0.5))
+
+    # Control == beta=1.0 identically
+    assert [t.rewards["write"] for t in ctrl] == pytest.approx([t.rewards["write"] for t in ctrl_b1])
+    # Under control, B0 (milestone + unique landmark) tied B1 (milestone only) at 1.0 due to clip!
+    assert ctrl[0].rewards["write"] == pytest.approx(1.0)
+    assert ctrl[1].rewards["write"] == pytest.approx(1.0)
+
+    # Under Shapley (beta=0.5):
+    # B0: milestone 1.0*(0.5 + 0.5/3)=2/3 + unique landmark 0.5*1.0 -> 7/6 clipped to 1.0
+    assert shap[0].rewards["write"] == pytest.approx(1.0)
+    # B1: milestone only (k=3) -> 2/3, strictly less than B0!
+    assert shap[1].rewards["write"] == pytest.approx(2.0 / 3.0)
+    assert shap[0].rewards["write"] > shap[1].rewards["write"]
+    # B2: milestone (2/3) + dup lesson (0.5 * 0.75 = 0.375) -> 1.0417 clipped to 1.0
+    assert shap[2].rewards["write"] == pytest.approx(1.0)
+    # B3 (dup lesson k=2) gets 0.375 vs B4 (unique lesson k=1) gets 0.50 -> unique strictly beats dup!
+    assert shap[3].rewards["write"] == pytest.approx(0.375)
+    assert shap[4].rewards["write"] == pytest.approx(0.5)
+    assert shap[4].rewards["write"] > shap[3].rewards["write"]
+    # B5 (keep/none) gets 0.0 (zero free-riding!) and B6 (contradicted) gets -0.25
+    assert shap[5].rewards["write"] == pytest.approx(0.0)
+    assert shap[6].rewards["write"] == pytest.approx(-0.25)
+
+    # Telemetry metrics logged cleanly
+    assert shap[0].metrics["write_board_unique_pass"] == 1.0
+    assert shap[0].metrics["write_board_dup_pass"] == 1.0
+    assert shap[0].metrics["write_board_milestone_cluster_k"] == 3.0
+    assert shap[0].metrics["write_board_landmark_cluster_k"] == 1.0
+    assert shap[0].metrics["write_board_mean_cluster_k"] == pytest.approx(2.0)
+    assert shap[4].metrics["write_board_unique_pass"] == 1.0
+    assert shap[4].metrics["write_board_lesson_cluster_k"] == 1.0
+    assert "write_board_mean_cluster_k" not in shap[5].metrics

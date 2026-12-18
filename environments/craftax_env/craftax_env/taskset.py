@@ -453,6 +453,20 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_judge: bool = True
     """world_brief_mode = "board": call the LLM judge (`check_board`) to filter proposed updates; when False,
     admit candidates that pass deterministic `brief.py` checks without any LLM judge call (autonomous eval mode)."""
+    world_board_shapley: bool = False
+    """world_brief_mode = "board": apply Shapley-blended MARL credit assignment across duplicate sibling proposals
+    in `_check_board_writes`. Each passing slot in an equivalence cluster of size `k >= 1` receives
+    `slot_score * (beta + (1 - beta) / k)`, rewarding complementary discoveries while remaining order-invariant
+    and free-riding resistant (`keep`/`none` stays 0.0)."""
+    world_board_shapley_beta: float = Field(0.5, ge=0.0, le=1.0)
+    """world_board_shapley: blend weight `beta` on individual grounded score vs. `1/k` Shapley split
+    (`1.0` recovers flat `tr-mem40-v2` control; `0.0` is pure `1/k` Shapley; `0.5` is the default)."""
+    world_board_shapley_code_dup: bool = True
+    """world_board_shapley: in addition to the judge's `duplicate_of` links, also cluster passing sibling pairs
+    that collide under deterministic checks (`_landmark_dup`, `_lesson_dup(share=0.45)`, or same milestone goal)."""
+    world_board_shapley_prompt: bool = False
+    """world_board_shapley: append a 1-sentence hint in `BOARD_WRITE_PROMPT` noting that peer branches write
+    concurrently so distinctive discoveries are preferred. Off by default for a clean reward-only ablation."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -981,6 +995,68 @@ def child_task(task: vf.Task, node: dict[str, Any]) -> vf.Task:
     return task.with_data(system_prompt=continuation_prompt(base, node.get("summary")), prompt=None, info=info, name=name)
 
 
+def _board_duplicate_clusters(
+    ask_items: list[tuple[str, int, str, str]],
+    by_id: dict[str, dict[str, Any]],
+    names: list[str],
+    *,
+    use_code_dup: bool = True,
+) -> dict[str, int]:
+    """Compute order-invariant duplicate cluster sizes `k >= 1` among passing board proposals per slot kind.
+
+    Uses Union-Find over passing items of each kind:
+    1. Judge `duplicate_of` edges between passing items of the same kind (handles transitive chains).
+    2. Optional deterministic fallback (`use_code_dup`): `brief._landmark_dup`, `brief._lesson_dup(share=0.45)`,
+       or identical `brief.goal_of` for milestones so sibling collisions still cluster when the judge omits
+       `duplicate_of`.
+    """
+    out: dict[str, int] = {}
+    for kind in ("milestone", "landmark", "lesson"):
+        passing = [(iid, clean) for iid, _, k, clean in ask_items if k == kind and (by_id.get(iid) or {}).get("passes")]
+        if not passing:
+            continue
+        parent = {iid: iid for iid, _ in passing}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: str, b: str) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        for iid, _ in passing:
+            ref = (by_id.get(iid) or {}).get("duplicate_of")
+            if ref in parent:
+                union(iid, ref)
+
+        if use_code_dup and len(passing) > 1:
+            goals = {iid: brief.goal_of(f"MILESTONE: {txt}", names) for iid, txt in passing} if kind == "milestone" else {}
+            for i in range(len(passing)):
+                iid_a, txt_a = passing[i]
+                for j in range(i + 1, len(passing)):
+                    iid_b, txt_b = passing[j]
+                    if find(iid_a) == find(iid_b):
+                        continue
+                    if kind == "landmark" and brief._landmark_dup(txt_b, [txt_a]):
+                        union(iid_a, iid_b)
+                    elif kind == "lesson" and brief._lesson_dup(txt_b, [txt_a], share=0.45):
+                        union(iid_a, iid_b)
+                    elif kind == "milestone" and goals[iid_a] is not None and goals[iid_a] == goals[iid_b]:
+                        union(iid_a, iid_b)
+
+        counts: dict[str, int] = {}
+        for iid, _ in passing:
+            rt = find(iid)
+            counts[rt] = counts.get(rt, 0) + 1
+        for iid, _ in passing:
+            out[iid] = counts[find(iid)]
+    return out
+
+
 class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
     # --- resources ---------------------------------------------------------------
     def _store(self) -> StateStore:
@@ -1203,12 +1279,21 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             unreadable = (verdict.get("board") or {}).get("state") == "unreadable"
             all_keep = (not unreadable) and all((slots.get(k) or {}).get("state") in ("keep", "none")
                                                 for k in ("milestone", "landmark", "lesson"))
+            pass_ks = {
+                k: int(s["cluster_size"])
+                for k in ("milestone", "landmark", "lesson")
+                if (s := slots.get(k) or {}).get("passes") and s.get("cluster_size")
+            }
             trace.record_metrics({
                 "write_score": score,
                 "write_board_unreadable": float(unreadable),
                 "write_board_keep": float(all_keep),
                 "write_board_plus": float(score > 0),
                 "write_board_minus": float(score < 0),
+                "write_board_unique_pass": float(sum(1 for v in pass_ks.values() if v == 1)),
+                "write_board_dup_pass": float(sum(1 for v in pass_ks.values() if v > 1)),
+                **({"write_board_mean_cluster_k": float(sum(pass_ks.values()) / len(pass_ks))} if pass_ks else {}),
+                **{f"write_board_{k}_cluster_k": float(v) for k, v in pass_ks.items()},
                 **{f"write_board_{k}_entered": float(bool((slots.get(k) or {}).get("entered")))
                    for k in ("milestone", "landmark", "lesson")},
                 **{f"write_board_{k}_plus": float(float((slots.get(k) or {}).get("score") or 0) > 0)
@@ -1414,17 +1499,25 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         if not brief._lesson_dup(clean, win_lss, share=0.45):
                             win_lss.append(clean)
                             entered_ids.add(iid)
+                    cluster_sizes = _board_duplicate_clusters(
+                        ask_items, by_id, names, use_code_dup=cfg.world_board_shapley_code_dup,
+                    )
+                    beta = float(cfg.world_board_shapley_beta)
                     for iid, b, kind, clean in ask_items:
                         v = by_id[iid]
                         res = out[b]["slots"][kind]
                         if v["passes"]:
                             slot_score = 1.0 if v["quality"] >= 3 else 0.5
+                            k = cluster_sizes.get(iid, 1)
+                            mult = (beta + (1.0 - beta) / k) if cfg.world_board_shapley else 1.0
+                            slot_score *= mult
                             if kind == "milestone" and iid == best_ms_id:
                                 win_ms = clean
                                 entered = True
                             else:
                                 entered = iid in entered_ids
-                            res.update(state="judged", score=slot_score, entered=entered, **v)
+                            res.update(state="judged", score=slot_score, entered=entered,
+                                       cluster_size=k, shapley_mult=mult, **v)
                         elif v["contradicted"] or v["quality"] == 0:
                             res.update(state="judged", score=-float(cfg.write_penalty), entered=False, **v)
                         else:
@@ -2468,6 +2561,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         has_milestone=bool(cur_board["milestone"]),
                         next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None),
                         open_tools=brief.open_main_steps(game.achievements),
+                        shapley_prompt=cfg.world_board_shapley_prompt,
                     )
                     limit = cfg.player.max_total_tokens
                     room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
