@@ -684,3 +684,234 @@ def test_board_eval_modes_code_only_and_board_judge_only(tmp_path, monkeypatch):
     assert any("coal vein" in s for s in lin_player.systems[2:])
     summ = eval_linear.summarize(rows, attempts=2)
     assert "1" in summ["by_attempt"] and "2" in summ["by_attempt"] and summ["best_of_attempts"]["n"] == 1
+
+
+def test_judge_curated_board_ops_guardrails_zero_leak_and_eval_linear(tmp_path, monkeypatch):
+    from craftax_env import eval_linear
+    from craftax_env.taskset import CraftaxTaskset, child_task
+
+    names = glyph.achievement_names()
+    floor_entries = tuple(a for a in FLOOR_ENTRY if a)
+    bf = brief.open_briefs(str(tmp_path / "ops"), 19)
+    limits = brief.BoardLimits(max_landmarks=4, max_lessons=4)
+    seen = "I stood at F0 (10,12), F0 (30,12), F1 (20,22), F1 (22,24)"
+    game = "F0 (Overworld); down-ladder open, at F0 (30,12)\nF1 (Dungeon); down-ladder closed, 2/8 kills, at F1 (20,22)\n- ladder up: F1 (19,20)"
+
+    # 1. Seed initial board with ADD + milestone + refusal of unseen coord / wrong ladder / station
+    r1 = brief.apply_board_ops(
+        bf,
+        {
+            "milestone": "enter_dungeon: down-ladder at F0 (30,12); bring stone tools.",
+            "landmarks": [
+                {"op": "add", "text": "F0 (30,12): down-ladder to F1 (open)"},
+                {"op": "add", "text": "F0 (10,12): coal vein"},
+                {"op": "add", "text": "F0 (45,45): secret diamond vein"},  # unseen -> refused (and > cap=2 anyway)
+            ],
+            "lessons": [
+                {"op": "add", "text": "Zombies at night hurt unarmed players; craft a stone sword first."},
+                {"op": "add", "text": "Water west of F0 (10,12) blocks movement until bridged with stone."},
+            ],
+        },
+        seen_text=seen, game_text=game, reached=set(), floor_entries=floor_entries, names=names, limits=limits, node="n1",
+    )
+    assert r1["changed"] and r1["milestone"] and r1["lm_add"] == 2 and r1["ls_add"] == 2 and r1["refused"] == 1
+    doc1 = bf.read()
+    revs1 = brief.board_revs(doc1)
+    assert revs1 == {"L1": 1, "L2": 1, "S1": 1, "S2": 1}
+    rendered = brief.render_board_with_ids(doc1, limits)
+    assert "[L1, PINNED]" in rendered and "[L2]" in rendered and "[S1]" in rendered and "(2/4)" in rendered
+    # Player-facing render_board keeps clean format without IDs
+    player_txt = brief.render_board(brief.board_of(doc1))
+    assert "[L1" not in player_txt and "F0 (30,12): down-ladder" in player_txt
+
+    # 2. Guardrails: unseen coord update refused, pinned drop refused without replacement, valid update + drop succeed
+    r2 = brief.apply_board_ops(
+        bf,
+        {
+            "milestone": None,
+            "landmarks": [
+                {"op": "drop", "id": "L1", "why": "try dropping pinned ladder"},  # refused!
+                {"op": "drop", "id": "L2", "why": "F0 coal obsolete"},            # allowed!
+                {"op": "update", "id": "L1", "text": "F0 (46,46): fake ladder"},  # unseen + wrong -> refused!
+                {"op": "add", "text": "F1 (20,22): down-ladder to F2 (closed, 2/8 kills)"},
+                {"op": "add", "text": "F1 (22,24): fountain for drinking"},
+            ],
+            "lessons": [
+                {"op": "update", "id": "S1", "text": "Night zombies and F1 orcs hit hard; fight only with stone sword and HP>=6."},
+                {"op": "drop", "id": "S2", "why": "no longer on F0"},
+            ],
+        },
+        seen_text=seen, game_text=game, reached={"enter_dungeon"}, floor_entries=floor_entries, names=names,
+        base_revs=revs1, limits=limits, node="n2",
+    )
+    assert r2["changed"] and r2["lm_drop"] == 1 and r2["lm_add"] == 2 and r2["ls_update"] == 1 and r2["ls_drop"] == 1
+    assert r2["refused"] == 2  # pinned L1 drop + unseen L1 update
+    st2 = brief.board_state_of(bf.read())
+    assert [x["id"] for x in st2["landmark_items"]] == ["L1", "L3", "L4"]
+    assert [x["id"] for x in st2["lesson_items"]] == ["S1"] and st2["lesson_items"][0]["rev"] == 2
+
+    # 3. Stale rev concurrency safety: another group with old revs1 cannot clobber S1 (rev=2), while ADD still merges
+    r3 = brief.apply_board_ops(
+        bf,
+        {
+            "milestone": None,
+            "landmarks": [],
+            "lessons": [
+                {"op": "update", "id": "S1", "text": "Stale overwrite of S1 from earlier snapshot."},
+                {"op": "add", "text": "Place a torch before exploring unlit rooms on F1."},
+            ],
+        },
+        seen_text=seen, game_text=game, reached={"enter_dungeon"}, floor_entries=floor_entries, names=names,
+        base_revs=revs1, limits=limits, node="n3",
+    )
+    assert r3["ls_update"] == 0 and r3["ls_add"] == 1 and r3["refused"] == 1
+    assert "F1 orcs" in brief.board_state_of(bf.read())["lesson_items"][0]["text"]
+
+    # 4. Zero-leak check + end-to-end training group (`memory_writer="judge"`, `world_brief_mode="board"`)
+    curate_prompts: list[str] = []
+    traj_calls = 0
+
+    async def fake_traj(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        nonlocal traj_calls
+        traj_calls += 1
+        ans = {"verdicts": [
+            {"branch": "A", "worked_on": "explored east", "advance": 2, "choice": 3, "prospect": 2, "safety": 3, "waste": 3, "notes": 2},
+            {"branch": "B", "worked_on": "died to zombie", "advance": 1, "choice": 1, "prospect": 1, "safety": 0, "waste": 2, "notes": 1},
+        ]}
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    async def fake_curate(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        curate_prompts.append(messages if isinstance(messages, str) else str(messages))
+        ans = {
+            "milestone": "enter_dungeon: explore F0 for open down-ladder.",
+            "landmarks": [
+                {"op": "add", "text": "F0 (12,12): iron vein"},
+                {"op": "add", "text": "F0 (47,47): leaked secret ladder"},  # must be refused by deterministic check!
+            ],
+            "lessons": [
+                {"op": "add", "text": "Branch A survived by avoiding night zombies; branch B died unarmed."},
+            ],
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", fake_traj)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_curate)
+
+    task, env = make(
+        tmp_path / "train_jboard",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=2,
+        trajectory_weight=1.0, trajectory_depth=True, trajectory_full=True,
+        trajectory_plan_choice=True, trajectory_notes_grade=True,
+        world_brief=True, world_brief_mode="board", memory_writer="judge", judge_write_share=1.0,
+        write_weight=0.0, plan_brief=True, plan_next=True,
+    )
+    seed = int(task.data.info["seed"])
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+        def record_reward(self, name, score, weight):
+            self.rewards[name], self.weights[name] = score, weight
+        def record_metrics(self, metrics):
+            self.metrics.update(metrics)
+
+    shared_t = {
+        "turn_log": "t0 F0 (10,12) HP9 | MOVE_RIGHT: moved", "record_end": "F0 (12,12) HP9",
+        "plan": "1. collect_wood", "survival": "none", "notes_state": True,
+        "places": "KNOWN PLACES: iron F0 (12,12)", "next_step": "make_wood_pickaxe",
+        "table": "SECRET_TABLE_UNSEEN F0 (47,47)",
+        "depth": "F0 (Overworld); down-ladder open, at F0 (47,47) (not seen by the agent yet)",
+        "depth_end": "F0 (Overworld); down-ladder open, at F0 (47,47) (not seen by the agent yet)",
+        "around_end": "SECRET_AROUND_UNSEEN F0 (47,47)",
+        "way_down": "SECRET_WAY_DOWN F0 (47,47)",
+        "board_meta": {"places": "KNOWN PLACES: iron F0 (12,12)", "achievements": [], "floor": 0, "max_floor": 0},
+        "seed": seed,
+        "brief": {"text": "", "version": 0, "mode": "board"},
+    }
+    traces = [
+        Trace({"node_id": f"jb-{i}", "parent": "p0", "group_key": "p0", "depth": 1, "record_before": "start",
+               "turns": 2, "turns_lost_of": 2, "trajectory": dict(shared_t)})
+        for i in range(2)
+    ]
+
+    async def run_jboard_group():
+        await asyncio.gather(*(env._grade_trajectory(t) for t in traces))
+
+    asyncio.run(run_jboard_group())
+    assert traj_calls == 1 and len(curate_prompts) == 1
+    # Zero full-map leakage into curator prompt!
+    assert "SECRET_TABLE_UNSEEN" not in curate_prompts[0]
+    assert "SECRET_AROUND_UNSEEN" not in curate_prompts[0]
+    assert "SECRET_WAY_DOWN" not in curate_prompts[0]
+    assert "(47,47)" not in curate_prompts[0]
+    # Metrics and board updates persisted cleanly; leaked (47,47) op refused!
+    assert traces[0].metrics["judge_board_called"] == 1.0
+    assert traces[0].metrics["judge_board_lm_add"] == 1.0
+    assert traces[0].metrics["judge_board_ls_add"] == 1.0
+    assert traces[0].metrics["judge_board_refused"] == 1.0
+    assert "write" not in traces[0].rewards
+    b_train = brief.board_of(brief.open_briefs(env.config.state_dir, seed).read())
+    assert any("iron vein" in x for x in b_train["landmarks"])
+    assert not any("47,47" in x for x in b_train["landmarks"])
+    assert any("Branch A survived" in x for x in b_train["lessons"])
+
+    # 5. End-to-end inference-time `eval_linear.py` with `--memory-writer judge` (no policy <memory> turn!)
+    lin_prompts: list[str] = []
+
+    class NoMemoryPlayer:
+        def __init__(self):
+            self.systems: list[str] = []
+            self.got_memory_req = False
+        def interaction(self, task, **_kw):
+            from contextlib import asynccontextmanager
+            self.systems.append(task.data.system_prompt or "")
+            trace = eval_linear._EvalTrace(f"jb-lin-{len(self.systems)}")
+            player = self
+            class _I:
+                def __init__(self):
+                    self.trace = trace
+                    self._run = SimpleNamespace(_session=SimpleNamespace(ctx=eval_linear._Ctx(sampling=eval_linear._Sampling(max_tokens=256))))
+                async def turn(self, msg):
+                    if "SHARED WORLD MEMORY" in msg and "<memory>" in msg:
+                        player.got_memory_req = True
+                    if "END OF SEGMENT" in msg:
+                        return SimpleNamespace(last_reply=PLAN_STATE_NOTES, last_reasoning="", terminated=False)
+                    return SimpleNamespace(last_reply="<action>MOVE_RIGHT</action>", last_reasoning="", terminated=False)
+            @asynccontextmanager
+            async def _cm():
+                yield _I()
+            return _cm()
+
+    async def fake_curate_lin(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        lin_prompts.append(messages if isinstance(messages, str) else str(messages))
+        ans = {
+            "milestone": "enter_dungeon: find open ladder on F0.",
+            "landmarks": [{"op": "add", "text": "F0 (24,24): coal vein"}],
+            "lessons": [{"op": "add", "text": "Gather wood and stone before engaging mobs on F0."}],
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_curate_lin)
+
+    lin_dir = str(tmp_path / "lin_jboard")
+    lin_args = eval_linear.parse_args.__globals__["argparse"].Namespace(
+        base_url="http://unused/v1", model="stub", out_dir=lin_dir,
+        seed_start=10000, num_worlds=1, attempts=2, max_segments=1, on_death="respawn",
+        world_brief=1, world_board_judge=1, memory_writer="judge", max_landmarks=24, max_lessons=16,
+        segment_turns=2, segment_tokens=52000, window_turns=20, temperature=0.7,
+        max_tokens=1024, concurrency=1, judge_backend="openai", judge_model="gemini-3.5-flash-lite",
+        judge_effort="medium", judge_concurrency=1, judge_token_file="", judge_config_dir="",
+        judge_bin="", judge_fallback_backend="", judge_fallback_model="",
+        judge_fallback2_backend="", judge_fallback2_model="",
+    )
+    lin_env = eval_linear.build_env(lin_args, lin_dir)
+    lin_tasks = list(CraftaxTaskset(lin_env.config.taskset).load())
+    lin_player = NoMemoryPlayer()
+    rows = asyncio.run(eval_linear.run_world(
+        lin_env, lin_tasks[0], lin_player, lin_args, asyncio.Semaphore(1), str(tmp_path / "lin_jb_attempts.jsonl"),
+    ))
+    assert not lin_player.got_memory_req  # policy never asked for <memory> turn!
+    assert len(lin_prompts) == 2
+    assert rows[0]["board_landmarks"] == 1 and rows[1]["board_version"] >= 1
+    assert any("coal vein" in s for s in lin_player.systems[1:])  # Attempt 2 read Attempt 1's judge-curated board!

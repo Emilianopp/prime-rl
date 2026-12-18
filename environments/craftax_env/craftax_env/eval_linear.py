@@ -169,23 +169,26 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
     os.makedirs(state_dir, exist_ok=True)
     ep_log = os.path.join(out_dir, "episodes.jsonl")
 
+    mem_writer = getattr(args, "memory_writer", "policy")
     judge_cfg = None
-    if args.world_brief and args.world_board_judge:
+    if args.world_brief and (args.world_board_judge or mem_writer == "judge"):
         jkw: dict[str, Any] = {
             "backend": args.judge_backend,
             "model": args.judge_model,
-            "claude_effort": args.judge_effort,
-            "claude_concurrency": args.judge_concurrency,
         }
         if args.judge_backend == "openai":
             jkw["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai/"
             jkw["api_key_var"] = "GEMINI_API_KEY"
+        if args.judge_effort:
+            os.environ.setdefault("CLAUDE_JUDGE_EFFORT", str(args.judge_effort))
+        if args.judge_concurrency:
+            os.environ.setdefault("CLAUDE_JUDGE_CONCURRENCY", str(args.judge_concurrency))
         if args.judge_token_file:
-            jkw["claude_token_file"] = args.judge_token_file
+            os.environ["CLAUDE_JUDGE_TOKEN_FILE"] = str(args.judge_token_file)
         if args.judge_config_dir:
-            jkw["claude_config_dir"] = args.judge_config_dir
+            os.environ["CLAUDE_JUDGE_CONFIG_DIR"] = str(args.judge_config_dir)
         if args.judge_bin:
-            jkw["claude_bin"] = args.judge_bin
+            os.environ["CLAUDE_JUDGE_BIN"] = str(args.judge_bin)
         if args.judge_fallback_backend:
             jkw["fallback_backend"] = args.judge_fallback_backend
             jkw["fallback_model"] = args.judge_fallback_model or args.judge_model
@@ -254,9 +257,10 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         world_board_min_score=2,
         world_board_max_landmarks=args.max_landmarks,
         world_board_max_lessons=args.max_lessons,
-        world_board_judge=bool(args.world_board_judge),
-        memory_writer="policy" if args.world_brief else "judge",
-        write_weight=0.5 if args.world_brief else 0.0,
+        world_board_judge=bool(args.world_board_judge) or (mem_writer == "judge"),
+        memory_writer=mem_writer if args.world_brief else "judge",
+        judge_write_share=1.0,
+        write_weight=0.5 if (args.world_brief and mem_writer == "policy") else 0.0,
         write_penalty=0.25,
         write_repeat_penalty=0.10,
         judge=judge_cfg,
@@ -445,6 +449,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--on-death", choices=("end", "respawn"), default="end", help="end=single-life; respawn=continuous")
     p.add_argument("--world-brief", type=int, choices=(0, 1), default=1, help="1=WORLD MEMORY board, 0=notes only")
     p.add_argument("--world-board-judge", type=int, choices=(0, 1), default=0, help="0=code-only board, 1=LLM judge")
+    p.add_argument("--memory-writer", choices=("policy", "judge"), default="policy", help="policy=4B writes board, judge=judge curates board (ADD/UPDATE/DROP)")
     p.add_argument("--max-landmarks", type=int, default=16)
     p.add_argument("--max-lessons", type=int, default=12)
     p.add_argument("--segment-turns", type=int, default=40)

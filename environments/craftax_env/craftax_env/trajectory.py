@@ -1172,6 +1172,141 @@ async def check_board(
     return by_id, best_ms_id
 
 
+# --- judge-curated collaborative board (`world_brief_mode = "board"`, `memory_writer = "judge"`) ---
+CURATOR_BRANCH_BLOCK = """\
+=== Branch {label} ({turns} replies) ===
+Turn log:
+{turn_log}
+Events: {events}
+Explored places at segment end (ONLY coordinates this branch actually saw):
+{places_end}
+Record at end:
+{record_end}{verdict_line}"""
+
+BOARD_CURATE = """\
+You are curating the SHARED WORLD MEMORY of one Craftax world (one map) after reading {n} branch segment(s) \
+that started from the same saved game. Every future try on THIS map reads this memory in its system prompt.
+
+Your job is to maintain a compact, accurate, high-signal collaborative board by emitting a small JSON patch:
+- "milestone": null (keep current), OR a single concise line updating the world's next long-term goal.
+  * Begin with the game's achievement name of the next unreached floor{next_floor_hint}{open_tools_hint}, then what \
+it takes and where (ONLY if a branch saw the down-ladder).
+  * Update MILESTONE ONLY when there is no milestone yet, the current milestone was reached, a branch saw the deepest \
+floor's down-ladder that MILESTONE lacks, or the current MILESTONE has a wrong ladder. Otherwise return null.
+- "landmarks": list of operations (at most 2 "add", 2 "update", 2 "drop") on PERMANENT map features \
+(`F<floor> (row,col): <what it is>` — ONLY down-ladder, chest, fountain, enchantment table, coal/iron/diamond/\
+sapphire/ruby vein, or key water/lava barrier; NEVER crafting tables or furnaces even if listed in Explored places, \
+NEVER moving mobs, NEVER common grass/trees/stone/walls; at most 1 common resource `water`/`coal`/`iron`/`lava` per \
+floor; ONE coordinate per entry):
+  * {{"op": "add", "text": "F<floor> (row,col): ..."}} — add a genuinely new permanent feature seen by a branch above.
+  * {{"op": "update", "id": "L<n>", "text": "F<floor> (row,col): ..."}} — refine/clarify/correct an existing landmark \
+(e.g. down-ladder status changed, clearer feature description).
+  * {{"op": "drop", "id": "L<n>", "why": "..."}} — actively prune obsolete, duplicate, or low-value landmarks \
+(e.g. early F0 coal/water once the team is on F1+ or near capacity). NEVER drop [PINNED] landmarks (down-ladders, \
+enchantment tables) unless replacing a wrong coordinate.
+- "lessons": list of operations (at most 2 "add", 2 "update", 2 "drop") on concise, actionable world/floor lessons \
+(4–35 words each, written directly for future players — NEVER refer to "Branch A/B/H", NEVER write generic filler like \
+"keep vitals up" or "wood is useful", NEVER write basic crafting recipes, NEVER invent causes/mechanics not explicitly \
+shown in the turn log):
+  * {{"op": "add", "text": "..."}} — add a concrete, grounded tactical/hazard/survival lesson learned from what \
+actually happened (especially contrasting what succeeded vs. what caused damage, death, or a blocked route).
+  * {{"op": "update", "id": "S<n>", "text": "..."}} — actively sharpen, merge, or correct an existing vague/partial \
+lesson using concrete new evidence from these branches.
+  * {{"op": "drop", "id": "S<n>", "why": "..."}} — actively prune any existing lesson that is generic filler, \
+redundant/subsumed by an updated lesson, or obsolete F0 basics once the team is deeper.
+
+Review CURRENT WORLD MEMORY below carefully BEFORE adding: if an existing [L*] or [S*] is vague, generic, redundant, \
+or obsolete for the team's current floor, prefer `update` or `drop` to keep the board sharp and compact.
+
+Strict grounding rules:
+- ONLY cite coordinates explicitly present in the starting places, turn logs, end records, or explored places below.
+- Do NOT invent coordinates, game mechanics, events, or turn counts. If nothing new is worth changing, return empty \
+lists and null milestone.
+
+{guide}
+
+== Where every branch started ==
+{record_before}
+
+== Explored places at segment start ==
+{places}
+
+{branches}
+
+== CURRENT WORLD MEMORY (with entry IDs and capacity) ==
+{board}
+
+Answer with JSON only:
+{{"milestone": null, "landmarks": [], "lessons": []}}"""
+
+
+def _curator_branch_blocks(infos: list[dict[str, Any]], verdicts: list[dict[str, Any]] | None = None) -> list[str]:
+    """Zero-leak branch summaries for `curate_board`: strictly omits unseen full-map views (`around_end`, `way_down`,
+    `depth_end`, `table`). Includes only what the branch actually played and explored."""
+    blocks: list[str] = []
+    for idx, (label, info) in enumerate(zip(LABELS, infos)):
+        t = info["trajectory"]
+        events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
+        meta = t.get("board_meta") or {}
+        places_end = str(meta.get("places") or t.get("places") or "(none)")
+        verdict_line = ""
+        if verdicts and idx < len(verdicts) and isinstance(verdicts[idx], dict):
+            v = verdicts[idx]
+            parts = [f"{g}={v[g]}" for g in ("advance", "choice", "safety", "prospect") if g in v]
+            worked = str(v.get("worked_on") or "").strip()
+            if parts or worked:
+                verdict_line = f"\nSegment outcome: {', '.join(parts)}" + (f" ({worked})" if worked else "")
+        blocks.append(CURATOR_BRANCH_BLOCK.format(
+            label=label,
+            turns=info.get("turns", "?"),
+            turn_log=t.get("turn_log") or "(no turn was played)",
+            events="\n".join(events) or "(none)",
+            places_end=places_end,
+            record_end=t.get("record_end") or "(not recorded)",
+            verdict_line=verdict_line,
+        ))
+    return blocks
+
+
+async def curate_board(
+    judge: CraftaxMemoryWriter,
+    infos: list[dict[str, Any]],
+    board_with_ids: str,
+    *,
+    verdicts: list[dict[str, Any]] | None = None,
+    next_floor: str | None = None,
+    open_tools: list[str] | tuple[str, ...] | None = None,
+    gate: asyncio.Semaphore | None,
+    price: tuple[float, float, float] | None,
+    costs: list | None,
+    effort: str | None = None,
+) -> dict[str, Any] | None:
+    """Ask the judge curator to synthesize one structured board patch (`milestone`, `landmarks`, `lessons`
+    add/update/drop ops) from all branches in `infos`, with zero unseen full-map leakage."""
+    shared = infos[0]["trajectory"]
+    nf_hint = f" (here: {next_floor})" if next_floor else ""
+    ot_hint = f", or an unreached main tool ({', '.join(open_tools[:4])})" if open_tools else ""
+    prompt = _fill(
+        BOARD_CURATE,
+        n=str(len(infos)),
+        guide=CF_GUIDE,
+        record_before=infos[0].get("record_before") or "(not recorded)",
+        places=shared.get("places") or "(none)",
+        branches="\n\n".join(_curator_branch_blocks(infos, verdicts=verdicts)),
+        board=board_with_ids or "(none yet)",
+        next_floor_hint=nf_hint,
+        open_tools_hint=ot_hint,
+    )
+    answer = await _check_call(judge, prompt, gate=gate, price=price, costs=costs, effort=effort)
+    if not isinstance(answer, dict):
+        return None
+    return {
+        "milestone": answer.get("milestone"),
+        "landmarks": answer.get("landmarks") if isinstance(answer.get("landmarks"), list) else [],
+        "lessons": answer.get("lessons") if isinstance(answer.get("lessons"), list) else [],
+    }
+
+
 async def write_memory(writer: CraftaxMemoryWriter, infos: list[dict[str, Any]], verdicts: list[dict[str, Any]], *,
                        gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None, costs: list | None,
                        words: int = 120, effort: str | None = None) -> dict[str, Any] | None:
@@ -1297,6 +1432,7 @@ async def judge_trajectory_group(
     writer_words: int = 120,
     writer_effort: str | None = None,
     written: Callable[..., Any] | None = None,
+    curate: Callable[..., Any] | None = None,
     notes_weight: float = 0.0,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
@@ -1333,6 +1469,15 @@ async def judge_trajectory_group(
                 scored = None
             if scored is not None:
                 out = [{**verdict, "written": w} for verdict, w in zip(out, scored)]
+        if out is not None and curate is not None:
+            # memory_writer = "judge", world_brief_mode = "board": one collaborative curator call for the whole group
+            try:
+                curated = await curate(infos, verdicts=out, gate=gate, price=price, costs=costs)
+            except Exception as exc:  # the grades are in: never lose them to curation
+                logger.warning("judge board curation failed (%s)", exc)
+                curated = {"error": str(exc)}
+            if curated is not None:
+                out = [{**verdict, "board_curate": curated} for verdict in out]
         cost = {k: sum(c.get(k, 0.0) for c in costs) for k in costs[0]} if costs else None  # both calls
         return out, call_s, err, cost
 
@@ -1433,6 +1578,21 @@ def apply_trajectory(
         w = verdict["writes"]
         trace.record_metrics({"judge_rule_proposed": float("rule" in w), "judge_rule_entered": float(bool((w.get("rule") or {}).get("id"))),
                               "judge_brief_proposed": float("brief" in w), "judge_brief_written": float(bool((w.get("brief") or {}).get("written")))})
+    if "board_curate" in verdict and isinstance(verdict["board_curate"], dict):
+        bc = verdict["board_curate"]
+        trace.record_metrics({
+            "judge_board_called": float(not bc.get("skipped")),
+            "judge_board_failed": float(bool(bc.get("error"))),
+            "judge_board_changed": float(bool(bc.get("changed"))),
+            "judge_board_milestone": float(bool(bc.get("milestone"))),
+            "judge_board_lm_add": float(bc.get("lm_add") or 0),
+            "judge_board_lm_update": float(bc.get("lm_update") or 0),
+            "judge_board_lm_drop": float(bc.get("lm_drop") or 0),
+            "judge_board_ls_add": float(bc.get("ls_add") or 0),
+            "judge_board_ls_update": float(bc.get("ls_update") or 0),
+            "judge_board_ls_drop": float(bc.get("ls_drop") or 0),
+            "judge_board_refused": float(bc.get("refused") or 0),
+        })
     info["trajectory_judge"] = {**verdict, **extra, **timing, **(cost or {})}
     if verdict.get("lesson"):
         info["lesson"] = verdict["lesson"]  # what the tree sampler keeps on the saved game this branch started from
@@ -1445,6 +1605,7 @@ def apply_trajectory(
                            **({"search_value": info.get("search_value")} if "prospect" in verdict else {}),
                            **({"lesson": verdict["lesson"]} if verdict.get("lesson") and verdict["branch"] == "A" else {}),
                            **({"writes": verdict["writes"]} if "writes" in verdict and verdict["branch"] == "A" else {}),
+                           **({"board_curate": verdict["board_curate"]} if "board_curate" in verdict and verdict["branch"] == "A" else {}),
                            **({"written": verdict["written"]} if "written" in verdict else {}),  # memory_writer = "policy"
                            "at": time.time(), **timing, **(cost or {})})
     return score

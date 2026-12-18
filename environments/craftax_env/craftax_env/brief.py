@@ -404,6 +404,74 @@ def empty_board() -> dict[str, Any]:
     return {"milestone": "", "landmarks": [], "lessons": []}
 
 
+def board_state_of(doc: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract normalized ID-addressed board state from a world brief JSON doc or board dict.
+    Backwards compatible with plain string-list boards (assigns sequential L1../S1.. with rev=1)."""
+    raw = doc.get("board") if isinstance(doc, dict) and isinstance(doc.get("board"), dict) else doc
+    if not isinstance(raw, dict):
+        return {"milestone": "", "next_lm": 1, "next_ls": 1, "landmark_items": [], "lesson_items": []}
+    ms = str(raw.get("milestone") or "").strip()
+    if not ms and isinstance(doc, dict) and "text" in doc and not isinstance(doc.get("board"), dict):
+        ms = _line(str(doc.get("text") or ""), "MILESTONE").strip()
+
+    def _norm(items_key: str, plain_key: str, prefix: str, next_key: str) -> tuple[list[dict[str, Any]], int]:
+        raw_items = raw.get(items_key)
+        out: list[dict[str, Any]] = []
+        max_num = 0
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                iid = str(it.get("id") or "").strip()
+                txt = str(it.get("text") or "").strip()
+                if not iid or not txt:
+                    continue
+                rev = max(1, int(it.get("rev") or 1))
+                out.append({"id": iid, "rev": rev, "text": txt})
+                m = re.match(rf"^{prefix}(\d+)$", iid)
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+        else:
+            for idx, x in enumerate(raw.get(plain_key) or [], 1):
+                txt = str(x).strip()
+                if txt:
+                    out.append({"id": f"{prefix}{idx}", "rev": 1, "text": txt})
+                    max_num = idx
+        nxt = max(max_num + 1, int(raw.get(next_key) or 1))
+        return out, nxt
+
+    lm_items, next_lm = _norm("landmark_items", "landmarks", "L", "next_lm")
+    ls_items, next_ls = _norm("lesson_items", "lessons", "S", "next_ls")
+    return {
+        "milestone": ms,
+        "next_lm": next_lm,
+        "next_ls": next_ls,
+        "landmark_items": lm_items,
+        "lesson_items": ls_items,
+    }
+
+
+def _pack_board(state: dict[str, Any]) -> dict[str, Any]:
+    """Serialize ID-addressed state while keeping plain `landmarks` / `lessons` string lists in sync."""
+    lm_items = [{"id": x["id"], "rev": int(x["rev"]), "text": x["text"]} for x in state["landmark_items"]]
+    ls_items = [{"id": x["id"], "rev": int(x["rev"]), "text": x["text"]} for x in state["lesson_items"]]
+    return {
+        "milestone": state["milestone"],
+        "landmarks": [x["text"] for x in lm_items],
+        "lessons": [x["text"] for x in ls_items],
+        "next_lm": int(state["next_lm"]),
+        "next_ls": int(state["next_ls"]),
+        "landmark_items": lm_items,
+        "lesson_items": ls_items,
+    }
+
+
+def board_revs(doc_or_state: dict[str, Any] | None) -> dict[str, int]:
+    """Snapshot `{id: rev}` of every landmark and lesson currently on the board."""
+    st = board_state_of(doc_or_state)
+    return {x["id"]: int(x["rev"]) for x in (*st["landmark_items"], *st["lesson_items"])}
+
+
 def board_of(doc: dict[str, Any] | None) -> dict[str, Any]:
     """Extract the normalized structured board from a world brief JSON doc (backwards compatible with text-only docs)."""
     if not isinstance(doc, dict):
@@ -431,6 +499,28 @@ def render_board(board: dict[str, Any]) -> str:
         parts.append("LANDMARKS:\n" + "\n".join(f"- {x}" for x in lms))
     if lss:
         parts.append("LESSONS:\n" + "\n".join(f"- {x}" for x in lss))
+    return "\n".join(parts)
+
+
+def render_board_with_ids(doc_or_board: dict[str, Any] | None, limits: BoardLimits = BoardLimits()) -> str:
+    """Render the world board with stable entry IDs, [PINNED] tags, and capacity counts for the judge curator."""
+    st = board_state_of(doc_or_board)
+    parts: list[str] = [f"MILESTONE: {st['milestone'] or '(none yet)'}"]
+    lms = st["landmark_items"]
+    if lms:
+        rows = [
+            f"- [{x['id']}{', PINNED' if _is_pinned_landmark(x['text']) else ''}] {x['text']}"
+            for x in lms
+        ]
+        parts.append(f"LANDMARKS ({len(lms)}/{limits.max_landmarks}):\n" + "\n".join(rows))
+    else:
+        parts.append(f"LANDMARKS (0/{limits.max_landmarks}):\n(none yet)")
+    lss = st["lesson_items"]
+    if lss:
+        rows = [f"- [{x['id']}] {x['text']}" for x in lss]
+        parts.append(f"LESSONS ({len(lss)}/{limits.max_lessons}):\n" + "\n".join(rows))
+    else:
+        parts.append(f"LESSONS (0/{limits.max_lessons}):\n(none yet)")
     return "\n".join(parts)
 
 
@@ -709,5 +799,261 @@ def apply_board_updates(
                **({"evicted": evicted} if evicted else {}), "text": text}
         return {"changed": True, "version": ver, "milestone": added_ms,
                 "landmarks": len(added_lm), "lessons": len(added_ls)}, [row]
+
+    return briefs.update(change)
+
+
+def apply_board_ops(
+    briefs: JsonFile,
+    ops: dict[str, Any],
+    *,
+    seen_text: str,
+    game_text: str,
+    reached: set[str],
+    floor_entries: tuple[str, ...],
+    names: list[str],
+    default_floor: int | None = None,
+    played_turns: int = 10**6,
+    base_revs: dict[str, int] | None = None,
+    limits: BoardLimits = BoardLimits(),
+    max_ops_per_kind: tuple[int, int, int] = (2, 2, 2),
+    node: str | None = None,
+) -> dict[str, Any]:
+    """Validate and apply judge-curated board patch (`milestone`, `landmarks`, `lessons` add/update/drop ops)
+    under lock with strict zero-leak coordinate checks, pinned-landmark protection, and per-entry `rev` concurrency."""
+    from craftax_env.adherence import FLOOR_ENTRY
+
+    floor_rank = {a: i for i, a in enumerate(FLOOR_ENTRY) if a}
+    max_add, max_upd, max_drop = max_ops_per_kind
+
+    def change(doc: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        st = board_state_of(doc)
+        lm_items = st["landmark_items"]
+        ls_items = st["lesson_items"]
+        refused: list[dict[str, Any]] = []
+        applied: dict[str, list[Any]] = {
+            "lm_add": [], "lm_update": [], "lm_drop": [],
+            "ls_add": [], "ls_update": [], "ls_drop": [],
+        }
+        evicted: list[str] = []
+        added_ms = False
+        new_ms: str | None = None
+
+        # 1. Milestone (at most 1; validated against seen_text, game_text, reached, no floor regression)
+        raw_ms = ops.get("milestone")
+        if isinstance(raw_ms, str) and raw_ms.strip() and raw_ms.strip().lower() not in ("keep", "none", "null"):
+            clean_ms, _, why_ms = check_board_milestone(
+                raw_ms, st["milestone"], seen_text, reached, floor_entries, game_text, names, limits=limits,
+            )
+            if clean_ms is None:
+                refused.append({"kind": "milestone", "op": "set", "text": raw_ms.strip()[:160], "why": why_ms})
+            else:
+                regress = False
+                if st["milestone"]:
+                    cur_g = goal_of(f"MILESTONE: {st['milestone']}", names)
+                    new_g = goal_of(f"MILESTONE: {clean_ms}", names)
+                    if cur_g in floor_rank and new_g in floor_rank and floor_rank[new_g] < floor_rank[cur_g]:
+                        regress = True
+                if regress:
+                    refused.append({"kind": "milestone", "op": "set", "text": clean_ms, "why": "regresses milestone floor"})
+                elif clean_ms != st["milestone"]:
+                    st["milestone"] = clean_ms
+                    new_ms = clean_ms
+                    added_ms = True
+
+        # Helper: check per-entry rev for concurrency safety (`WORLD_INFLIGHT=2`)
+        def _rev_ok(item: dict[str, Any]) -> bool:
+            if base_revs is None:
+                return True
+            return base_revs.get(item["id"]) == int(item["rev"])
+
+        # 2. Landmarks: partition into update / drop / add and apply with caps & guardrails
+        raw_lm_ops = ops.get("landmarks") if isinstance(ops.get("landmarks"), list) else []
+        lm_updates = [x for x in raw_lm_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "update"]
+        lm_drops = [x for x in raw_lm_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "drop"]
+        lm_adds = [x for x in raw_lm_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "add"]
+
+        # Pre-check which floors have a valid pinned landmark being added (allows safe drop-and-replace of a pinned entry)
+        valid_lm_adds: list[str] = []
+        pinned_add_floors: set[int] = set()
+        for op in lm_adds:
+            if len(valid_lm_adds) >= max_add:
+                refused.append({"kind": "landmark", "op": "add", "text": str(op.get("text") or "")[:160], "why": f"over per-call cap ({max_add})"})
+                continue
+            txt = str(op.get("text") or "")
+            # Check intrinsic validity (coords, ladders, stations, mobs, trivial tiles) without existing dup/cap yet
+            clean, _, why = check_board_landmark(txt, [], seen_text, game_text, default_floor=default_floor, limits=limits)
+            if clean is None:
+                refused.append({"kind": "landmark", "op": "add", "text": txt[:160], "why": why})
+            else:
+                valid_lm_adds.append(clean)
+                if _is_pinned_landmark(clean):
+                    pinned_add_floors.add(_landmark_floor(clean))
+
+        # Apply landmark updates
+        n_lm_upd = 0
+        for op in lm_updates:
+            iid = str(op.get("id") or "").strip().upper()
+            txt = str(op.get("text") or "")
+            if n_lm_upd >= max_upd:
+                refused.append({"kind": "landmark", "op": "update", "id": iid, "text": txt[:160], "why": f"over per-call cap ({max_upd})"})
+                continue
+            target = next((x for x in lm_items if x["id"] == iid), None)
+            if target is None:
+                refused.append({"kind": "landmark", "op": "update", "id": iid, "text": txt[:160], "why": "id not found"})
+                continue
+            if not _rev_ok(target):
+                refused.append({"kind": "landmark", "op": "update", "id": iid, "text": txt[:160], "why": "concurrently modified"})
+                continue
+            others = [x["text"] for x in lm_items if x["id"] != iid]
+            clean, _, why = check_board_landmark(txt, others, seen_text, game_text, default_floor=default_floor, limits=limits)
+            if clean is None:
+                refused.append({"kind": "landmark", "op": "update", "id": iid, "text": txt[:160], "why": why})
+                continue
+            if _is_pinned_landmark(target["text"]) and not _is_pinned_landmark(clean) and not ladders_wrong(target["text"], game_text):
+                refused.append({"kind": "landmark", "op": "update", "id": iid, "text": clean, "why": "cannot overwrite pinned landmark with unpinned entry"})
+                continue
+            if clean != target["text"]:
+                old_txt = target["text"]
+                target["text"] = clean
+                target["rev"] = int(target["rev"]) + 1
+                n_lm_upd += 1
+                applied["lm_update"].append({"id": iid, "old": old_txt, "text": clean})
+
+        # Apply landmark drops (protect pinned unless contradicted or replaced on same floor)
+        n_lm_drop = 0
+        for op in lm_drops:
+            iid = str(op.get("id") or "").strip().upper()
+            if n_lm_drop >= max_drop:
+                refused.append({"kind": "landmark", "op": "drop", "id": iid, "why": f"over per-call cap ({max_drop})"})
+                continue
+            target = next((x for x in lm_items if x["id"] == iid), None)
+            if target is None:
+                continue  # idempotent if already dropped concurrently
+            if not _rev_ok(target):
+                refused.append({"kind": "landmark", "op": "drop", "id": iid, "why": "concurrently modified"})
+                continue
+            if _is_pinned_landmark(target["text"]):
+                fl = _landmark_floor(target["text"])
+                if not ladders_wrong(target["text"], game_text) and fl not in pinned_add_floors:
+                    refused.append({"kind": "landmark", "op": "drop", "id": iid, "why": "pinned landmark (down-ladder/enchantment table) protected from drop"})
+                    continue
+            lm_items.remove(target)
+            n_lm_drop += 1
+            applied["lm_drop"].append({"id": iid, "text": target["text"], "why": str(op.get("why") or "")[:120]})
+
+        # Apply landmark adds (re-checking dup & common-resource cap against live list after updates/drops)
+        for clean in valid_lm_adds:
+            existing_lms = [x["text"] for x in lm_items]
+            if _landmark_dup(clean, existing_lms):
+                refused.append({"kind": "landmark", "op": "add", "text": clean, "why": "already in LANDMARKS"})
+                continue
+            if res := _common_resource(clean):
+                fl = _landmark_floor(clean)
+                if any(_landmark_floor(old) == fl and _common_resource(old) == res for old in existing_lms):
+                    refused.append({"kind": "landmark", "op": "add", "text": clean, "why": f"already have a {res} landmark on F{fl}"})
+                    continue
+            lid = f"L{int(st['next_lm'])}"
+            st["next_lm"] = int(st["next_lm"]) + 1
+            lm_items.append({"id": lid, "rev": 1, "text": clean})
+            applied["lm_add"].append({"id": lid, "text": clean})
+            while len(lm_items) > limits.max_landmarks:
+                idx = min(range(len(lm_items)), key=lambda i: (_is_pinned_landmark(lm_items[i]["text"]), _landmark_floor(lm_items[i]["text"]), i))
+                gone = lm_items.pop(idx)
+                evicted.append(f"landmark:{gone['id']}:{gone['text']}")
+
+        # 3. Lessons: partition into update / drop / add and apply with caps & guardrails
+        raw_ls_ops = ops.get("lessons") if isinstance(ops.get("lessons"), list) else []
+        ls_updates = [x for x in raw_ls_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "update"]
+        ls_drops = [x for x in raw_ls_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "drop"]
+        ls_adds = [x for x in raw_ls_ops if isinstance(x, dict) and str(x.get("op") or "").lower() == "add"]
+
+        n_ls_upd = 0
+        for op in ls_updates:
+            iid = str(op.get("id") or "").strip().upper()
+            txt = str(op.get("text") or "")
+            if n_ls_upd >= max_upd:
+                refused.append({"kind": "lesson", "op": "update", "id": iid, "text": txt[:160], "why": f"over per-call cap ({max_upd})"})
+                continue
+            target = next((x for x in ls_items if x["id"] == iid), None)
+            if target is None:
+                refused.append({"kind": "lesson", "op": "update", "id": iid, "text": txt[:160], "why": "id not found"})
+                continue
+            if not _rev_ok(target):
+                refused.append({"kind": "lesson", "op": "update", "id": iid, "text": txt[:160], "why": "concurrently modified"})
+                continue
+            others = [x["text"] for x in ls_items if x["id"] != iid]
+            clean, _, why = check_board_lesson(txt, others, seen_text, game_text, played_turns=played_turns, limits=limits)
+            if clean is None:
+                refused.append({"kind": "lesson", "op": "update", "id": iid, "text": txt[:160], "why": why})
+                continue
+            if clean != target["text"]:
+                old_txt = target["text"]
+                target["text"] = clean
+                target["rev"] = int(target["rev"]) + 1
+                n_ls_upd += 1
+                applied["ls_update"].append({"id": iid, "old": old_txt, "text": clean})
+
+        n_ls_drop = 0
+        for op in ls_drops:
+            iid = str(op.get("id") or "").strip().upper()
+            if n_ls_drop >= max_drop:
+                refused.append({"kind": "lesson", "op": "drop", "id": iid, "why": f"over per-call cap ({max_drop})"})
+                continue
+            target = next((x for x in ls_items if x["id"] == iid), None)
+            if target is None:
+                continue
+            if not _rev_ok(target):
+                refused.append({"kind": "lesson", "op": "drop", "id": iid, "why": "concurrently modified"})
+                continue
+            ls_items.remove(target)
+            n_ls_drop += 1
+            applied["ls_drop"].append({"id": iid, "text": target["text"], "why": str(op.get("why") or "")[:120]})
+
+        n_ls_add = 0
+        for op in ls_adds:
+            txt = str(op.get("text") or "")
+            if n_ls_add >= max_add:
+                refused.append({"kind": "lesson", "op": "add", "text": txt[:160], "why": f"over per-call cap ({max_add})"})
+                continue
+            existing_lss = [x["text"] for x in ls_items]
+            clean, _, why = check_board_lesson(txt, existing_lss, seen_text, game_text, played_turns=played_turns, limits=limits)
+            if clean is None:
+                refused.append({"kind": "lesson", "op": "add", "text": txt[:160], "why": why})
+                continue
+            sid = f"S{int(st['next_ls'])}"
+            st["next_ls"] = int(st["next_ls"]) + 1
+            ls_items.append({"id": sid, "rev": 1, "text": clean})
+            n_ls_add += 1
+            applied["ls_add"].append({"id": sid, "text": clean})
+            while len(ls_items) > limits.max_lessons:
+                idx = min(range(len(ls_items)), key=lambda i: (_lesson_floor(ls_items[i]["text"]), i))
+                gone = ls_items.pop(idx)
+                evicted.append(f"lesson:{gone['id']}:{gone['text']}")
+
+        changed = added_ms or any(applied.values())
+        summary = {
+            "changed": bool(changed),
+            "version": int(doc.get("version", 0)) + (1 if changed else 0),
+            "milestone": added_ms,
+            **{k: len(v) for k, v in applied.items()},
+            "refused": len(refused),
+            **({"refused_items": refused} if refused else {}),
+        }
+        if not changed:
+            return summary, []
+
+        packed = _pack_board(st)
+        ver = int(doc.get("version", 0)) + 1
+        text = render_board(packed)
+        doc.update(board=packed, text=text, version=ver, node=node, at=time.time())
+        row = {
+            "version": ver, "node": node, "by": "judge_curator",
+            "milestone": new_ms, **applied,
+            **({"evicted": evicted} if evicted else {}),
+            **({"refused": refused} if refused else {}),
+            "text": text,
+        }
+        return summary, [row]
 
     return briefs.update(change)

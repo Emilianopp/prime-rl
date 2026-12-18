@@ -798,8 +798,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
         if self.plan_brief and not (self.world_brief and self.code_facts):
             raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
         board_only = self.world_brief and self.world_brief_mode == "board" and self.memory_writer == "policy" and not self.rule_book
+        board_judge_curate = self.world_brief and self.world_brief_mode == "board" and self.memory_writer == "judge" and not self.rule_book
         if board_only and self.world_board_judge and self.judge is None and not self.trajectory_keep:
             raise ValueError('world_brief_mode = "board" with world_board_judge = True needs a judge (or set world_board_judge = False)')
+        if board_judge_curate and self.judge is None and not self.trajectory_keep:
+            raise ValueError('world_brief_mode = "board" with memory_writer = "judge" needs a judge')
         if self.memory_writer == "policy" and not board_only and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
             raise ValueError('memory_writer = "policy" needs rule_book or world_brief, and trajectory_weight > 0 (the judge checks '
                              "what is written) or trajectory_keep (an offline replay does)")
@@ -809,7 +812,7 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("rule_weight > 0 needs rule_book")
         if self.world_brief and not self.state_dir:
             raise ValueError("world_brief needs state_dir")
-        if self.world_brief and not board_only and not (self.trajectory_weight > 0 or self.trajectory_keep):
+        if self.world_brief and not (board_only or board_judge_curate) and not (self.trajectory_weight > 0 or self.trajectory_keep):
             raise ValueError("world_brief needs state_dir and trajectory_weight > 0 (the trajectory judge writes it)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
@@ -1028,6 +1031,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         cfg = self.config
         return bool(cfg.world_brief and cfg.world_brief_mode == "board" and cfg.memory_writer == "policy" and not cfg.rule_book)
 
+    def board_judge_curate_on(self) -> bool:
+        cfg = self.config
+        return bool(cfg.world_brief and cfg.world_brief_mode == "board" and cfg.memory_writer == "judge" and not cfg.rule_book)
+
     def _trajectory_rendezvous(self) -> GroupRendezvous:
         rv = self.__dict__.get("_trajectory_rendezvous_obj")
         if rv is None:
@@ -1117,15 +1124,17 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
     async def _grade_trajectory(self, trace: Any) -> None:
         """The RL pipeline: this branch's trajectory grades from its node's one comparative call (or, when
-        trajectory grading is off in eval mode, merges policy-written board updates via group rendezvous / directly)."""
+        trajectory grading is off in eval mode, merges policy-written or judge-curated board updates via group
+        rendezvous / directly)."""
         cfg = self.config
         info = trace.info.get("craftax") or {}
         if not self.trajectory_on():
-            if self.board_writes_on():
+            if self.board_writes_on() or self.board_judge_curate_on():
                 await self._finalize_board_only(trace)
             return
         if info.get("trajectory") is None or "trajectory_judge" in info:
             return
+        curate_mode = self.board_judge_curate_on()
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
@@ -1133,23 +1142,67 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
                                      grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap,
                                      writer=(CraftaxMemoryWriter(cfg.judge) if (cfg.rule_book or cfg.world_brief)
-                                             and cfg.memory_writer == "judge" else None),
+                                             and cfg.memory_writer == "judge" and not curate_mode else None),
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
                                      writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
                                      written=self._check_writes if cfg.memory_writer == "policy" else None,
+                                     curate=self._curate_board if curate_mode else None,
                                      notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
         self._pay_write(trace)
 
     async def _finalize_board_only(self, trace: Any) -> None:
-        """No-trajectory-judge mode (eval): merge policy-written board updates via sibling rendezvous (or directly for
-        single-branch rollouts), using either `check_board` (`world_board_judge=True`) or code-only checks
-        (`world_board_judge=False`)."""
+        """No-trajectory-judge mode (eval): merge policy-written or judge-curated board updates via sibling
+        rendezvous (or directly for single-branch rollouts)."""
         cfg = self.config
         info = trace.info.get("craftax") or {}
-        if not self.board_writes_on() or info.get("trajectory") is None or "write_score" in info:
+        curate_mode = self.board_judge_curate_on()
+        if not (self.board_writes_on() or curate_mode) or info.get("trajectory") is None:
+            return
+        if curate_mode and "board_curate" in (info.get("trajectory_judge") or {}):
+            return
+        if (not curate_mode) and "write_score" in info:
             return
         key = str(info.get("group_key") or "")
         member = str(info.get("node_id") or "")
+        if curate_mode:
+            gate = self._judge_gate() if cfg.judge is not None else None
+
+            async def _curate_call(infos: list[dict[str, Any]]):
+                t0 = time.monotonic()
+                costs: list = []
+                summary = await self._curate_board(infos, verdicts=None, gate=gate, price=cfg.judge_price, costs=costs)
+                dt = time.monotonic() - t0
+                return [summary for _ in infos], dt, None, (costs[0] if costs else None)
+
+            summary = None
+            if key and member and cfg.state_dir and cfg.tree_depth == 0 and cfg.judge_group_size > 1:
+                summary, _ = await self._trajectory_rendezvous().meet(key, member, info, _curate_call)
+            if summary is None:
+                summaries, _, _, _ = await _curate_call([info])
+                summary = summaries[0]
+            info.setdefault("trajectory_judge", {})["board_curate"] = summary
+            trace.record_metrics({
+                "judge_board_called": float(not summary.get("skipped")),
+                "judge_board_failed": float(bool(summary.get("error"))),
+                "judge_board_changed": float(bool(summary.get("changed"))),
+                "judge_board_milestone": float(bool(summary.get("milestone"))),
+                "judge_board_lm_add": float(summary.get("lm_add") or 0),
+                "judge_board_lm_update": float(summary.get("lm_update") or 0),
+                "judge_board_lm_drop": float(summary.get("lm_drop") or 0),
+                "judge_board_ls_add": float(summary.get("ls_add") or 0),
+                "judge_board_ls_update": float(summary.get("ls_update") or 0),
+                "judge_board_ls_drop": float(summary.get("ls_drop") or 0),
+                "judge_board_refused": float(summary.get("refused") or 0),
+            })
+            trace.info["craftax"] = info
+            if cfg.episode_log:
+                with open(cfg.episode_log, "a") as f:
+                    f.write(json.dumps({
+                        "kind": "board_curate", "at": time.time(), "node_id": member, "group_key": key,
+                        "seed": info.get("seed"), "board_curate": summary,
+                    }) + "\n")
+            return
+
         gate = self._judge_gate() if cfg.world_board_judge and cfg.judge is not None else None
 
         async def _call(infos: list[dict[str, Any]]):
@@ -1176,6 +1229,84 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "seed": info.get("seed"), "world_board_judge": cfg.world_board_judge,
                     "written": verdict, "write_score": info.get("write_score"),
                 }) + "\n")
+
+    async def _curate_board(
+        self,
+        infos: list[dict[str, Any]],
+        *,
+        verdicts: list[dict[str, Any]] | None = None,
+        gate: Any,
+        price: Any,
+        costs: list | None,
+    ) -> dict[str, Any]:
+        """memory_writer = "judge", world_brief_mode = "board": one curator call seeing all sibling logs/records
+        (with zero unseen full-map views) emits structured ADD / UPDATE / DROP ops validated and applied under lock."""
+        from craftax_env.adherence import FLOOR_ENTRY
+        from craftax_env.trajectory import curate_board
+
+        cfg = self.config
+        shared = infos[0]["trajectory"]
+        if cfg.judge is None:
+            return {"error": "no judge configured"}
+        if cfg.judge_write_share < 1.0 and not self._write_wanted(infos):
+            return {"skipped": True}
+        seed = int(shared["seed"])
+        node = str(infos[0].get("node_id"))
+        limits = brief.BoardLimits(max_landmarks=cfg.world_board_max_landmarks, max_lessons=cfg.world_board_max_lessons)
+        briefs_file = brief.open_briefs(cfg.state_dir, seed)
+        live_doc = await asyncio.to_thread(briefs_file.read)
+        base_revs = brief.board_revs(live_doc)
+        board_with_ids = brief.render_board_with_ids(live_doc, limits)
+        cur_text = brief.render_board(brief.board_of(live_doc))
+
+        metas = [(i["trajectory"].get("board_meta") or {}) for i in infos]
+        furthest = max(metas, key=lambda m: (int(m.get("max_floor") or m.get("floor") or 0), len(m.get("achievements") or [])))
+        reached = set(furthest.get("achievements") or [])
+        names = glyph.achievement_names()
+        floor_entries = tuple(a for a in FLOOR_ENTRY if a)
+        next_floor = next((a for a in FLOOR_ENTRY[1:] if a not in reached), None)
+        open_tools = brief.open_main_steps(reached)
+        floors_seen = {int(m.get("floor") or 0) for m in metas if "floor" in m}
+        default_floor = next(iter(floors_seen)) if len(floors_seen) == 1 else None
+
+        seen_text = "\n".join([
+            str(shared.get("places") or ""),
+            str((shared.get("brief") or {}).get("text") or ""),
+            cur_text,
+            str(infos[0].get("record_before") or ""),
+            *(f"{i['trajectory'].get('turn_log') or ''}\n{i['trajectory'].get('record_end') or ''}" for i in infos),
+            *(str(m.get("places") or "") for m in metas),
+        ])
+        game_text = "\n".join([
+            str(shared.get("places") or ""),
+            *(str(i["trajectory"].get(k) or "") for i in infos for k in ("depth", "depth_end", "table", "around_end", "way_down")),
+        ])
+        played = max((int(i.get("turns_lost_of") or 0) for i in infos), default=0) or 10**6
+
+        judge = CraftaxMemoryWriter(cfg.judge)
+        effort = cfg.judge_write_effort or None
+        ops = await curate_board(
+            judge, infos, board_with_ids,
+            verdicts=verdicts, next_floor=next_floor, open_tools=open_tools,
+            gate=gate, price=price, costs=costs, effort=effort,
+        )
+        if ops is None:
+            return {"error": "curator call failed"}
+        return await asyncio.to_thread(
+            brief.apply_board_ops,
+            briefs_file,
+            ops,
+            seen_text=seen_text,
+            game_text=game_text,
+            reached=reached,
+            floor_entries=floor_entries,
+            names=names,
+            default_floor=default_floor,
+            played_turns=played,
+            base_revs=base_revs,
+            limits=limits,
+            node=node,
+        )
 
     def _pay_write(self, trace: Any) -> None:
         """memory_writer = "policy": the ``write`` term of a branch whose memory reply the group call scored, sent to
@@ -2053,14 +2184,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         traj_rows: list[tuple[int, str, int, str]] | None = None
         guide_track: dict[str, Any] | None = None  # trajectory_guide: the floor guide check's start, descents, sleeps
         traj_start: dict[str, str] = {}
-        if segmented and (self.trajectory_on() or cfg.trajectory_keep or self.board_writes_on()):
+        if segmented and (self.trajectory_on() or cfg.trajectory_keep or self.board_writes_on() or self.board_judge_curate_on()):
             traj_rows = []
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
                           "survival": "\n".join(parent_notes["STATE" if cfg.notes_state else "SURVIVAL"]) or "(none)",
                           **({"notes_state": True} if cfg.notes_state else {}),
                           "places": world.known_places(game, explored), "next_step": world.next_step(game, stations, explored)}
-            if cfg.trajectory_depth or self.board_writes_on():
+            if cfg.trajectory_depth or self.board_writes_on() or self.board_judge_curate_on():
                 traj_start["depth"] = world.depth_status(game, explored)
             if cfg.trajectory_full:
                 traj_start["table"] = world.goal_table(game, explored)
@@ -2815,9 +2946,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     info["trajectory"]["light"] = {
                         "lit": sum(traj_light) / len(traj_light), "dark_half": sum(x < 0.5 for x in traj_light) / len(traj_light),
                         "torches": traj_torches, "new_cells": int(explored.sum()) - traj_cells, "replies": len(traj_light)}
-                if cfg.trajectory_depth or self.board_writes_on():
+                if cfg.trajectory_depth or self.board_writes_on() or self.board_judge_curate_on():
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
+                if self.board_judge_curate_on():
+                    info["trajectory"]["board_meta"] = {
+                        "places": world.known_places(game, explored),
+                        "achievements": sorted(game.achievements),
+                        "floor": int(game.floor),
+                        "max_floor": int(max_floor),
+                    }
                 if cfg.trajectory_full:
                     info["trajectory"]["around_end"] = world.surroundings(game, explored)
                     info["trajectory"]["way_down"] = world.way_down(game, explored, *traj_way)
