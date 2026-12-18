@@ -449,7 +449,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_max_landmarks: int = Field(6, ge=1)
     """world_brief_mode = "board": maximum LANDMARKS kept per world (oldest shallow-floor landmark evicted first)."""
     world_board_max_lessons: int = Field(6, ge=1)
-    """world_brief_mode = "board": maximum LESSONS kept per world (oldest evicted first)."""
+    """world_brief_mode = "board": maximum LESSONS kept per world (oldest shallow-floor evicted first)."""
+    world_board_judge: bool = True
+    """world_brief_mode = "board": call the LLM judge (`check_board`) to filter proposed updates; when False,
+    admit candidates that pass deterministic `brief.py` checks without any LLM judge call (autonomous eval mode)."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -597,8 +600,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
     node in one comparative call once the last ends (RL: they meet in `<state_dir>/judge_groups`)."""
     judge_concurrency: int = Field(8, ge=1)
     """Concurrent judge calls per env worker."""
-    judge_group_size: int = Field(4, ge=2)
-    """Branches per node in group mode in the RL pipeline (the orchestrator's group_size)."""
+    judge_group_size: int = Field(4, ge=1)
+    """Branches per node in group mode in the RL pipeline (the orchestrator's group_size; 1 for single-branch eval)."""
     judge_group_timeout_s: float = Field(1800.0, gt=0)
     """How long a finished branch waits for its siblings before it is graded alone."""
     judge_price: tuple[float, float, float] | None = None
@@ -794,14 +797,19 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_notes_grade needs trajectory_weight > 0")
         if self.plan_brief and not (self.world_brief and self.code_facts):
             raise ValueError("plan_brief needs world_brief and code_facts (the code plan check reads the brief)")
-        if self.memory_writer == "policy" and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
+        board_only = self.world_brief and self.world_brief_mode == "board" and self.memory_writer == "policy" and not self.rule_book
+        if board_only and self.world_board_judge and self.judge is None and not self.trajectory_keep:
+            raise ValueError('world_brief_mode = "board" with world_board_judge = True needs a judge (or set world_board_judge = False)')
+        if self.memory_writer == "policy" and not board_only and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
             raise ValueError('memory_writer = "policy" needs rule_book or world_brief, and trajectory_weight > 0 (the judge checks '
                              "what is written) or trajectory_keep (an offline replay does)")
         if self.plan_next and not self.code_facts:
             raise ValueError("plan_next needs code_facts (the code plan check)")
         if self.rule_weight > 0 and not self.rule_book:
             raise ValueError("rule_weight > 0 needs rule_book")
-        if self.world_brief and not (self.state_dir and (self.trajectory_weight > 0 or self.trajectory_keep)):
+        if self.world_brief and not self.state_dir:
+            raise ValueError("world_brief needs state_dir")
+        if self.world_brief and not board_only and not (self.trajectory_weight > 0 or self.trajectory_keep):
             raise ValueError("world_brief needs state_dir and trajectory_weight > 0 (the trajectory judge writes it)")
         if self.torch_hint and not self.dark_info:
             raise ValueError("torch_hint needs dark_info (the hint is part of the unlit line)")
@@ -1016,6 +1024,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
     def trajectory_on(self) -> bool:
         return self.config.trajectory_weight > 0 and self.config.judge is not None
 
+    def board_writes_on(self) -> bool:
+        cfg = self.config
+        return bool(cfg.world_brief and cfg.world_brief_mode == "board" and cfg.memory_writer == "policy" and not cfg.rule_book)
+
     def _trajectory_rendezvous(self) -> GroupRendezvous:
         rv = self.__dict__.get("_trajectory_rendezvous_obj")
         if rv is None:
@@ -1104,10 +1116,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                   episode_log=cfg.episode_log, price=cfg.judge_price)
 
     async def _grade_trajectory(self, trace: Any) -> None:
-        """The RL pipeline: this branch's trajectory grades from its node's one comparative call."""
+        """The RL pipeline: this branch's trajectory grades from its node's one comparative call (or, when
+        trajectory grading is off in eval mode, merges policy-written board updates via group rendezvous / directly)."""
         cfg = self.config
         info = trace.info.get("craftax") or {}
-        if not self.trajectory_on() or info.get("trajectory") is None or "trajectory_judge" in info:
+        if not self.trajectory_on():
+            if self.board_writes_on():
+                await self._finalize_board_only(trace)
+            return
+        if info.get("trajectory") is None or "trajectory_judge" in info:
             return
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
@@ -1122,6 +1139,43 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      written=self._check_writes if cfg.memory_writer == "policy" else None,
                                      notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
         self._pay_write(trace)
+
+    async def _finalize_board_only(self, trace: Any) -> None:
+        """No-trajectory-judge mode (eval): merge policy-written board updates via sibling rendezvous (or directly for
+        single-branch rollouts), using either `check_board` (`world_board_judge=True`) or code-only checks
+        (`world_board_judge=False`)."""
+        cfg = self.config
+        info = trace.info.get("craftax") or {}
+        if not self.board_writes_on() or info.get("trajectory") is None or "write_score" in info:
+            return
+        key = str(info.get("group_key") or "")
+        member = str(info.get("node_id") or "")
+        gate = self._judge_gate() if cfg.world_board_judge and cfg.judge is not None else None
+
+        async def _call(infos: list[dict[str, Any]]):
+            t0 = time.monotonic()
+            costs: list = []
+            verdicts = await self._check_writes(infos, gate=gate, price=cfg.judge_price, costs=costs)
+            dt = time.monotonic() - t0
+            if verdicts is None:
+                verdicts = [{"mode": "board", "slots": {}, "score": 0.0} for _ in infos]
+            return verdicts, dt, None, (costs[0] if costs else None)
+
+        verdict = None
+        if key and member and cfg.state_dir and cfg.tree_depth == 0 and cfg.judge_group_size > 1:
+            verdict, _ = await self._trajectory_rendezvous().meet(key, member, info, _call)
+        if verdict is None:
+            verdicts, _, _, _ = await _call([info])
+            verdict = verdicts[0]
+        info.setdefault("trajectory_judge", {})["written"] = verdict
+        self._pay_write(trace)
+        if cfg.episode_log:
+            with open(cfg.episode_log, "a") as f:
+                f.write(json.dumps({
+                    "kind": "board_write", "at": time.time(), "node_id": member, "group_key": key,
+                    "seed": info.get("seed"), "world_board_judge": cfg.world_board_judge,
+                    "written": verdict, "write_score": info.get("write_score"),
+                }) + "\n")
 
     def _pay_write(self, trace: Any) -> None:
         """memory_writer = "policy": the ``write`` term of a branch whose memory reply the group call scored, sent to
@@ -1197,7 +1251,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         from craftax_env.trajectory import check_board
 
         cfg, shared = self.config, infos[0]["trajectory"]
-        judge = CraftaxMemoryWriter(cfg.judge)
+        judge = CraftaxMemoryWriter(cfg.judge) if (cfg.world_board_judge and cfg.judge is not None) else None
         node = str(infos[0].get("node_id"))
         effort = cfg.judge_write_effort or None
         seed = int(shared["seed"])
@@ -1276,63 +1330,111 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             out.append({"mode": "board", "slots": slots_out, "score": 0.0})
 
         if ask_items:
-            checked = await check_board(judge, infos, ask_items, cur_text, min_score=cfg.world_board_min_score,
-                                        gate=gate, price=price, costs=costs, effort=effort)
-            if checked is None:
-                for iid, b, kind, _ in ask_items:
-                    out[b]["slots"][kind].update(state="unjudged", score=0.0, why="the judge's check failed")
-            else:
-                by_id, best_ms_id = checked
+            if not cfg.world_board_judge:
                 win_ms: str | None = None
+                win_ms_id: str | None = None
                 win_lms: list[str] = []
                 win_lss: list[str] = []
-                # Select highest-quality distinct landmarks/lessons to persist (at most 2 per kind per group call so
-                # one step of similar sibling branches cannot flood all 6 slots at once). All passing siblings still
-                # receive their full order-invariant reward below.
-                lm_cands = sorted(
-                    ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
-                     if kind == "landmark" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
-                    key=lambda x: -x[0],
-                )
                 entered_ids: set[str] = set()
-                for _, iid, clean in lm_cands:
+                for iid, _, kind, clean in ask_items:
+                    if kind == "milestone" and win_ms is None:
+                        win_ms, win_ms_id = clean, iid
+                lm_cands = sorted(
+                    ((not brief._is_pinned_landmark(clean), -brief._landmark_floor(clean), idx, iid, clean)
+                     for idx, (iid, _, kind, clean) in enumerate(ask_items) if kind == "landmark"),
+                )
+                for _, _, _, iid, clean in lm_cands:
                     if len(win_lms) >= 2:
                         break
-                    if not brief._landmark_dup(clean, win_lms):
-                        win_lms.append(clean)
-                        entered_ids.add(iid)
+                    if brief._landmark_dup(clean, win_lms):
+                        continue
+                    if (res := brief._common_resource(clean)) and any(
+                        brief._landmark_floor(old) == brief._landmark_floor(clean) and brief._common_resource(old) == res
+                        for old in win_lms
+                    ):
+                        continue
+                    win_lms.append(clean)
+                    entered_ids.add(iid)
                 ls_cands = sorted(
-                    ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
-                     if kind == "lesson" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
-                    key=lambda x: -x[0],
+                    ((-brief._lesson_floor(clean), idx, iid, clean)
+                     for idx, (iid, _, kind, clean) in enumerate(ask_items) if kind == "lesson"),
                 )
-                for _, iid, clean in ls_cands:
+                for _, _, iid, clean in ls_cands:
                     if len(win_lss) >= 2:
                         break
                     if not brief._lesson_dup(clean, win_lss, share=0.45):
                         win_lss.append(clean)
                         entered_ids.add(iid)
-                for iid, b, kind, clean in ask_items:
-                    v = by_id[iid]
-                    res = out[b]["slots"][kind]
-                    if v["passes"]:
-                        slot_score = 1.0 if v["quality"] >= 3 else 0.5
-                        if kind == "milestone" and iid == best_ms_id:
-                            win_ms = clean
-                            entered = True
-                        else:
-                            entered = iid in entered_ids
-                        res.update(state="judged", score=slot_score, entered=entered, **v)
-                    elif v["contradicted"] or v["quality"] == 0:
-                        res.update(state="judged", score=-float(cfg.write_penalty), entered=False, **v)
-                    else:
-                        res.update(state="judged", score=-float(cfg.write_repeat_penalty), entered=False, **v)
+                for iid, b, kind, _ in ask_items:
+                    entered = (iid == win_ms_id) if kind == "milestone" else (iid in entered_ids)
+                    out[b]["slots"][kind].update(
+                        state="code_admitted", score=0.5, entered=entered, passes=True,
+                        why="admitted by deterministic code checks (world_board_judge=false)",
+                    )
                 if win_ms or win_lms or win_lss:
                     await asyncio.to_thread(
                         brief.apply_board_updates, briefs_file,
                         milestone=win_ms, landmarks=win_lms, lessons=win_lss,
                         reached=reached, names=names, limits=limits, node=node,
                     )
+            else:
+                checked = await check_board(judge, infos, ask_items, cur_text, min_score=cfg.world_board_min_score,
+                                            gate=gate, price=price, costs=costs, effort=effort)
+                if checked is None:
+                    for iid, b, kind, _ in ask_items:
+                        out[b]["slots"][kind].update(state="unjudged", score=0.0, why="the judge's check failed")
+                else:
+                    by_id, best_ms_id = checked
+                    win_ms = None
+                    win_lms = []
+                    win_lss = []
+                    # Select highest-quality distinct landmarks/lessons to persist (at most 2 per kind per group call so
+                    # one step of similar sibling branches cannot flood all 6 slots at once). All passing siblings still
+                    # receive their full order-invariant reward below.
+                    lm_cands = sorted(
+                        ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
+                         if kind == "landmark" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
+                        key=lambda x: -x[0],
+                    )
+                    entered_ids = set()
+                    for _, iid, clean in lm_cands:
+                        if len(win_lms) >= 2:
+                            break
+                        if not brief._landmark_dup(clean, win_lms):
+                            win_lms.append(clean)
+                            entered_ids.add(iid)
+                    ls_cands = sorted(
+                        ((by_id[iid]["quality"], iid, clean) for iid, _, kind, clean in ask_items
+                         if kind == "lesson" and by_id[iid]["passes"] and by_id[iid]["duplicate_of"] is None),
+                        key=lambda x: -x[0],
+                    )
+                    for _, iid, clean in ls_cands:
+                        if len(win_lss) >= 2:
+                            break
+                        if not brief._lesson_dup(clean, win_lss, share=0.45):
+                            win_lss.append(clean)
+                            entered_ids.add(iid)
+                    for iid, b, kind, clean in ask_items:
+                        v = by_id[iid]
+                        res = out[b]["slots"][kind]
+                        if v["passes"]:
+                            slot_score = 1.0 if v["quality"] >= 3 else 0.5
+                            if kind == "milestone" and iid == best_ms_id:
+                                win_ms = clean
+                                entered = True
+                            else:
+                                entered = iid in entered_ids
+                            res.update(state="judged", score=slot_score, entered=entered, **v)
+                        elif v["contradicted"] or v["quality"] == 0:
+                            res.update(state="judged", score=-float(cfg.write_penalty), entered=False, **v)
+                        else:
+                            res.update(state="judged", score=-float(cfg.write_repeat_penalty), entered=False, **v)
+                    if win_ms or win_lms or win_lss:
+                        await asyncio.to_thread(
+                            brief.apply_board_updates, briefs_file,
+                            milestone=win_ms, landmarks=win_lms, lessons=win_lss,
+                            reached=reached, names=names, limits=limits, node=node,
+                        )
 
         for row in out:
             if (row.get("board") or {}).get("state") == "unreadable":
@@ -1546,7 +1648,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     self._rendezvous().mark_gone(key, member)
                 if self.adhering() and cfg.adherence_mode == "judge":
                     self._adherence_rendezvous().mark_gone(key, member)
-            if self.trajectory_on() and cfg.state_dir and cfg.tree_depth == 0:
+            if (self.trajectory_on() or self.board_writes_on()) and cfg.state_dir and cfg.tree_depth == 0:
                 self._trajectory_rendezvous().mark_gone(key, member)
         except OSError as exc:
             logger.warning("could not mark branch %s of node %s gone: %s", member, key, exc)
@@ -1556,7 +1658,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         adherence when on) and leave its plan score for its children. The in-env beam grades
         its branches as they close, so this is a no-op there."""
         cfg = self.config
-        if cfg.judge is None and not self.adhering():
+        if cfg.judge is None and not self.adhering() and not self.board_writes_on():
             return
         for trace in episode.traces:
             info = trace.info.get("craftax") or {}
@@ -1951,14 +2053,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         traj_rows: list[tuple[int, str, int, str]] | None = None
         guide_track: dict[str, Any] | None = None  # trajectory_guide: the floor guide check's start, descents, sleeps
         traj_start: dict[str, str] = {}
-        if segmented and (self.trajectory_on() or cfg.trajectory_keep):
+        if segmented and (self.trajectory_on() or cfg.trajectory_keep or self.board_writes_on()):
             traj_rows = []
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
                           "survival": "\n".join(parent_notes["STATE" if cfg.notes_state else "SURVIVAL"]) or "(none)",
                           **({"notes_state": True} if cfg.notes_state else {}),
                           "places": world.known_places(game, explored), "next_step": world.next_step(game, stations, explored)}
-            if cfg.trajectory_depth:
+            if cfg.trajectory_depth or self.board_writes_on():
                 traj_start["depth"] = world.depth_status(game, explored)
             if cfg.trajectory_full:
                 traj_start["table"] = world.goal_table(game, explored)
@@ -2713,7 +2815,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     info["trajectory"]["light"] = {
                         "lit": sum(traj_light) / len(traj_light), "dark_half": sum(x < 0.5 for x in traj_light) / len(traj_light),
                         "torches": traj_torches, "new_cells": int(explored.sum()) - traj_cells, "replies": len(traj_light)}
-                if cfg.trajectory_depth:
+                if cfg.trajectory_depth or self.board_writes_on():
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
                 if cfg.trajectory_full:

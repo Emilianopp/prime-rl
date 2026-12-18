@@ -169,6 +169,7 @@ class BoardWritingPlayer:
         async def run():
             player.systems.append(task.data.system_prompt)
             trace = FakeTrace(f"seg{len(player.systems)}")
+            trace.num_input_tokens = 0
 
             class Interaction:
                 def __init__(self):
@@ -555,3 +556,131 @@ def test_board_pinning_resource_cap_cramming_and_lesson_eviction(tmp_path):
         "Always heal above 6 HP before fighting orcs.",
         "F1 skeleton archers shoot across gaps.",
     ]
+
+
+def test_board_eval_modes_code_only_and_board_judge_only(tmp_path, monkeypatch):
+    # 1. Zero-judge autonomous eval mode (trajectory_weight=0, judge=None, world_board_judge=False)
+    code_dir = tmp_path / "code_only"
+    ep_log = str(code_dir / "episodes.jsonl")
+    task1, env1 = make(
+        code_dir,
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=None, judge_group_size=1,
+        trajectory_weight=0.0, world_brief=True, world_brief_mode="board",
+        world_board_judge=False, world_board_max_landmarks=16, world_board_max_lessons=12,
+        memory_writer="policy", write_weight=0.5, write_penalty=0.25, write_repeat_penalty=0.10,
+        plan_brief=True, plan_next=True,
+    )
+    seed = int(task1.data.info["seed"])
+    # Attempt 1 writes a valid seen landmark + valid lesson (coords near spawn F0 (24,24))
+    p1 = BoardWritingPlayer(
+        "<memory>\nMILESTONE: enter_dungeon: find the open ladder on F0.\n"
+        "LANDMARK: F0 (24,24): water pond\n"
+        "LESSON: Keep food above 3 before mining underground.\n</memory>"
+    )
+    out1 = asyncio.run(env1.play_segment(task1, p1))
+    asyncio.run(env1.finalize(task1, SimpleNamespace(traces=[out1["trace"]])))
+    b_after1 = brief.board_of(brief.open_briefs(env1.config.state_dir, seed).read())
+    assert b_after1["milestone"].startswith("enter_dungeon:")
+    assert any("water pond" in x for x in b_after1["landmarks"])
+    assert any("Keep food above 3" in x for x in b_after1["lessons"])
+    assert out1["trace"].info["craftax"]["written"]["slots"]["landmark"]["state"] == "code_admitted"
+    # Second attempt on SAME seed from fresh spawn (no state_path, no summary) reads Attempt 1's board,
+    # and a duplicate F0 water landmark is still rejected by deterministic brief.py checks!
+    from craftax_env.taskset import child_task
+    task2 = child_task(task1, {"id": "att2-d0", "parent": None, "depth": 0, "branch": 0})
+    p2 = BoardWritingPlayer(
+        "<memory>\nMILESTONE: keep\nLANDMARK: F0 (24,24): water lake\n"
+        "LESSON: none\n</memory>"
+    )
+    out2 = asyncio.run(env1.play_segment(task2, p2))
+    assert "WORLD MEMORY (shared across all tries on this map)" in p2.systems[0]
+    assert "water pond" in p2.systems[0]
+    asyncio.run(env1.finalize(task2, SimpleNamespace(traces=[out2["trace"]])))
+    assert out2["trace"].info["craftax"]["written"]["slots"]["landmark"]["state"] == "refused"
+    assert out2["trace"].rewards["write"] == pytest.approx(-0.10)
+    # board_write event logged to episode_log
+    with open(ep_log) as f:
+        kinds = [json.loads(line).get("kind") for line in f if line.strip()]
+    assert "board_write" in kinds
+
+    # 2. Board-judge-only mode (trajectory_weight=0, judge!=None, world_board_judge=True, group_size=2):
+    #    must call check_board (CraftaxMemoryWriter) and NEVER call CraftaxTrajectoryJudge.
+    traj_calls = []
+    board_calls = []
+
+    async def fail_traj(self, *a, **kw):
+        traj_calls.append(1)
+        raise AssertionError("CraftaxTrajectoryJudge must not be called when trajectory_weight == 0")
+
+    async def fake_board(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        board_calls.append(messages)
+        ans = {"items": [
+            {"id": "L1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "ok"},
+        ], "best_milestone": None}
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", fail_traj)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_board)
+
+    t_base, env2 = make(
+        tmp_path / "board_judge_only",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=2,
+        trajectory_weight=0.0, world_brief=True, world_brief_mode="board",
+        world_board_judge=True, memory_writer="policy", write_weight=0.5, write_penalty=0.25,
+        plan_brief=True, plan_next=True,
+    )
+    ta = child_task(t_base, {"id": "root0", "parent": None, "depth": 0, "branch": 0})
+    tb = child_task(t_base, {"id": "root0", "parent": None, "depth": 0, "branch": 1})
+    pa = BoardWritingPlayer("<memory>\nMILESTONE: keep\nLANDMARK: F0 (24,24): coal vein\nLESSON: none\n</memory>")
+    pb = BoardWritingPlayer("<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>")
+    # Give distinct trace IDs (like real sibling rollouts) while sharing node["id"] == "root0"
+    pb.systems.append("pad")  # so FakeTrace gets seg2 vs seg1
+
+    async def run_pair():
+        oa = await env2.play_segment(ta, pa)
+        ob = await env2.play_segment(tb, pb)
+        await asyncio.gather(
+            env2.finalize(ta, SimpleNamespace(traces=[oa["trace"]])),
+            env2.finalize(tb, SimpleNamespace(traces=[ob["trace"]])),
+        )
+        return oa, ob
+
+    oa, ob = asyncio.run(run_pair())
+    assert len(traj_calls) == 0 and len(board_calls) == 1
+    assert oa["trace"].rewards["write"] == pytest.approx(1.0)
+    assert ob["trace"].rewards["write"] == pytest.approx(0.0)
+    b_after2 = brief.board_of(brief.open_briefs(env2.config.state_dir, int(t_base.data.info["seed"])).read())
+    assert any("coal vein" in x for x in b_after2["landmarks"])
+
+    # 3. End-to-end eval_linear.build_env + run_world + summarize (2 sequential attempts on 1 fresh seed, code-only board)
+    from craftax_env import eval_linear
+    from craftax_env.taskset import CraftaxTaskset
+    lin_dir = str(tmp_path / "lin_eval")
+    lin_args = eval_linear.parse_args.__globals__["argparse"].Namespace(
+        base_url="http://unused/v1", model="stub", out_dir=lin_dir,
+        seed_start=10000, num_worlds=1, attempts=2, max_segments=2, on_death="respawn",
+        world_brief=1, world_board_judge=0, max_landmarks=16, max_lessons=12,
+        segment_turns=2, segment_tokens=52000, window_turns=20, temperature=0.7,
+        max_tokens=1024, concurrency=1, judge_backend="claude_cli", judge_model="haiku",
+        judge_effort="medium", judge_concurrency=1, judge_token_file="", judge_config_dir="",
+        judge_bin="", judge_fallback_backend="", judge_fallback_model="",
+        judge_fallback2_backend="", judge_fallback2_model="",
+    )
+    lin_env = eval_linear.build_env(lin_args, lin_dir)
+    lin_tasks = list(CraftaxTaskset(lin_env.config.taskset).load())
+    assert len(lin_tasks) == 1 and lin_tasks[0].data.info["seed"] == 10000
+    lin_player = BoardWritingPlayer(
+        "<memory>\nMILESTONE: enter_dungeon: find open ladder.\n"
+        "LANDMARK: F0 (24,24): coal vein\nLESSON: Keep food above 3.\n</memory>"
+    )
+    rows = asyncio.run(eval_linear.run_world(
+        lin_env, lin_tasks[0], lin_player, lin_args, asyncio.Semaphore(1), str(tmp_path / "lin_attempts.jsonl"),
+    ))
+    assert len(rows) == 2 and rows[0]["attempt"] == 1 and rows[1]["attempt"] == 2
+    assert rows[0]["board_landmarks"] >= 1 and rows[1]["board_version"] >= 1
+    # Attempt 2 segment 1 started from fresh spawn and read Attempt 1's landmark from WORLD MEMORY
+    assert any("coal vein" in s for s in lin_player.systems[2:])
+    summ = eval_linear.summarize(rows, attempts=2)
+    assert "1" in summ["by_attempt"] and "2" in summ["by_attempt"] and summ["best_of_attempts"]["n"] == 1

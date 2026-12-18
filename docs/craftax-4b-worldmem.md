@@ -34,6 +34,7 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 | `env.world_board_min_score` | `2` | Minimum judge score (0–3) for a grounded, new, useful item to enter the shared board |
 | `env.world_board_max_landmarks` | `6` | Max landmarks per world (`16` in `mem40` presets). Evicts unpinned shallowest-floor oldest first; down-ladders and enchantment tables are pinned. |
 | `env.world_board_max_lessons` | `6` | Max lessons per world (`12` in `mem40` presets). Evicts shallowest-floor oldest first (deeper-floor and floorless general rules survive F0 notes). |
+| `env.world_board_judge` | `true` | `false` skips `check_board` and admits candidates passing deterministic `brief.py` checks (zero-judge autonomous eval); decoupled from `trajectory_weight` so board-only eval also works with `trajectory_weight = 0`. |
 | `env.trajectory_plan_choice` | `false` | Show start-of-segment `plan_next` check to the trajectory judge and grade plan-following & memory use in `choice` |
 | `env.trajectory_notes_grade` | `false` | Grade end-of-segment `<notes>` (`PLAN+STATE`) 0–3 inside the trajectory group call, routed only to `<notes>` tokens with deterministic crisis cap (`notes_crisis_cap`) |
 | `env.write_repeat_penalty` | `0.0` | Small penalty (`0.10` in presets) on rejected repeat/paraphrase/filler/junk `<memory>` slots so honest `keep`/`none` (`0.0`) strictly beats repeat spam (`-0.10`) > hallucinated (`-0.25`) |
@@ -47,6 +48,12 @@ Config presets in `jobs/worldmem-1217/` (3-tier judge chain: **`claude_cli:haiku
 - `x-tr-nomem40.txt`: Trained (GRPO), Notes (`PLAN+STATE`) only — UdeM (`~/.claude_judge_token2`)
 - `x-fz-mem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes + Single-World Board (`world_brief_mode=board`) — UdeM (`~/.claude_judge_token2`)
 - `x-fz-nomem40.txt`: Frozen (`LR=0 NO_TRAINER=1`), Notes (`PLAN+STATE`) only — UdeM (`~/.claude_judge_token2`)
+
+## 1-GPU Evaluation Suite (`jobs/worldmem-1217/eval_submit.sh`)
+
+Supports **Mila (`1×L40S` / `1×A100L`)** and **Trillium (`compute`, `1×H100`)** on both **fresh seeds (`TRAIN_SEED=10000`)** and **train seeds (`TRAIN_SEED=42`)**, starting from empty boards:
+- **PUCT Tree Search (`mode=puct`):** `craftax.eval.mila.sbatch` / `craftax.eval.trillium.sbatch` (`NO_TRAINER=1`, `TRAJECTORY_WEIGHT=0`, `INFLIGHT=32`). Supports `judge=off` (autonomous zero-judge code-only board) and `judge=board` (`check_board` only, no trajectory judge).
+- **Linear & Sequential Multi-Try (`mode=linear`):** `craftax_env/eval_linear.py` via `craftax.linear.{mila,trillium}.sbatch` — no PUCT branching or state cloning across attempts (`--attempts 1` single-try or `--attempts 4` respawn-with-memory sharing only `WORLD MEMORY` across fresh spawns on the same seed).
 
 ## Offline Rubric Calibration (2026-12-17, `gemini-3.5-flash-lite`)
 
