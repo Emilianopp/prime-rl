@@ -106,7 +106,7 @@ def test_board_write_parsing_and_deterministic_checks(tmp_path):
         reached={"enter_dungeon"}, names=names, limits=limits, node="n1",
     )
     assert r1["changed"] and r1["version"] == 1 and r1["landmarks"] == 2 and r1["lessons"] == 2
-    # try regressing milestone back to enter_dungeon + add a 3rd landmark on F1 -> F0 landmark evicted, milestone kept
+    # try regressing milestone back to enter_dungeon + add a 3rd landmark on F1 -> pinned F0 down-ladder stays, F1 fountain evicted
     r2 = brief.apply_board_updates(
         bf, milestone="enter_dungeon: go down from F0.",
         landmarks=["F1 (22,22): chest"],
@@ -116,7 +116,7 @@ def test_board_write_parsing_and_deterministic_checks(tmp_path):
     assert r2["changed"] and not r2["milestone"] and r2["landmarks"] == 1 and r2["lessons"] == 1
     board = brief.board_of(bf.read())
     assert board["milestone"].startswith("enter_gnomish_mines")
-    assert board["landmarks"] == ["F1 (20,22): fountain", "F1 (22,22): chest"]
+    assert board["landmarks"] == ["F0 (10,12): down-ladder", "F1 (22,22): chest"]
     assert len(board["lessons"]) == 2 and "torches" in board["lessons"][-1]
     rendered = bf.read()["text"]
     assert "MILESTONE:" in rendered and "LANDMARKS:" in rendered and "LESSONS:" in rendered
@@ -492,3 +492,66 @@ def test_trajectory_notes_grade_and_crisis_cap_and_repeat_penalty(tmp_path, monk
     assert traces[1].rewards["write"] == pytest.approx(-0.10)
     assert traces[2].rewards["write"] == pytest.approx(-0.25)
     assert traces[3].rewards["write"] == pytest.approx(0.0)
+
+
+def test_board_pinning_resource_cap_cramming_and_lesson_eviction(tmp_path):
+    seen = "F0 (10,10) F0 (25,11) F0 (25,16) F0 (24,12) F0 (30,30) F1 (10,10) F1 (20,20) F3 (15,15)"
+    game = "F0 (Overworld)"
+
+    # 1. Multi-coordinate semicolon cramming is rejected (score 0 -> -write_repeat_penalty)
+    crammed = "F0 (25,11): iron ore; F0 (25,16): iron ore; F0 (24,12): coal ore"
+    assert brief.check_board_landmark(crammed, [], seen, game)[:2] == (None, 0)
+    crammed2 = "F0 (25,11): iron ore; F0 (24,12): coal ore"
+    assert brief.check_board_landmark(crammed2, [], seen, game)[:2] == (None, 0)
+    # Single coord without semicolon still passes
+    assert brief.check_board_landmark("F0 (25,11): iron ore", [], seen, game)[0] is not None
+
+    # 2. At most 1 plain water/coal/iron/lava landmark per floor; different floor or high-value feature passes
+    existing = ["F0 (10,10): water pond", "F0 (25,11): iron vein"]
+    assert brief.check_board_landmark("F0 (30,30): water lake", existing, seen, game)[:2] == (None, 0)
+    assert brief.check_board_landmark("F0 (30,30): iron ore", existing, seen, game)[:2] == (None, 0)
+    assert brief.check_board_landmark("F0 (30,30): coal vein", existing, seen, game)[0] is not None
+    assert brief.check_board_landmark("F1 (10,10): water spring", existing, seen, game)[0] is not None
+    assert brief.check_board_landmark("F0 (30,30): fountain by water", existing, seen, game)[0] is not None
+    assert brief.check_board_landmark("F1 (20,20): chest", existing, seen, game)[0] is not None
+
+    # 3. Same-batch sibling cap + pinned down-ladders & enchantment tables survive eviction
+    bf = brief.open_briefs(str(tmp_path), 42)
+    limits = brief.BoardLimits(max_landmarks=3, max_lessons=2)
+    brief.apply_board_updates(
+        bf,
+        landmarks=[
+            "F0 (10,10): down-ladder",
+            "F3 (15,15): ice enchantment table",
+            "F0 (25,11): water pond",
+            "F0 (30,30): water lake",  # skipped: second F0 water in same batch
+        ],
+        lessons=[
+            "Stone at F0 (10,10) blocks west.",
+            "Always heal above 6 HP before fighting orcs.",
+        ],
+        limits=limits, node="n1",
+    )
+    b1 = brief.board_of(bf.read())
+    assert b1["landmarks"] == [
+        "F0 (10,10): down-ladder",
+        "F3 (15,15): ice enchantment table",
+        "F0 (25,11): water pond",
+    ]
+    # Add deeper unpinned landmarks -> only F0 water pond is evicted, both pinned landmarks stay
+    brief.apply_board_updates(
+        bf,
+        landmarks=["F1 (20,20): diamond vein", "F1 (10,10): chest"],
+        lessons=["F1 skeleton archers shoot across gaps."],
+        limits=limits, node="n2",
+    )
+    b2 = brief.board_of(bf.read())
+    assert "F0 (10,10): down-ladder" in b2["landmarks"]
+    assert "F3 (15,15): ice enchantment table" in b2["landmarks"]
+    assert "F1 (10,10): chest" in b2["landmarks"]
+    assert len(b2["landmarks"]) == 3
+    # F0 lesson was evicted before general (floorless) lesson and F1 lesson
+    assert b2["lessons"] == [
+        "Always heal above 6 HP before fighting orcs.",
+        "F1 skeleton archers shoot across gaps.",
+    ]

@@ -10,7 +10,7 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 - **4B-friendly authoring & judge-filtered entry:**
   - Drops 4B-authored `RULE BOOK` DSL (`rule_book = false`), which had a 0.57% acceptance rate in `fir-11057670`.
   - Additive slot merging eliminates full-brief rewrite churn without starving multi-agent sharing across branches.
-  - Code checks coordinates (`VIEW_REACH = 5`), wrong ladders (`ladders_wrong`), player-built stations (excluded from permanent landmarks), fake turn counts, and duplicates.
+  - Code checks coordinates (`VIEW_REACH = 5`), wrong ladders (`ladders_wrong`), player-built stations (excluded from permanent landmarks), fake turn counts, multi-coordinate semicolon cramming, duplicates, and caps plain common resources (`water`/`coal`/`iron`/`lava`) at **1 per floor** (high-value features like ladders, chests, fountains, enchantment tables, and gems are uncapped).
   - One group judge call (`trajectory.check_board`) scores surviving sibling candidates on **0–3** (`grounded`, `new`, `useful`, `contradicted`, `duplicate_of`) and admits entries with `score >= world_board_min_score` (default `2`, capped at max 2 new landmarks & 2 new lessons persisted per group call). Sibling rewards are order-invariant (`+1.0` for 3, `+0.5` for 2, `0.0` for honest `keep`/`none`, `-write_repeat_penalty` [`-0.10`] for code- or judge-refused repeats/paraphrases/filler/mob/terrain/station proposals, `-write_penalty` [`-0.25`] for hallucinated/contradicted/unreadable), trained via `absolute_terms = ["write"]`.
 - **Non-guided testbed (`SEGMENT_TURNS = 40`):**
   - `guide = false`, `floor_guide = false`, `trajectory_guide = false`, `world_map = false`, `exploration_aid = false`.
@@ -32,8 +32,8 @@ Started 2026-12-17. Base: `craftax-4b-memory` (`6bd772cd0`) + cherry-picked `wat
 |---|---|---|
 | `env.world_brief_mode` | `"brief"` | `"board"` enables additive `MILESTONE / LANDMARK / LESSON` single-world memory asked at every segment end |
 | `env.world_board_min_score` | `2` | Minimum judge score (0–3) for a grounded, new, useful item to enter the shared board |
-| `env.world_board_max_landmarks` | `6` | Max landmarks per world (evicts oldest shallow-floor landmark first) |
-| `env.world_board_max_lessons` | `6` | Max lessons per world (evicts oldest first) |
+| `env.world_board_max_landmarks` | `6` | Max landmarks per world (`16` in `mem40` presets). Evicts unpinned shallowest-floor oldest first; down-ladders and enchantment tables are pinned. |
+| `env.world_board_max_lessons` | `6` | Max lessons per world (`12` in `mem40` presets). Evicts shallowest-floor oldest first (deeper-floor and floorless general rules survive F0 notes). |
 | `env.trajectory_plan_choice` | `false` | Show start-of-segment `plan_next` check to the trajectory judge and grade plan-following & memory use in `choice` |
 | `env.trajectory_notes_grade` | `false` | Grade end-of-segment `<notes>` (`PLAN+STATE`) 0–3 inside the trajectory group call, routed only to `<notes>` tokens with deterministic crisis cap (`notes_crisis_cap`) |
 | `env.write_repeat_penalty` | `0.0` | Small penalty (`0.10` in presets) on rejected repeat/paraphrase/filler/junk `<memory>` slots so honest `keep`/`none` (`0.0`) strictly beats repeat spam (`-0.10`) > hallucinated (`-0.25`) |

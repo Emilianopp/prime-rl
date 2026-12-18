@@ -1059,14 +1059,16 @@ For EACH proposed item (M*, L*, S*) return:
 landmark or experienced the event/obstacle behind the lesson, or the milestone matches the furthest branch's state).
 - "new": true ONLY if it adds genuinely new information NOT already present in WORLD MEMORY now. ANY paraphrase, \
 rewording, or minor restatement of an existing MILESTONE, LANDMARK, or LESSON in WORLD MEMORY now MUST get \
-"new": false and score <= 1. (Compare strictly against WORLD MEMORY now; ignore sibling proposals in this call \
-when judging "new".)
+"new": false and score <= 1. A second plain water, coal, iron, or lava landmark on a floor that ALREADY has one \
+in LANDMARKS is also "new": false and score <= 1 (one per floor is enough). (Compare strictly against WORLD MEMORY \
+now; ignore sibling proposals in this call when judging "new".)
 - "useful": true only if future tries on THIS map will benefit from knowing it (not generic filler like "keep \
 vitals up" or "explore carefully", not a trivial common tile like a single tree, grass, stone, or empty floor, not \
-a trivial one-tile wall/stone bump right beside the start, not incoherent or stuttering text like "west west west", \
-and NOT a basic game mechanic already printed in CONFIRMED RULES such as "DO on tree gives wood" or "DO on grass \
-rarely gives saplings" — LESSONS must capture meaningful map-specific routes, hazards, combat outcomes, or \
-discoveries beyond CONFIRMED RULES).
+a generic local obstacle note like "stone/water/lava/tree/iron at F0 (r,c) blocks movement; go around / find another \
+path" unless it reveals a genuine multi-tile dead-end or a specific death/mechanic, not incoherent or stuttering text \
+like "west west west", and NOT a basic game mechanic already printed in CONFIRMED RULES such as "DO on tree gives \
+wood" or "DO on grass rarely gives saplings" — LESSONS must capture meaningful map-specific routes, hazards, combat \
+outcomes, or discoveries beyond CONFIRMED RULES).
 - "contradicted": true only if the logs, records, or full view show the OPPOSITE (wrong coordinate for a feature, \
 ladder where none exists, MILESTONE for floor N+1 naming a ladder on the wrong floor, event/death that did not \
 happen, false game mechanic). A vague or ungrounded claim is NOT contradicted unless the evidence actually \
@@ -1076,7 +1078,8 @@ that says essentially the same landmark or lesson — so both siblings can still
 is stored.
 - "score" (integer 0-3):
   0 = contradicted/false, or hallucinated place/event that would mislead future tries;
-  1 = not worth storing: already in WORLD MEMORY now (including paraphrases), generic filler, trivial common tile, \
+  1 = not worth storing: already in WORLD MEMORY now (including paraphrases and duplicate water/coal/iron/lava \
+landmarks on the same floor), generic filler, trivial common tile, generic single-tile obstacle-blocking note, \
 or not supported by the branch's log;
   2 = good (enters memory): grounded, new vs WORLD MEMORY now, and genuinely useful for later tries on this map \
 (real ore/water/fountain landmark, concrete blocked route, or grounded hazard/tactic lesson);

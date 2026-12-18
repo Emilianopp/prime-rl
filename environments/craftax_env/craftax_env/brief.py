@@ -375,6 +375,14 @@ _MOVING_MOB = re.compile(
     re.IGNORECASE,
 )
 _TRIVIAL_TILE = re.compile(r"\b(?:tree|trees|grass|sand|path|stone|stones|wall|walls)\b", re.IGNORECASE)
+_PINNED_LANDMARK = re.compile(r"\b(?:ladder\s*down|down[- ]?ladder|enchant(?:ment|ing)?\s+table)\b", re.IGNORECASE)
+_HIGH_VALUE_LM = re.compile(
+    r"\b(?:ladder|down[- ]?ladder|up[- ]?ladder|chest|fountain|enchant(?:ment|ing)?\s+table|"
+    r"diamond|sapphire|ruby|altar|shrine)\b",
+    re.IGNORECASE,
+)
+_COMMON_RES = re.compile(r"\b(water|coal|iron|lava)\b", re.IGNORECASE)
+_FLOOR_TAG = re.compile(r"\bF(\d)\b", re.IGNORECASE)
 _LM_STOP = frozenset({"the", "a", "an", "at", "on", "to", "of", "for", "in", "by", "and", "or", "is", "was", "near",
                       "from", "with", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"})
 
@@ -450,6 +458,25 @@ def _feature_words(text: str) -> set[str]:
     cleaned = _FLOOR_PLACE.sub(" ", text or "")
     cleaned = _PLACE.sub(" ", cleaned)
     return {w for w in re.findall(r"[a-z_]+", cleaned.lower()) if len(w) > 2 and w not in _LM_STOP}
+
+
+def _is_pinned_landmark(text: str) -> bool:
+    """True if `text` names a down-ladder or enchantment table (protected from eviction by common landmarks)."""
+    return bool(_PINNED_LANDMARK.search(text or ""))
+
+
+def _common_resource(text: str) -> str | None:
+    """Return the common resource name if `text` is a plain water/coal/iron/lava landmark (not high-value)."""
+    if _HIGH_VALUE_LM.search(text or ""):
+        return None
+    m = _COMMON_RES.search(text or "")
+    return m.group(1).lower() if m else None
+
+
+def _lesson_floor(text: str) -> int:
+    """Highest F<n> mentioned in a lesson, or 99 if floor-agnostic (so general rules outlive F0-specific notes)."""
+    floors = [int(f) for f in _FLOOR_TAG.findall(text or "")]
+    return max(floors) if floors else 99
 
 
 def _landmark_dup(cand: str, existing: list[str]) -> bool:
@@ -561,8 +588,14 @@ def check_board_landmark(
         return None, -1, f"names a place no branch was given: {', '.join(unseen[:3])}"
     if wrong := ladders_wrong(clean, game_text):
         return None, -1, f"says a ladder at {', '.join(wrong[:2])}: the game has none there"
+    if (";" in clean and len(_PLACE.findall(clean)) >= 2) or len(_FLOOR_PLACE.findall(clean)) >= 3:
+        return None, 0, "list only one landmark coordinate per line"
     if _landmark_dup(clean, existing_landmarks):
         return None, 0, "already in LANDMARKS"
+    if res := _common_resource(clean):
+        fl = _landmark_floor(clean)
+        if any(_landmark_floor(old) == fl and _common_resource(old) == res for old in existing_landmarks):
+            return None, 0, f"already have a {res} landmark on F{fl} (keep at most 1 per floor)"
     return clean, 0, ""
 
 
@@ -640,24 +673,30 @@ def apply_board_updates(
             if not regress and milestone != cur_ms:
                 board["milestone"] = milestone
                 added_ms = True
-        cur_deep = deepest_floor(reached)
         for lm in landmarks:
             if _landmark_dup(lm, board["landmarks"]):
                 continue
+            if res := _common_resource(lm):
+                fl = _landmark_floor(lm)
+                if any(_landmark_floor(old) == fl and _common_resource(old) == res for old in board["landmarks"]):
+                    continue
             board["landmarks"].append(lm)
             added_lm.append(lm)
             while len(board["landmarks"]) > limits.max_landmarks:
-                # prefer evicting the oldest landmark from a shallower floor before evicting current-floor landmarks
-                shallow = [i for i, x in enumerate(board["landmarks"]) if _landmark_floor(x) < cur_deep]
-                idx = shallow[0] if shallow else 0
-                evicted.append(f"landmark:{board['landmarks'].pop(idx)}")
+                # evict unpinned, shallowest-floor, oldest landmarks first; down-ladders & enchantment tables stay pinned
+                lms = board["landmarks"]
+                idx = min(range(len(lms)), key=lambda i: (_is_pinned_landmark(lms[i]), _landmark_floor(lms[i]), i))
+                evicted.append(f"landmark:{lms.pop(idx)}")
         for ls in lessons:
             if _lesson_dup(ls, board["lessons"]):
                 continue
             board["lessons"].append(ls)
             added_ls.append(ls)
             while len(board["lessons"]) > limits.max_lessons:
-                evicted.append(f"lesson:{board['lessons'].pop(0)}")
+                # evict shallowest-floor oldest lessons first; deeper-floor and general (floorless) lessons survive F0 noise
+                lss = board["lessons"]
+                idx = min(range(len(lss)), key=lambda i: (_lesson_floor(lss[i]), i))
+                evicted.append(f"lesson:{lss.pop(idx)}")
         if not (added_ms or added_lm or added_ls):
             return {"changed": False, "version": int(doc.get("version", 0)), "milestone": False,
                     "landmarks": 0, "lessons": 0}, []
