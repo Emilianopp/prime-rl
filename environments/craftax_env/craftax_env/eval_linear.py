@@ -66,6 +66,10 @@ class _EvalTrace:
     def record_metrics(self, metrics: dict[str, float]) -> None:
         self.metrics.update({k: float(v) for k, v in metrics.items()})
 
+    @property
+    def reward(self) -> float:
+        return sum(v * self.weights[k] for k, v in self.rewards.items())
+
 
 class OpenAIChatPlayer:
     """Async chat player backed by an OpenAI-compatible SGLang server with sliding-window turn eviction."""
@@ -246,7 +250,7 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         adherence_mode="code",
         trajectory_weight=0.0,
         world_brief=bool(args.world_brief),
-        world_brief_mode="board",
+        world_brief_mode="board" if args.world_brief else "brief",
         world_board_min_score=2,
         world_board_max_landmarks=args.max_landmarks,
         world_board_max_lessons=args.max_lessons,
