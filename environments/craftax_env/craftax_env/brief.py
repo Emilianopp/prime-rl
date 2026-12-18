@@ -357,7 +357,8 @@ WORLD MEMORY (shared across all tries on this map)
 Written by earlier tries of this world (yours and other branches'). Every try on this map reads the same memory. \
 Use MILESTONE as the world's long-term goal (make your PLAN the next steps toward it from where you stand now), \
 LANDMARKS for permanent map places earlier tries found (you may not have seen them yet), and LESSONS to avoid \
-repeating earlier tries' mistakes.
+repeating earlier tries' mistakes. Torches and player-built stations from earlier tries are not shared; on dark \
+floors, remembered landmarks stay hidden until you light them with torches.
 {text}"""
 """The system prompt's block under `world_brief_mode = "board"`."""
 
