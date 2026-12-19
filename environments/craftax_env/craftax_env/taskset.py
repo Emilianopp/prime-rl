@@ -449,7 +449,11 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_max_landmarks: int = Field(6, ge=1)
     """world_brief_mode = "board": maximum LANDMARKS kept per world (oldest shallow-floor landmark evicted first)."""
     world_board_max_lessons: int = Field(6, ge=1)
-    """world_brief_mode = "board": maximum LESSONS kept per world (oldest shallow-floor evicted first)."""
+    """world_brief_mode = "board": maximum LESSONS kept per world (oldest out first, never the one just added)."""
+    world_board_judge_skip: str = ""
+    """world_brief_mode = "board": judge backends the board check never uses, comma-separated (e.g. "openai"). The
+    write term is absolute, so its level follows the judge that answers; in tr-mem40-v2 the Gemini fallback passed 28%
+    of lessons against 9% (Haiku) and 6% (Codex). A check that has no judge left is "unjudged": score 0, not stored."""
     world_board_judge: bool = True
     """world_brief_mode = "board": call the LLM judge (`check_board`) to filter proposed updates; when False,
     admit candidates that pass deterministic `brief.py` checks without any LLM judge call (autonomous eval mode)."""
@@ -1235,6 +1239,26 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                               "write_brief_keep": float(parts["brief"].get("state") == "keep")})
         trace.info["craftax"] = info
 
+
+    def _board_judge_config(self):
+        """The judge config of the board check: `judge` without the backends in `world_board_judge_skip`."""
+        config = self.config.judge
+        skip = {b.strip() for b in self.config.world_board_judge_skip.split(",") if b.strip()}
+        if not skip or config is None:
+            return config
+        tiers = [(getattr(config, "backend", "openai"), config.model),
+                 (getattr(config, "fallback_backend", None), getattr(config, "fallback_model", None)),
+                 (getattr(config, "fallback2_backend", None), getattr(config, "fallback2_model", None))]
+        kept = [(b, m) for b, m in tiers if b and b not in skip]
+        if not kept:
+            raise ValueError(f"world_board_judge_skip = {self.config.world_board_judge_skip!r} leaves the board check no judge")
+        kept += [(None, None)] * (3 - len(kept))
+        return config.model_copy(update={
+            "backend": kept[0][0], "model": kept[0][1] or config.model,
+            "fallback_backend": kept[1][0], "fallback_model": kept[1][1],
+            "fallback2_backend": kept[2][0], "fallback2_model": kept[2][1],
+        })
+
     async def _check_board_writes(
         self,
         infos: list[dict[str, Any]],
@@ -1251,7 +1275,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         from craftax_env.trajectory import check_board
 
         cfg, shared = self.config, infos[0]["trajectory"]
-        judge = CraftaxMemoryWriter(cfg.judge) if (cfg.world_board_judge and cfg.judge is not None) else None
+        judge = CraftaxMemoryWriter(self._board_judge_config()) if (cfg.world_board_judge and cfg.judge is not None) else None
         node = str(infos[0].get("node_id"))
         effort = cfg.judge_write_effort or None
         seed = int(shared["seed"])
@@ -1348,18 +1372,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         break
                     if brief._landmark_dup(clean, win_lms):
                         continue
-                    if (res := brief._common_resource(clean)) and any(
-                        brief._landmark_floor(old) == brief._landmark_floor(clean) and brief._common_resource(old) == res
-                        for old in win_lms
-                    ):
+                    if brief._over_floor_cap(clean, win_lms):
                         continue
                     win_lms.append(clean)
                     entered_ids.add(iid)
                 ls_cands = sorted(
-                    ((-brief._lesson_floor(clean), idx, iid, clean)
+                    ((idx, iid, clean)
                      for idx, (iid, _, kind, clean) in enumerate(ask_items) if kind == "lesson"),
                 )
-                for _, _, iid, clean in ls_cands:
+                for _, iid, clean in ls_cands:
                     if len(win_lss) >= 2:
                         break
                     if not brief._lesson_dup(clean, win_lss, share=0.45):
@@ -1400,7 +1421,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     for _, iid, clean in lm_cands:
                         if len(win_lms) >= 2:
                             break
-                        if not brief._landmark_dup(clean, win_lms):
+                        if not brief._landmark_dup(clean, win_lms) and not brief._over_floor_cap(clean, win_lms):
                             win_lms.append(clean)
                             entered_ids.add(iid)
                     ls_cands = sorted(

@@ -82,3 +82,17 @@ Scripts and logs live in `jobs/worldmem-1217/cal/` (`boardcal.py`, `choicecal.py
   - Simulating `write_repeat_penalty = 0.10` on `1583195` moved `< 0` write outcomes from `6/384 (1.6%)` to `94/384 (24.5%)`, cleanly separating repeat/junk proposals (`-0.10`) from honest `keep`/`none` (`0.0`) while preserving `165/384` positive discoveries (`+0.5`/`+1.0`).
 
 Tests: `environments/craftax_env/tests/test_world_board.py`, `tests/unit/orchestrator/test_tree_sampler.py`.
+
+
+## 2026-12-19: board fixes after the tr-mem40-v2 audit (steps 0-345)
+
+- **Lessons leave oldest first**, and never in the update that added them. Before, the lowest floor went first and a
+  lesson naming no floor counted as the deepest: 257 of 1,034 admitted lessons left in the update that added them and
+  254 of the 256 lessons left on the boards named no floor.
+- **One try's state is stripped from shared lines** (`brief.strip_try_state`): kill counts ("currently 1/8", "already at
+  8/8") from a MILESTONE, bracketed remarks that are not a coordinate ("(just used)", "(open)") from a LANDMARK. Boards
+  written earlier are stripped when read. Kills, ladders opened by kills and looted chests belong to one branch.
+- **At most 2 fountains per floor**; planted saplings and stalagmites are refused as landmarks.
+- **`env.world_board_judge_skip`** (knob `WORLD_BOARD_JUDGE_SKIP`, e.g. `openai`): judge backends the board check never
+  uses. The write term is absolute, so its level follows the judge that answers: the Gemini fallback passed 28% of
+  lessons, Haiku 9%, Codex 6%. With no judge left the proposals are "unjudged": score 0, nothing stored.

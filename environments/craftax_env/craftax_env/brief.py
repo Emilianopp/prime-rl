@@ -375,7 +375,8 @@ _MOVING_MOB = re.compile(
     r"pigman|elemental|necromancer|deep\s+thing|mob|creature|monster)\b",
     re.IGNORECASE,
 )
-_TRIVIAL_TILE = re.compile(r"\b(?:tree|trees|grass|sand|path|stone|stones|wall|walls)\b", re.IGNORECASE)
+_TRIVIAL_TILE = re.compile(r"\b(?:tree|trees|grass|sand|path|stone|stones|wall|walls|stalagmites?)\b", re.IGNORECASE)
+_PLANTED = re.compile(r"\b(?:sapling|young\s+plant|plant(?:ed)?)\b", re.IGNORECASE)
 _PINNED_LANDMARK = re.compile(r"\b(?:ladder\s*down|down[- ]?ladder|enchant(?:ment|ing)?\s+table)\b", re.IGNORECASE)
 _HIGH_VALUE_LM = re.compile(
     r"\b(?:ladder|down[- ]?ladder|up[- ]?ladder|chest|fountain|enchant(?:ment|ing)?\s+table|"
@@ -410,9 +411,15 @@ def board_of(doc: dict[str, Any] | None) -> dict[str, Any]:
         return empty_board()
     raw = doc.get("board")
     if isinstance(raw, dict):
+        # stripped on read too, so boards written before 2026-12-19 stop showing one try's kill counts and remarks
+        landmarks: list[str] = []
+        for x in raw.get("landmarks") or []:
+            lm = strip_try_state(str(x), landmark=True)
+            if lm and lm not in landmarks and not (_PLANTED.search(lm) and not _PERM_LANDMARK.search(lm)):
+                landmarks.append(lm)
         return {
-            "milestone": str(raw.get("milestone") or "").strip(),
-            "landmarks": [str(x).strip() for x in (raw.get("landmarks") or []) if str(x).strip()],
+            "milestone": strip_try_state(str(raw.get("milestone") or "")),
+            "landmarks": landmarks,
             "lessons": [str(x).strip() for x in (raw.get("lessons") or []) if str(x).strip()],
         }
     ms = _line(str(doc.get("text") or ""), "MILESTONE").strip()
@@ -474,10 +481,50 @@ def _common_resource(text: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _lesson_floor(text: str) -> int:
-    """Highest F<n> mentioned in a lesson, or 99 if floor-agnostic (so general rules outlive F0-specific notes)."""
-    floors = [int(f) for f in _FLOOR_TAG.findall(text or "")]
-    return max(floors) if floors else 99
+def _floor_cap(text: str) -> tuple[str, int] | None:
+    """(kind, most per floor) for a landmark kind the board keeps few of: plain water/coal/iron/lava 1, fountain 2."""
+    if re.search(r"\bfountain\b", text or "", re.IGNORECASE):
+        return "fountain", 2
+    res = _common_resource(text)
+    return (res, 1) if res else None
+
+
+def _over_floor_cap(text: str, existing: list[str]) -> str | None:
+    """Why `text` is one too many of its kind on its floor, or None."""
+    cap = _floor_cap(text)
+    if not cap:
+        return None
+    kind, most = cap
+    fl = _landmark_floor(text)
+    have = sum(1 for old in existing if _landmark_floor(old) == fl and (_floor_cap(old) or ("", 0))[0] == kind)
+    return f"already have {'a' if most == 1 else most} {kind} landmark{'' if most == 1 else 's'} on F{fl} (keep at most {most} per floor)" if have >= most else None
+
+
+_NOTE_PAREN = re.compile(r"\s*\((?!\s*\d+\s*,\s*\d+\s*\))[^()]*\)")
+_KILL_PAREN = re.compile(r"\s*\([^()]*(?:\d\s*/\s*8|\bkills?\b)[^()]*\)", re.IGNORECASE)
+_KILL_CLAUSE = re.compile(
+    r"[;,]?\s*(?:(?:and\s+)?(?:currently|now|already|still)\s+(?:at\s+|have\s+|has\s+)?\d\s*/\s*8(?:\s+kills?)?(?:\s+(?:there|here|completed|done))?"
+    r"|(?:still\s+)?need(?:s)?\s+\d+\s+more\s+kills?|still\s+need(?:s)?\s+\d+\s+kills?"
+    r"|\b\d\s*/\s*8(?:\s+kills?)?(?:\s+(?:there|here|completed|done))?)",
+    re.IGNORECASE,
+)
+
+
+def strip_try_state(text: str, *, landmark: bool = False) -> str:
+    """Drop what is true of one try only from a shared line: kill counts ("currently 1/8") from a MILESTONE, and every
+    bracketed remark that is not a coordinate ("(just used)", "(open)") from a LANDMARK. Kills, ladders opened by kills,
+    and looted chests belong to the branch that wrote them, not to the world."""
+    out = text or ""
+    if landmark:
+        out = _NOTE_PAREN.sub("", out)
+    else:
+        out = _KILL_PAREN.sub("", out)
+        out = _KILL_CLAUSE.sub("", out)
+        out = re.sub(r"\bkill\s+\d+\s+more\b", "kill the remaining", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+([;,.:])", r"\1", out)
+    out = re.sub(r"([;,:])\s*(?=[;,.]|$)", "", out)
+    out = re.sub(r"\s*-\s*$", "", out)
+    return re.sub(r"\s{2,}", " ", out).strip(" ;,-")
 
 
 def _landmark_dup(cand: str, existing: list[str]) -> bool:
@@ -527,6 +574,7 @@ def check_board_milestone(
 ) -> tuple[str | None, int, str]:
     """Deterministic check of a proposed board MILESTONE: returns (cleaned_or_None, score_if_rejected, why)."""
     clean = re.sub(r"^\s*MILESTONE\s*:\s*", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
+    clean = strip_try_state(clean)
     if not clean:
         return None, 0, "empty"
     if len(clean.split()) > limits.milestone_words:
@@ -564,6 +612,7 @@ def check_board_landmark(
 ) -> tuple[str | None, int, str]:
     """Deterministic check of a proposed board LANDMARK: returns (cleaned_or_None, score_if_rejected, why)."""
     clean = re.sub(r"^\s*(?:LANDMARKS?\s*:\s*|[-*]\s*)", "", re.sub(r"\s+", " ", text or "").strip(), flags=re.IGNORECASE).strip()
+    clean = strip_try_state(clean, landmark=True)
     if not clean:
         return None, 0, "empty"
     if len(clean.split()) > limits.landmark_words:
@@ -581,6 +630,8 @@ def check_board_landmark(
     if _is_player_station(clean):
         return None, 0, "player-built tables and furnaces are branch-specific, not world landmarks"
     if not _PERM_LANDMARK.search(clean):
+        if _PLANTED.search(clean):
+            return None, 0, "what a try planted is branch-specific, not a world landmark"
         if _MOVING_MOB.search(clean):
             return None, 0, "moving creatures are not permanent map landmarks"
         if _TRIVIAL_TILE.search(clean):
@@ -593,10 +644,8 @@ def check_board_landmark(
         return None, 0, "list only one landmark coordinate per line"
     if _landmark_dup(clean, existing_landmarks):
         return None, 0, "already in LANDMARKS"
-    if res := _common_resource(clean):
-        fl = _landmark_floor(clean)
-        if any(_landmark_floor(old) == fl and _common_resource(old) == res for old in existing_landmarks):
-            return None, 0, f"already have a {res} landmark on F{fl} (keep at most 1 per floor)"
+    if why := _over_floor_cap(clean, existing_landmarks):
+        return None, 0, why
     return clean, 0, ""
 
 
@@ -677,10 +726,8 @@ def apply_board_updates(
         for lm in landmarks:
             if _landmark_dup(lm, board["landmarks"]):
                 continue
-            if res := _common_resource(lm):
-                fl = _landmark_floor(lm)
-                if any(_landmark_floor(old) == fl and _common_resource(old) == res for old in board["landmarks"]):
-                    continue
+            if _over_floor_cap(lm, board["landmarks"]):
+                continue
             board["landmarks"].append(lm)
             added_lm.append(lm)
             while len(board["landmarks"]) > limits.max_landmarks:
@@ -694,10 +741,10 @@ def apply_board_updates(
             board["lessons"].append(ls)
             added_ls.append(ls)
             while len(board["lessons"]) > limits.max_lessons:
-                # evict shallowest-floor oldest lessons first; deeper-floor and general (floorless) lessons survive F0 noise
-                lss = board["lessons"]
-                idx = min(range(len(lss)), key=lambda i: (_lesson_floor(lss[i]), i))
-                evicted.append(f"lesson:{lss.pop(idx)}")
+                # oldest out first, and never the lesson this update just added. (Until 2026-12-19 the lowest floor
+                # went first and a lesson naming no floor counted as the deepest: 25% of admitted lessons left in the
+                # update that added them and the boards kept only lines with no floor in them.)
+                evicted.append(f"lesson:{board['lessons'].pop(0)}")
         if not (added_ms or added_lm or added_ls):
             return {"changed": False, "version": int(doc.get("version", 0)), "milestone": False,
                     "landmarks": 0, "lessons": 0}, []

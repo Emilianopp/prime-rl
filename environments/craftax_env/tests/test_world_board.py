@@ -684,3 +684,34 @@ def test_board_eval_modes_code_only_and_board_judge_only(tmp_path, monkeypatch):
     assert any("coal vein" in s for s in lin_player.systems[2:])
     summ = eval_linear.summarize(rows, attempts=2)
     assert "1" in summ["by_attempt"] and "2" in summ["by_attempt"] and summ["best_of_attempts"]["n"] == 1
+
+
+def test_board_lessons_fifo_try_state_stripped_and_fountain_cap(tmp_path):
+    """2026-12-19 (tr-mem40-v2 audit): lessons leave oldest first and never in the update that added them; kill counts
+    and bracketed per-try remarks are stripped from shared lines; at most 2 fountains per floor."""
+    from craftax_env import brief
+
+    briefs = brief.open_briefs(str(tmp_path), 7)
+    limits = brief.BoardLimits(max_landmarks=8, max_lessons=3)
+    for ls in ("Arrows cannot be dodged by standing still", "Sleep only when enclosed by placed stone",
+               "Drink before the HUD shows thirst 3"):
+        brief.apply_board_updates(briefs, lessons=[ls], limits=limits, node="a")
+    brief.apply_board_updates(briefs, lessons=["On F1 the orcs near (20,30) hit for 3: fight with a stone sword"],
+                              limits=limits, node="b")
+    lessons = brief.board_of(briefs.read())["lessons"]
+    assert lessons[-1].startswith("On F1 the orcs") and len(lessons) == 3
+    assert not any(x.startswith("Arrows cannot") for x in lessons)
+
+    assert brief.strip_try_state("enter_gnomish_mines: need to kill 7 more mobs on F1 (currently 1/8) then DESCEND") == \
+        "enter_gnomish_mines: need to kill the remaining mobs on F1 then DESCEND"
+    assert brief.strip_try_state("enter_gnomish_mines: down-ladder on F1 - need 8 kills to open") == \
+        "enter_gnomish_mines: down-ladder on F1 - need 8 kills to open"
+    assert "8/8" not in brief.strip_try_state("enter_gnomish_mines: ladder on F1; still need 0 kills (already at 8/8, ladder is open) - DESCEND at F1 (24,15)")
+    assert brief.strip_try_state("F0 (2,35): down-ladder to F1 (open)", landmark=True) == "F0 (2,35): down-ladder to F1"
+
+    seen = "F1 (5,5) F1 (9,9) F1 (20,20) F0 (3,3)"
+    have = ["F1 (5,5): fountain", "F1 (9,9): fountain"]
+    clean, _, why = brief.check_board_landmark("F1 (20,20): fountain (just used)", have, seen, "", limits=limits)
+    assert clean is None and "at most 2" in why
+    clean, _, why = brief.check_board_landmark("F0 (3,3): young plant (just planted)", [], seen, "", limits=limits)
+    assert clean is None and "planted" in why
