@@ -18,7 +18,7 @@ from jaxtyping import Int
 from torch import Tensor
 from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageReader
 from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, ShardPlacementResult
 from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
 from torch.distributed.tensor import Shard
@@ -505,9 +505,9 @@ def _expert_shard_placement_fn(
     return placement_fn
 
 
-def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims, cpu_offload: bool = False):
     mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.reduce_dtype])
-    offload_policy: OffloadPolicy = OffloadPolicy()
+    offload_policy: OffloadPolicy = CPUOffloadPolicy(pin_memory=True) if cpu_offload else OffloadPolicy()
 
     fused_shard_placement_fn = get_fsdp_shard_placement_fn(model) if config.fusions.shard_fused_on_dim1 else None
     hsdp_mesh = parallel_dims.get_mesh("hsdp")
@@ -691,8 +691,8 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
                 transformer_block.set_modules_to_backward_prefetch([embed_module])
 
 
-def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
-    device = "cuda"
+def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims, cpu_offload: bool = False):
+    device = "cpu" if cpu_offload else "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
 
@@ -931,6 +931,7 @@ def setup_model(
     config: ModelConfig,
     parallel_dims: ParallelDims,
     loading_from_checkpoint_later: bool = False,
+    cpu_offload: bool = False,
 ) -> nn.Module:
     resolve_auto_attn(config)
 
@@ -996,18 +997,18 @@ def setup_model(
     if config.compile is not None:
         apply_compile(model, config.compile)
 
-    setup_fsdp(model, config, parallel_dims)
+    setup_fsdp(model, config, parallel_dims, cpu_offload=cpu_offload)
 
     if loading_from_checkpoint_later:
         logger.warning(
             "Skipping loading weights. Initializing an empty model on device, loading from checkpoint later."
         )
-        device = "cuda"
+        device = "cpu" if cpu_offload else "cuda"
         model.to_empty(device=device)
         torch.distributed.barrier()
         model.init_buffers_post_meta()
     else:
-        load_dcp_from_hf(model, config, parallel_dims)
+        load_dcp_from_hf(model, config, parallel_dims, cpu_offload=cpu_offload)
 
     _reset_runtime_moe_buffers(model)
     return model

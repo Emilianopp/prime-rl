@@ -484,6 +484,9 @@ class IPOLossConfig(BaseConfig):
     adv_tau: float = Field(1.0, ge=0)
     """Temperature for the advantage term."""
 
+    kl_coef: float = Field(0.0, ge=0)
+    """Weight of unbiased Schulman k3 KL penalty against the frozen base model (0 = off)."""
+
 
 class IcePopLossConfig(BaseConfig):
     type: Literal["icepop"] = "icepop"
@@ -496,6 +499,9 @@ class IcePopLossConfig(BaseConfig):
 
     adv_tau: float = Field(1.0, ge=0)
     """Temperature for the advantage term."""
+
+    kl_coef: float = Field(0.0, ge=0)
+    """Weight of unbiased Schulman k3 KL penalty against the frozen base model (0 = off)."""
 
     @model_validator(mode="after")
     def validate_ratio_bounds(self):
@@ -519,6 +525,9 @@ class PPOLossConfig(BaseConfig):
     adv_tau: float = Field(1.0, ge=0)
     """Temperature for the advantage term."""
 
+    kl_coef: float = Field(0.0, ge=0)
+    """Weight of unbiased Schulman k3 KL penalty against the frozen base model (0 = off)."""
+
     @model_validator(mode="after")
     def validate_max_importance_ratio(self):
         if self.max_importance_ratio < self.ratio_high:
@@ -537,6 +546,9 @@ class CISPOLossConfig(BaseConfig):
 
     adv_tau: float = Field(1.0, ge=0)
     """Temperature for the advantage term."""
+
+    kl_coef: float = Field(0.0, ge=0)
+    """Weight of unbiased Schulman k3 KL penalty against the frozen base model (0 = off)."""
 
 
 class CustomLossConfig(BaseConfig):

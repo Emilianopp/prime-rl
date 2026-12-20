@@ -161,6 +161,30 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing loss function ({config.loss})")
     rl_loss_fn = setup_rl_loss_fn(config.loss)
 
+    # Optional frozen base-model reference for KL regularization (ALWAYS loads config.model.name base weights,
+    # never the resumed checkpoint, and stays CPU-offloaded so it adds ~0 persistent GPU VRAM).
+    base_kl_coef = float(getattr(config.loss, "kl_coef", 0.0) or 0.0)
+    ref_model = None
+    if base_kl_coef > 0:
+        ref_cfg = config.model.model_copy(
+            update={
+                "ac": None,
+                "compile": None,
+                "optimization_dtype": "bfloat16",
+                "offload": "none",
+                "ac_offloading": None,
+                "lora": None,
+            }
+        )
+        logger.info(
+            f"Initializing frozen base reference model for KL penalty (kl_coef={base_kl_coef}, base={ref_cfg.name}, cpu_offload=True)"
+        )
+        t_ref = time.perf_counter()
+        ref_model = setup_model(ref_cfg, parallel_dims, loading_from_checkpoint_later=False, cpu_offload=True)
+        ref_model.eval()
+        ref_model.requires_grad_(False)
+        logger.info(f"Initialized base reference model in {format_time(time.perf_counter() - t_ref)}")
+
     # Set up the optimizer
     logger.info(f"Initializing optimizer ({config.optim})")
     t0 = time.perf_counter()
@@ -519,6 +543,40 @@ def train(config: TrainerConfig):
                 ref_kl_scale=ref_kl_scale,
             )
 
+            # Optional frozen base-model KL penalty (unbiased non-negative Schulman k3 estimator)
+            if ref_model is not None and base_kl_coef > 0 and bool(loss_mask.any()):
+                with torch.no_grad(), maybe_record_function("ref_forward"):
+                    ref_out = forward(
+                        ref_model,
+                        input_ids,
+                        position_ids,
+                        labels=labels,
+                        temperature=temperatures,
+                        mm_kwargs=mm_kwargs,
+                        mm_forward_policy=mm_forward_policy,
+                        mm_token_type_ids=mm_token_type_ids,
+                        seq_lens=seq_lens,
+                        seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                        routed_experts=routed_experts,
+                        sampling_mask=sampling_mask,
+                        block_mask=block_mask,
+                    )
+                    if ref_out.get("logprobs") is None:
+                        ref_scaled = ref_out["logits"] / temperatures.unsqueeze(-1)
+                        if sampling_mask is not None:
+                            ref_out["logprobs"] = selective_log_softmax_with_sampling_mask(ref_scaled, labels, sampling_mask)
+                        else:
+                            ref_out["logprobs"] = selective_log_softmax(ref_scaled, labels)
+                    if cp_enabled:
+                        ref_out["logprobs"] = gather_for_cp_wo_grad(ref_out["logprobs"], cp_size, cp_group)
+                    base_ref_lp = shift_tensor_right(
+                        ref_out["logprobs"], pad_value=torch.log(torch.tensor(1.0 / vocab_size)).item()
+                    )
+                log_r = (base_ref_lp[loss_mask].float() - out["logprobs"][loss_mask].float()).clamp(-20.0, 20.0)
+                kl_k3 = torch.expm1(log_r) - log_r
+                loss = loss + base_kl_coef * (kl_k3.sum() / rl_scale)
+                tensors["base_kl"].append(kl_k3.detach().to("cpu"))
+
             # Backward pass
             with maybe_record_function("backward"):
                 begin_backward(gradient_manager, final_backward=micro_step == len(micro_batches) - 1)
@@ -684,6 +742,8 @@ def train(config: TrainerConfig):
         step_message = f"Step {progress.step} | {format_time(step_time):>7} | Loss {tensor_stats['loss/mean']:.4f} | Entropy {tensor_stats['entropy/all/mean']:.4f}"
         if "mismatch_kl/all/mean" in tensor_stats:
             step_message += f" | Mismatch KL {tensor_stats['mismatch_kl/all/mean']:.4f}"
+        if "base_kl/mean" in tensor_stats:
+            step_message += f" | Base KL {tensor_stats['base_kl/mean']:.4f}"
         if "mismatch_kl/evicted_context/mean" in tensor_stats:
             step_message += (
                 f" (evicted context {tensor_stats['mismatch_kl/evicted_context/mean']:.4f},"

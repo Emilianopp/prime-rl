@@ -259,13 +259,20 @@ many pieces away, or behind the next floor, lasts when the branch ends holding o
 (the true places tell you whether it walked toward the thing or past it).
 - advance, on a floor below the Overworld: read each branch's "the way down" line first and rank the branches by \
 it before anything else. Unless a branch unlocked an achievement, raised this floor's kill count toward opening its \
-ladder, or holds clearly more toward an achievement than its siblings, advance must follow this order: a branch that \
-ends 5 or more cells nearer the down-ladder than a sibling gets at least one grade more than that sibling, and so does \
-a branch that saw 10 or more new lit cells of the floor more than a sibling. A branch that ends nearer than it started, \
-or that saw new lit ground, is at least 1; one that ends 10 or more cells nearer, or saw 30 or more new cells, is at \
-least 2. Standing on the open ladder, or having gone down it, is 3. A branch that ends above the floor it started on \
-(it died or climbed up) gets none of this. Ending farther from the ladder with no new ground seen earns nothing for \
-the walking.
+ladder, or holds clearly more toward an achievement than its siblings, advance must follow this order: when the \
+down-ladder is OPEN, a branch that ends 5 or more cells nearer the open down-ladder than a sibling gets at least one \
+grade more than that sibling (standing on the open ladder, or having gone down it, is 3). When the down-ladder is \
+CLOSED (< 8 kills), walking nearer the closed ladder WITHOUT raising kills, unlocking an achievement, or uncovering \
+20+ new lit cells gets advance = 0 (do not reward passive walking toward a locked ladder). A branch that saw 10 or \
+more new lit cells of the floor more than a sibling gets at least one grade more; one that saw 20+ new lit cells is \
+at least 1, and 35+ new lit cells is at least 2. A branch that achieved real progress (unlocked an achievement, \
+raised floor kills, or lit/uncovered 20+ new cells on F1+) BEFORE dying still keeps advance credit for that progress \
+(safety already penalizes the death; do not zero out advance solely because of a death after productive combat or \
+exploration). A branch that dies with no such progress gets 0. Ending farther from an open ladder with no new ground \
+seen earns nothing for the walking.
+- anti-passivity cap (all floors): a branch that took NO productive world-interaction action in the segment (no \
+combat, mining, gathering, crafting, placing, eating, or drinking — only walking around) is capped at advance <= 1 \
+and choice <= 1 (and advance = 0 if it uncovered fewer than 20 new lit cells).
 - choice: 3 also for the best-value achievement open in the table when the plan names a poorer one. Working toward \
 something the table shows is not on this floor, or far when an equal one is near, is at most 2.
 - torches, wherever the light line shows a dark view: a branch that placed a torch while its view was dark and saw \
