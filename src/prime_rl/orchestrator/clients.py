@@ -32,11 +32,13 @@ class PrefillScorer:
     def __init__(self) -> None:
         self._client: AsyncOpenAI | None = None
 
-    async def score(self, config: vf.ClientConfig, model: str, token_ids: list[int]) -> list[float]:
+    async def score(
+        self, config: vf.ClientConfig, model: str, token_ids: list[int], *, prompt_logprob_start: int | None = None
+    ) -> list[float]:
         if self._client is None:
             # Prefill scoring uses the SDK even when generation uses the eval relay.
             self._client = build_async_openai(config)
-        return await prefill_logprobs(self._client, model, token_ids)
+        return await prefill_logprobs(self._client, model, token_ids, prompt_logprob_start=prompt_logprob_start)
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -79,10 +81,12 @@ class InferenceClient:
         )
         self.model_name = model_name
 
-    async def score(self, token_ids: list[int]) -> list[float]:
+    async def score(self, token_ids: list[int], *, prompt_logprob_start: int | None = None) -> list[float]:
         """Prefill-score ``token_ids`` under this endpoint's model (one logprob
         per token, 0.0 for the leading token)."""
-        return await self._scorer.score(self.train_client, self.model_name, token_ids)
+        return await self._scorer.score(
+            self.train_client, self.model_name, token_ids, prompt_logprob_start=prompt_logprob_start
+        )
 
     async def aclose(self) -> None:
         await self._scorer.aclose()
@@ -514,7 +518,9 @@ async def init_nixl_broadcast(
     )
 
 
-async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]) -> list[float]:
+async def prefill_logprobs(
+    openai: AsyncOpenAI, model: str, token_ids: list[int], *, prompt_logprob_start: int | None = None
+) -> list[float]:
     """Prefill-score ``token_ids`` under ``model`` via ``/inference/v1/generate``
     + ``prompt_logprobs`` (the prime-rl server-side extension in
     ``inference/vllm/serving_tokens.py``). Returns one logprob per token (0.0 for
@@ -527,14 +533,17 @@ async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]
     # `cast_to=httpx.Response` lets the SDK still build the request (auth, retries,
     # timeouts) and hand back the raw response for us to validate.
     base = str(openai.base_url).rstrip("/").removesuffix("/v1")
+    body: dict[str, Any] = {
+        "model": model,
+        "token_ids": token_ids,
+        "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
+    }
+    if prompt_logprob_start is not None and prompt_logprob_start > 0:
+        body["logprob_start_len"] = prompt_logprob_start
     http_response = await openai.post(
         f"{base}/inference/v1/generate",
         cast_to=httpx.Response,
-        body={
-            "model": model,
-            "token_ids": token_ids,
-            "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
-        },
+        body=body,
     )
     response = GenerateResponse.model_validate_json(http_response.content)
     # `prompt_logprobs[i]` is a `{token_id: Logprob}` dict, or `None` for the

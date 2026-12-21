@@ -453,6 +453,13 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_judge: bool = True
     """world_brief_mode = "board": call the LLM judge (`check_board`) to filter proposed updates; when False,
     admit candidates that pass deterministic `brief.py` checks without any LLM judge call (autonomous eval mode)."""
+    world_board_opsd: bool = False
+    """world_brief_mode = "board" + memory_writer = "policy": train the 4B's `<memory>` turn via node-scoped
+    On-Policy Self-Distillation (OPSD) against a branch-grounded reference derived from one `curate_board`
+    judge call per sibling group, while `<action>` and `<notes>` remain pure GRPO RL."""
+    world_board_turn_log: bool = False
+    """world_brief_mode = "board" + memory_writer = "policy": include the segment's compact turn log and events
+    in `board_write_request` so the 4B sees all 40 turns even when sliding-window eviction dropped early turns."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -803,6 +810,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError('world_brief_mode = "board" with world_board_judge = True needs a judge (or set world_board_judge = False)')
         if board_judge_curate and self.judge is None and not self.trajectory_keep:
             raise ValueError('world_brief_mode = "board" with memory_writer = "judge" needs a judge')
+        if self.world_board_opsd and not board_only:
+            raise ValueError('world_board_opsd needs world_brief, world_brief_mode = "board", memory_writer = "policy", and rule_book = False')
+        if self.world_board_opsd and self.judge is None and not self.trajectory_keep:
+            raise ValueError("world_board_opsd needs a judge (curate_board generates the reference demonstration)")
         if self.memory_writer == "policy" and not board_only and not ((self.rule_book or self.world_brief) and (self.trajectory_weight > 0 or self.trajectory_keep)):
             raise ValueError('memory_writer = "policy" needs rule_book or world_brief, and trajectory_weight > 0 (the judge checks '
                              "what is written) or trajectory_keep (an offline replay does)")
@@ -1035,6 +1046,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         cfg = self.config
         return bool(cfg.world_brief and cfg.world_brief_mode == "board" and cfg.memory_writer == "judge" and not cfg.rule_book)
 
+    def board_opsd_on(self) -> bool:
+        cfg = self.config
+        return bool(
+            cfg.world_brief and cfg.world_brief_mode == "board" and cfg.memory_writer == "policy"
+            and cfg.world_board_opsd and not cfg.rule_book
+        )
+
     def _trajectory_rendezvous(self) -> GroupRendezvous:
         rv = self.__dict__.get("_trajectory_rendezvous_obj")
         if rv is None:
@@ -1135,6 +1153,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if info.get("trajectory") is None or "trajectory_judge" in info:
             return
         curate_mode = self.board_judge_curate_on()
+        opsd_mode = self.board_opsd_on()
         await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
@@ -1145,10 +1164,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                              and cfg.memory_writer == "judge" and not curate_mode else None),
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
                                      writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
-                                     written=self._check_writes if cfg.memory_writer == "policy" else None,
-                                     curate=self._curate_board if curate_mode else None,
+                                     written=self._check_writes if (cfg.memory_writer == "policy" and not opsd_mode) else None,
+                                     curate=(self._curate_board_for_opsd if opsd_mode
+                                             else self._curate_board if curate_mode else None),
                                      notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
-        self._pay_write(trace)
+        if opsd_mode:
+            self._attach_opsd(trace)
+        else:
+            self._pay_write(trace)
 
     async def _finalize_board_only(self, trace: Any) -> None:
         """No-trajectory-judge mode (eval): merge policy-written or judge-curated board updates via sibling
@@ -1307,6 +1330,83 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             limits=limits,
             node=node,
         )
+
+    async def _curate_board_for_opsd(
+        self,
+        infos: list[dict[str, Any]],
+        *,
+        verdicts: list[dict[str, Any]] | None = None,
+        gate: Any,
+        price: Any,
+        costs: list | None,
+    ) -> list[dict[str, Any]]:
+        """Run one `curate_board` + `apply_board_ops` call for the sibling group and derive a strictly
+        branch-grounded 3-slot `<memory>` OPSD reference for each branch in `infos`."""
+        from craftax_env.adherence import FLOOR_ENTRY
+
+        summary = await self._curate_board(infos, verdicts=verdicts, gate=gate, price=price, costs=costs)
+        if summary.get("error") or summary.get("skipped"):
+            return [dict(summary) for _ in infos]
+        names = glyph.achievement_names()
+        floor_entries = tuple(a for a in FLOOR_ENTRY if a)
+        shared = infos[0]["trajectory"]
+        per_branch: list[dict[str, Any]] = []
+        for info in infos:
+            t = info["trajectory"]
+            meta = t.get("board_meta") or {}
+            w = info.get("write") or {}
+            branch_seen = "\n".join([
+                str(shared.get("places") or ""),
+                str((shared.get("brief") or {}).get("text") or ""),
+                str(info.get("record_before") or ""),
+                str(t.get("turn_log") or ""),
+                str(t.get("record_end") or ""),
+                str(meta.get("places") or w.get("places") or ""),
+            ])
+            raw_floors = meta.get("floors_visited")
+            if raw_floors:
+                branch_floors = {int(f) for f in raw_floors}
+            else:
+                fl_end = int(meta.get("floor") if "floor" in meta else (w.get("floor") or 0))
+                fl_max = int(meta.get("max_floor") if "max_floor" in meta else fl_end)
+                branch_floors = set(range(0, fl_max + 1)) | {fl_end}
+            branch_reached = set(meta.get("achievements") or w.get("achievements") or [])
+            demo, demo_meta = brief.build_branch_opsd_demo(
+                summary,
+                branch_seen_text=branch_seen,
+                branch_floors=branch_floors,
+                branch_reached=branch_reached,
+                floor_entries=floor_entries,
+                names=names,
+            )
+            per_branch.append({**summary, "opsd_demo": demo, "opsd_meta": demo_meta})
+        return per_branch
+
+    def _attach_opsd(self, trace: Any) -> None:
+        """world_board_opsd: route the 4B `<memory>` reply nodes to node-scoped OPSD (`opsd_nodes` + `opsd_demo`)
+        on `trace.info` instead of scalar `write` RL reward."""
+        info = trace.info.get("craftax") or {}
+        wrote = info.get("write")
+        if not wrote or wrote.get("mode") != "board":
+            return
+        nodes = list(wrote.get("nodes") or [])
+        if nodes:
+            trace.info["opsd_nodes"] = nodes
+        bc = (info.get("trajectory_judge") or {}).get("board_curate") or {}
+        demo = bc.get("opsd_demo")
+        demo_meta = bc.get("opsd_meta") or {}
+        active = bool(nodes and isinstance(demo, str) and demo.strip())
+        if active:
+            trace.info["opsd_demo"] = demo
+        unreadable = (wrote.get("board") or {}).get("state") == "unreadable"
+        trace.record_metrics({
+            "opsd_mem_active": float(active),
+            "opsd_demo_keep": float(bool(demo_meta.get("all_keep"))) if active else 0.0,
+            "opsd_demo_has_ms": float(bool(demo_meta.get("has_ms"))) if active else 0.0,
+            "opsd_demo_has_lm": float(bool(demo_meta.get("has_lm"))) if active else 0.0,
+            "opsd_demo_has_ls": float(bool(demo_meta.get("has_ls"))) if active else 0.0,
+            "write_board_unreadable": float(unreadable),
+        })
 
     def _pay_write(self, trace: Any) -> None:
         """memory_writer = "policy": the ``write`` term of a branch whose memory reply the group call scored, sent to
@@ -2594,11 +2694,18 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 elif cfg.memory_writer == "policy" and cfg.world_brief and cfg.world_brief_mode == "board" and brief_start is not None and not cfg.rule_book:
                     # additive single-world collaborative board: asked at EVERY segment end
                     cur_board = brief.board_of(brief_start)
+                    req_log = turn_log_text(traj_rows) if (cfg.world_board_turn_log and traj_rows is not None) else ""
+                    req_events = (
+                        [e for e in events if any(w in e for w in ("died", "respawned", "floor", "descended", "ascended", "destroyed", "slept"))]
+                        if (cfg.world_board_turn_log and events) else None
+                    )
                     request = board_write_request(
                         brief_start["text"],
                         has_milestone=bool(cur_board["milestone"]),
                         next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None),
                         open_tools=brief.open_main_steps(game.achievements),
+                        turn_log=req_log,
+                        events=req_events,
                     )
                     limit = cfg.player.max_total_tokens
                     room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
@@ -2949,12 +3056,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if cfg.trajectory_depth or self.board_writes_on() or self.board_judge_curate_on():
                     info["trajectory"]["depth_end"] = (f"{world.depth_status(game, explored)}; deepest floor reached this segment: "
                                                        f"F{max_floor}; new cells seen this segment: {int(explored.sum()) - traj_cells}")
-                if self.board_judge_curate_on():
+                if self.board_judge_curate_on() or self.board_opsd_on():
+                    fl_lo = min(int(floor_start), int(game.floor))
+                    fl_hi = max(int(floor_start), int(game.floor), int(max_floor))
                     info["trajectory"]["board_meta"] = {
                         "places": world.known_places(game, explored),
                         "achievements": sorted(game.achievements),
                         "floor": int(game.floor),
                         "max_floor": int(max_floor),
+                        "floors_visited": sorted(set(range(fl_lo, fl_hi + 1)) | {int(floor_start), int(game.floor), int(max_floor)}),
                     }
                 if cfg.trajectory_full:
                     info["trajectory"]["around_end"] = world.surroundings(game, explored)

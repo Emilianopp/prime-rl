@@ -258,6 +258,7 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         world_board_max_landmarks=args.max_landmarks,
         world_board_max_lessons=args.max_lessons,
         world_board_judge=bool(args.world_board_judge) or (mem_writer == "judge"),
+        world_board_turn_log=bool(getattr(args, "world_board_turn_log", 0)),
         memory_writer=mem_writer if args.world_brief else "judge",
         judge_write_share=1.0,
         write_weight=0.5 if (args.world_brief and mem_writer == "policy") else 0.0,
@@ -449,6 +450,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--on-death", choices=("end", "respawn"), default="end", help="end=single-life; respawn=continuous")
     p.add_argument("--world-brief", type=int, choices=(0, 1), default=1, help="1=WORLD MEMORY board, 0=notes only")
     p.add_argument("--world-board-judge", type=int, choices=(0, 1), default=0, help="0=code-only board, 1=LLM judge")
+    p.add_argument("--world-board-turn-log", type=int, choices=(0, 1), default=0, help="1=include compact segment turn log in policy board_write_request")
     p.add_argument("--memory-writer", choices=("policy", "judge"), default="policy", help="policy=4B writes board, judge=judge curates board (ADD/UPDATE/DROP)")
     p.add_argument("--max-landmarks", type=int, default=16)
     p.add_argument("--max-lessons", type=int, default=12)

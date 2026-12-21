@@ -915,3 +915,146 @@ def test_judge_curated_board_ops_guardrails_zero_leak_and_eval_linear(tmp_path, 
     assert len(lin_prompts) == 2
     assert rows[0]["board_landmarks"] == 1 and rows[1]["board_version"] >= 1
     assert any("coal vein" in s for s in lin_player.systems[1:])  # Attempt 2 read Attempt 1's judge-curated board!
+
+
+def test_board_opsd_branch_filtering_turn_log_and_end_to_end(tmp_path, monkeypatch):
+    names = glyph.achievement_names()
+    floor_entries = tuple(a for a in FLOOR_ENTRY if a)
+
+    # 1. board_write_request turn_log opt-in (default unchanged; turn_log adds compact log block)
+    req_plain = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon")
+    req_log = segments.board_write_request(
+        "", has_milestone=False, next_floor="enter_dungeon",
+        turn_log="t1 F0 (10,12) HP9 | MOVE_RIGHT: moved", events=["died at F0 (10,12)"],
+    )
+    assert "THE TURN LOG of this segment" not in req_plain
+    assert "THE TURN LOG of this segment" in req_log and "t1 F0 (10,12) HP9" in req_log and "died at F0 (10,12)" in req_log
+
+    # 2. Branch-filtered OPSD demo: Branch A saw F1 fountain & F1 combat; Branch B stayed on F0 (zero hallucination!)
+    summary = {
+        "milestone_text": "enter_gnomish_mines: kill 8 creatures on F1 and descend at F1 (20,22).",
+        "lm_texts": ["F1 (22,24): fountain for drinking"],
+        "ls_texts": [
+            "F1 orcs near (22,24) hit for 3 HP; heal above 6 HP before fighting.",
+            "Standing on water with stone bridges it into walkable path.",
+        ],
+    }
+    demo_a, meta_a = brief.build_branch_opsd_demo(
+        summary,
+        branch_seen_text="F1 (20,22), F1 (22,24)",
+        branch_floors={0, 1},
+        branch_reached={"enter_dungeon"},
+        floor_entries=floor_entries,
+        names=names,
+    )
+    assert meta_a == {"has_ms": True, "has_lm": True, "has_ls": True, "all_keep": False}
+    assert "F1 (22,24): fountain" in demo_a and "F1 orcs near (22,24)" in demo_a
+
+    demo_b, meta_b = brief.build_branch_opsd_demo(
+        summary,
+        branch_seen_text="F0 (10,12), F0 (11,12)",
+        branch_floors={0},
+        branch_reached=set(),
+        floor_entries=floor_entries,
+        names=names,
+    )
+    # Branch B never saw F1 or (22,24) -> gets keep/none for milestone & landmark, and ONLY the floorless general lesson!
+    assert meta_b == {"has_ms": False, "has_lm": False, "has_ls": True, "all_keep": False}
+    assert "MILESTONE: keep" in demo_b and "LANDMARK: none" in demo_b
+    assert "(22,24)" not in demo_b and "Standing on water" in demo_b
+
+    # Branch with no matching ops at all gets explicit keep/none/none abstinence demo
+    demo_empty, meta_empty = brief.build_branch_opsd_demo(
+        {"milestone_text": None, "lm_texts": ["F1 (22,24): fountain"], "ls_texts": ["F1 orcs near (22,24) hit hard."]},
+        branch_seen_text="F0 (10,12)",
+        branch_floors={0},
+        branch_reached=set(),
+        floor_entries=floor_entries,
+        names=names,
+    )
+    assert meta_empty == {"has_ms": False, "has_lm": False, "has_ls": False, "all_keep": True}
+    assert demo_empty == "<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>"
+
+    # 3. End-to-end `_grade_trajectory` with `world_board_opsd=True`:
+    #    1 curate_board call (NOT check_board), board updated, per-branch opsd_nodes + opsd_demo attached, no scalar write reward
+    curate_calls = 0
+
+    async def fake_traj(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        ans = {"verdicts": [
+            {"branch": "A", "worked_on": "found fountain on F1", "advance": 3, "choice": 3, "prospect": 3, "safety": 3, "waste": 3, "notes": 3},
+            {"branch": "B", "worked_on": "mined wood on F0", "advance": 1, "choice": 2, "prospect": 1, "safety": 3, "waste": 2, "notes": 2},
+        ]}
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    async def fake_curate(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        nonlocal curate_calls
+        curate_calls += 1
+        ans = {
+            "milestone": None,
+            "landmarks": [{"op": "add", "text": "F1 (22,24): fountain for drinking"}],
+            "lessons": [{"op": "add", "text": "F1 fights near (22,24) are deadly at low HP; heal first."}],
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxTrajectoryJudge, "complete", fake_traj)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_curate)
+
+    task, env = make(
+        tmp_path / "opsd_e2e",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=2,
+        trajectory_weight=1.0, trajectory_depth=True, trajectory_full=True,
+        trajectory_plan_choice=True, trajectory_notes_grade=True,
+        world_brief=True, world_brief_mode="board", memory_writer="policy",
+        world_board_opsd=True, world_board_turn_log=True, judge_write_share=1.0,
+        write_weight=0.0, plan_brief=True, plan_next=True,
+    )
+    seed = int(task.data.info["seed"])
+
+    class Trace:
+        def __init__(self, info):
+            self.info, self.rewards, self.weights, self.metrics, self.nodes = {"craftax": info}, {}, {}, {}, []
+        def record_reward(self, name, score, weight):
+            self.rewards[name], self.weights[name] = score, weight
+        def record_metrics(self, metrics):
+            self.metrics.update(metrics)
+
+    base_t = {
+        "plan": "1. explore", "survival": "none", "notes_state": True,
+        "places": "KNOWN PLACES: F0 (10,12)", "next_step": "enter_dungeon",
+        "seed": seed, "brief": {"text": "", "version": 0, "mode": "board"},
+    }
+    t_a = Trace({
+        "node_id": "op-a", "parent": "p0", "group_key": "p0", "depth": 1, "record_before": "start",
+        "turns": 2, "turns_lost_of": 2,
+        "trajectory": {
+            **base_t, "turn_log": "t0 F1 (22,24) HP9 | MOVE_RIGHT: saw fountain", "record_end": "F1 (22,24) HP9",
+            "board_meta": {"places": "KNOWN PLACES: fountain F1 (22,24)", "achievements": ["enter_dungeon"], "floor": 1, "max_floor": 1, "floors_visited": [0, 1]},
+        },
+        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {}, "nodes": [5]},
+    })
+    t_b = Trace({
+        "node_id": "op-b", "parent": "p0", "group_key": "p0", "depth": 1, "record_before": "start",
+        "turns": 2, "turns_lost_of": 2,
+        "trajectory": {
+            **base_t, "turn_log": "t0 F0 (10,12) HP9 | DO: collected wood", "record_end": "F0 (10,12) HP9",
+            "board_meta": {"places": "KNOWN PLACES: tree F0 (10,12)", "achievements": [], "floor": 0, "max_floor": 0, "floors_visited": [0]},
+        },
+        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {}, "nodes": [5]},
+    })
+
+    async def _run_group():
+        await asyncio.gather(env._grade_trajectory(t_a), env._grade_trajectory(t_b))
+
+    asyncio.run(_run_group())
+    assert curate_calls == 1
+    assert "write" not in t_a.rewards and "write" not in t_b.rewards
+    assert t_a.info["opsd_nodes"] == [5] and t_b.info["opsd_nodes"] == [5]
+    # Branch A gets the F1 fountain + F1 lesson; Branch B gets keep/none/none (zero hallucination!)
+    assert "F1 (22,24): fountain" in t_a.info["opsd_demo"]
+    assert t_b.info["opsd_demo"] == "<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>"
+    assert t_a.metrics["opsd_mem_active"] == 1.0 and t_a.metrics["opsd_demo_has_lm"] == 1.0 and t_a.metrics["opsd_demo_keep"] == 0.0
+    assert t_b.metrics["opsd_mem_active"] == 1.0 and t_b.metrics["opsd_demo_keep"] == 1.0
+    # Shared board received the curator's F1 fountain + lesson
+    b_after = brief.board_of(brief.open_briefs(env.config.state_dir, seed).read())
+    assert any("fountain" in x for x in b_after["landmarks"]) and any("low HP" in x for x in b_after["lessons"])

@@ -368,7 +368,7 @@ NOT crafting tables or furnaces you placed) — or "none". Only places you actua
 LESSON: at most ONE concise world/floor lesson learned from what actually happened in this segment (a hazard, \
 combat/survival lesson, blocked route, or what worked here), or "none". Do NOT repeat basic game rules already in \
 CONFIRMED RULES, general filler, or invented turn counts.
-
+{log_block}
 WORLD MEMORY now:
 {board}
 
@@ -390,6 +390,8 @@ def board_write_request(
     has_milestone: bool,
     next_floor: str | None = None,
     open_tools: list[str] | tuple[str, ...] | None = None,
+    turn_log: str = "",
+    events: list[str] | None = None,
 ) -> str:
     """The per-segment single-world memory update request (`world_brief_mode = "board"`)."""
     if open_tools is None:
@@ -398,10 +400,15 @@ def board_write_request(
         tools = f", or of a main tool it has NOT unlocked yet ({', '.join(open_tools[:4])})"
     else:
         tools = ""
+    log_block = ""
+    if turn_log and turn_log.strip():
+        ev_txt = ("\nOther events of this segment:\n" + "\n".join(events)) if events else ""
+        log_block = f"\nTHE TURN LOG of this segment (turn, place, health | actions and results):\n{turn_log.strip()}{ev_txt}\n"
     return BOARD_WRITE_PROMPT.format(
         milestone_ask=BOARD_MILESTONE_NEXT if has_milestone else BOARD_MILESTONE_FIRST,
         next=f" (here: {next_floor})" if next_floor else "",
         tools=tools,
+        log_block=log_block,
         board=board_text.strip() if board_text and board_text.strip() else "(none yet)",
         example=BOARD_EXAMPLE_F0 if next_floor == "enter_dungeon" else BOARD_EXAMPLE_BELOW,
     )

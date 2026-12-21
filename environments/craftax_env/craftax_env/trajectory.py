@@ -1470,13 +1470,15 @@ async def judge_trajectory_group(
             if scored is not None:
                 out = [{**verdict, "written": w} for verdict, w in zip(out, scored)]
         if out is not None and curate is not None:
-            # memory_writer = "judge", world_brief_mode = "board": one collaborative curator call for the whole group
+            # memory_writer = "judge" (jboard) or world_board_opsd (hybrid GRPO+OPSD): one collaborative curator call
             try:
                 curated = await curate(infos, verdicts=out, gate=gate, price=price, costs=costs)
             except Exception as exc:  # the grades are in: never lose them to curation
                 logger.warning("judge board curation failed (%s)", exc)
                 curated = {"error": str(exc)}
-            if curated is not None:
+            if isinstance(curated, list):
+                out = [{**verdict, "board_curate": c} for verdict, c in zip(out, curated)]
+            elif curated is not None:
                 out = [{**verdict, "board_curate": curated} for verdict in out]
         cost = {k: sum(c.get(k, 0.0) for c in costs) for k in costs[0]} if costs else None  # both calls
         return out, call_s, err, cost

@@ -1,21 +1,37 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import apply_node_bonuses, apply_node_penalties, assign_advantages, trainable_nodes
+from prime_rl.orchestrator.algo.routing import (
+    apply_node_bonuses,
+    apply_node_penalties,
+    assign_advantages,
+    assign_reference_logprobs,
+    trainable_nodes,
+)
+from prime_rl.orchestrator.trajectories import iter_trainable_branches
+from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
+    from renderers.base import Renderer
+
     from prime_rl.orchestrator.clients import InferenceClient
 
 
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
-    length-shaped); action tokens feed the ``rl`` loss."""
+    length-shaped); action tokens feed the ``rl`` loss.
+
+    When ``config.opsd_nodes_key`` is set, listed sampled nodes (e.g. Craftax
+    ``<memory>`` turns) are routed to node-scoped On-Policy Self-Distillation
+    (``ref_kl`` against the live policy conditioned on ``trace.info[opsd_demo_key]``)
+    while all other turns remain pure GRPO ``rl``."""
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
@@ -26,6 +42,32 @@ class GRPOAlgorithm(Algorithm):
         self.term_std_floor = dict(config.term_std_floor)
         self.default_term_std_floor = config.default_term_std_floor
         self.absolute_terms = set(config.absolute_terms)
+        self.opsd_nodes_key = config.opsd_nodes_key
+        self.opsd_demo_key = config.opsd_demo_key
+        self.opsd_weight = float(config.opsd_weight)
+        self.opsd_template = config.opsd_template
+        self.opsd_renderer_config = config.opsd_renderer
+        self.opsd_max_tokens = int(config.opsd_max_tokens)
+        self.opsd_renderer: Renderer | None = None
+
+    async def setup(self) -> None:
+        if self.opsd_nodes_key is not None:
+            from renderers.base import create_renderer, load_tokenizer
+
+            self.opsd_renderer = create_renderer(load_tokenizer(self.clients.model_name), self.opsd_renderer_config)
+
+    def _opsd_node_sets(self, traces: list[vf.Trace]) -> dict[int, set[int]]:
+        if self.opsd_nodes_key is None:
+            return {}
+        out: dict[int, set[int]] = {}
+        for trace in traces:
+            raw = (trace.info or {}).get(self.opsd_nodes_key) if isinstance(trace.info, dict) else None
+            if not raw:
+                continue
+            valid = {int(i) for i in raw if isinstance(i, int) and 0 <= int(i) < len(trace.nodes)}
+            if valid:
+                out[id(trace)] = valid
+        return out
 
     def per_term_contributions(self, traces: list[vf.Trace]) -> list[dict[str, float]]:
         """``advantage_mode = "per_term"``: per trace, each reward term's w_t (r_t - mean) / max(std, floor_t); a
@@ -78,12 +120,15 @@ class GRPOAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
+        opsd_sets = self._opsd_node_sets(traces)
         if self.advantage_mode == "per_term":
             for trace, contribution in zip(traces, self.per_term_contributions(traces), strict=True):
                 assign_advantages(trace, self.route_terms(trace, contribution))
                 apply_node_bonuses(trace)
                 apply_node_penalties(trace)
-            self._apply_loss_aggregation(traces)
+            self._apply_loss_aggregation(traces, opsd_sets)
+            if opsd_sets:
+                await self._score_opsd_nodes(traces, opsd_sets)
             return
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
@@ -112,13 +157,104 @@ class GRPOAlgorithm(Algorithm):
             assign_advantages(trace, advantage)
             apply_node_bonuses(trace)
             apply_node_penalties(trace)
-        self._apply_loss_aggregation(traces)
+        self._apply_loss_aggregation(traces, opsd_sets)
+        if opsd_sets:
+            await self._score_opsd_nodes(traces, opsd_sets)
 
-    def _apply_loss_aggregation(self, traces: list[vf.Trace]) -> None:
-        nodes = [node for trace in traces for node in trainable_nodes(trace)]
-        if self.loss_aggregation == "prompt" and nodes:
-            # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
-            # rl loss by the sum of rl weights, i.e. the number of groups.
-            weight = 1.0 / sum(sum(node.mask) for node in nodes)
-            for node in nodes:
-                node.loss_weights = {**(node.loss_weights or {}), "rl": [weight if m else 0.0 for m in node.mask]}
+    def _apply_loss_aggregation(
+        self, traces: list[vf.Trace], opsd_sets: dict[int, set[int]] | None = None
+    ) -> None:
+        opsd_sets = opsd_sets or {}
+        if self.loss_aggregation == "prompt":
+            rl_nodes: list[vf.MessageNode] = []
+            opsd_nodes_all: list[vf.MessageNode] = []
+            for trace in traces:
+                opsd_set = opsd_sets.get(id(trace), set())
+                node_idx = {id(n): i for i, n in enumerate(trace.nodes)}
+                for node in trainable_nodes(trace):
+                    if node_idx[id(node)] in opsd_set:
+                        opsd_nodes_all.append(node)
+                    else:
+                        rl_nodes.append(node)
+            total_rl = sum(sum(node.mask) for node in rl_nodes)
+            if total_rl > 0:
+                weight = 1.0 / total_rl
+                for node in rl_nodes:
+                    node.loss_weights = {**(node.loss_weights or {}), "rl": [weight if m else 0.0 for m in node.mask]}
+            for node in opsd_nodes_all:
+                node.loss_weights = {**(node.loss_weights or {}), "rl": [0.0] * len(node.token_ids)}
+            return
+
+        # loss_aggregation == "token": only stamp explicit rl weights on traces that have OPSD nodes,
+        # keeping non-OPSD traces completely untouched (`rl_weights = None` fast path).
+        for trace in traces:
+            opsd_set = opsd_sets.get(id(trace))
+            if not opsd_set:
+                continue
+            node_idx = {id(n): i for i, n in enumerate(trace.nodes)}
+            for node in trainable_nodes(trace):
+                if node_idx[id(node)] in opsd_set:
+                    node.loss_weights = {**(node.loss_weights or {}), "rl": [0.0] * len(node.token_ids)}
+                else:
+                    node.loss_weights = {**(node.loss_weights or {}), "rl": [1.0 if m else 0.0 for m in node.mask]}
+
+    async def _score_opsd_nodes(self, traces: list[vf.Trace], opsd_sets: dict[int, set[int]]) -> None:
+        """Prefill-score OPSD-routed nodes under the live policy conditioned on `trace.info[opsd_demo_key]`
+        and attach per-token `ref_logprobs` + `ref_kl` loss weights strictly on those nodes."""
+        if self.opsd_renderer is None:
+            raise RuntimeError("GRPOAlgorithm with opsd_nodes_key requires setup() before score_group()")
+        logger = get_logger()
+        jobs: list[tuple[vf.Trace, vf.Branch, set[int], list[int], int]] = []
+        for trace in traces:
+            opsd_set = opsd_sets.get(id(trace))
+            if not opsd_set:
+                continue
+            demo = (trace.info or {}).get(self.opsd_demo_key) if isinstance(trace.info, dict) else None
+            if not isinstance(demo, str) or not demo.strip():
+                continue
+            hint = self.opsd_template.format(demonstration=demo)
+            hint_block = self.opsd_renderer.render_ids(
+                [{"role": "system", "content": hint}], add_generation_prompt=False
+            )
+            node_idx = {id(n): i for i, n in enumerate(trace.nodes)}
+            for branch, _ in iter_trainable_branches(trace):
+                opsd_start: int | None = None
+                offset = 0
+                for n in branch.nodes:
+                    if opsd_start is None and node_idx.get(id(n)) in opsd_set and any(n.mask):
+                        opsd_start = offset
+                    offset += len(n.token_ids)
+                if opsd_start is None:
+                    continue
+                if len(hint_block) + len(branch.token_ids) > self.opsd_max_tokens:
+                    logger.warning(
+                        f"Skipping OPSD on trace {trace.id}: hint+branch tokens "
+                        f"({len(hint_block) + len(branch.token_ids)}) exceed opsd_max_tokens={self.opsd_max_tokens}"
+                    )
+                    continue
+                # Logit at position i-1 predicts token i, so start one token before the first OPSD token.
+                start_len = max(0, len(hint_block) + opsd_start - 1)
+                jobs.append((trace, branch, opsd_set, hint_block, start_len))
+        if not jobs:
+            return
+
+        async def _score_one(hint_block: list[int], token_ids: list[int], start_len: int) -> list[float] | None:
+            try:
+                return await self.clients.score(hint_block + token_ids, prompt_logprob_start=start_len)
+            except Exception as exc:
+                logger.warning(f"OPSD teacher prefill scoring failed ({exc}); skipping OPSD for this branch")
+                return None
+
+        results = await asyncio.gather(*(_score_one(hb, br.token_ids, sl) for _, br, _, hb, sl in jobs))
+        for (trace, branch, opsd_set, hint_block, _), full_logprobs in zip(jobs, results, strict=True):
+            if full_logprobs is None or len(full_logprobs) != len(hint_block) + len(branch.token_ids):
+                continue
+            assign_reference_logprobs(branch, full_logprobs[len(hint_block) :])
+            node_idx = {id(n): i for i, n in enumerate(trace.nodes)}
+            for node in branch.nodes:
+                if node_idx.get(id(node)) in opsd_set and any(node.mask):
+                    node.loss_weights = {
+                        **(node.loss_weights or {}),
+                        "rl": [0.0] * len(node.token_ids),
+                        "ref_kl": [self.opsd_weight if m else 0.0 for m in node.mask],
+                    }

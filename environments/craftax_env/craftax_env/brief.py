@@ -1036,6 +1036,9 @@ def apply_board_ops(
             "changed": bool(changed),
             "version": int(doc.get("version", 0)) + (1 if changed else 0),
             "milestone": added_ms,
+            "milestone_text": new_ms,
+            "lm_texts": [x["text"] for x in applied["lm_add"] + applied["lm_update"]],
+            "ls_texts": [x["text"] for x in applied["ls_add"] + applied["ls_update"]],
             **{k: len(v) for k, v in applied.items()},
             "refused": len(refused),
             **({"refused_items": refused} if refused else {}),
@@ -1057,3 +1060,57 @@ def apply_board_ops(
         return summary, [row]
 
     return briefs.update(change)
+
+
+def build_branch_opsd_demo(
+    curate_summary: dict[str, Any],
+    *,
+    branch_seen_text: str,
+    branch_floors: set[int],
+    branch_reached: set[str],
+    floor_entries: tuple[str, ...],
+    names: list[str],
+) -> tuple[str, dict[str, bool]]:
+    """Build a strictly branch-grounded 3-slot `<memory>` reference for OPSD from the group curator's accepted ops.
+
+    Guarantees zero hallucination pressure: a landmark, milestone, or lesson is included for this branch ONLY if
+    every coordinate it cites was seen within `VIEW_REACH` by THIS branch and any `F<n>` floor tags it cites were
+    actually visited by THIS branch (floorless general lessons match any branch). Slots with no branch-grounded
+    accepted update default to `keep` / `none`, explicitly teaching accurate abstinence."""
+    ms = "keep"
+    raw_ms = curate_summary.get("milestone_text")
+    if isinstance(raw_ms, str) and raw_ms.strip():
+        ms_floors = {int(f) for f in _FLOOR_TAG.findall(raw_ms)}
+        if (
+            not _unseen_coords(raw_ms, branch_seen_text, reach=VIEW_REACH)
+            and (not ms_floors or ms_floors <= branch_floors)
+            and milestone_open(goal_of(f"MILESTONE: {raw_ms}", names), branch_reached, floor_entries)[0]
+        ):
+            ms = raw_ms.strip()
+
+    lm = "none"
+    for cand in curate_summary.get("lm_texts") or []:
+        if not isinstance(cand, str) or not cand.strip():
+            continue
+        lm_floors = {int(f) for f in _FLOOR_TAG.findall(cand)}
+        if (not lm_floors or lm_floors <= branch_floors) and not _unseen_coords(cand, branch_seen_text, reach=VIEW_REACH):
+            lm = cand.strip()
+            break
+
+    ls = "none"
+    for cand in curate_summary.get("ls_texts") or []:
+        if not isinstance(cand, str) or not cand.strip():
+            continue
+        ls_floors = {int(f) for f in _FLOOR_TAG.findall(cand)}
+        if (not ls_floors or ls_floors <= branch_floors) and not _unseen_coords(cand, branch_seen_text, reach=VIEW_REACH):
+            ls = cand.strip()
+            break
+
+    demo = f"<memory>\nMILESTONE: {ms}\nLANDMARK: {lm}\nLESSON: {ls}\n</memory>"
+    meta = {
+        "has_ms": ms != "keep",
+        "has_lm": lm != "none",
+        "has_ls": ls != "none",
+        "all_keep": (ms == "keep" and lm == "none" and ls == "none"),
+    }
+    return demo, meta

@@ -226,6 +226,30 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     whatever the siblings scored (craftax ``write``: a rule or brief the policy wrote, +1 / 0 / -1; a repeat
     that scores 0 must not sit above a group mean pulled down by the siblings' false lines)."""
 
+    opsd_nodes_key: str | None = None
+    """Optional node-scoped On-Policy Self-Distillation (OPSD / SDFT) on selected sampled turns inside a GRPO
+    trace (e.g. ``"opsd_nodes"`` for Craftax ``<memory>`` turns). Listed node indices train via ``ref_kl``
+    against the live policy conditioned on ``trace.info[opsd_demo_key]`` (zero teacher logprobs required)
+    while all other turns (actions, notes/plan) keep pure GRPO ``rl`` loss untouched."""
+
+    opsd_demo_key: str = "opsd_demo"
+    """Key on ``trace.info`` carrying the text-only reference demonstration for node-scoped OPSD."""
+
+    opsd_weight: float = Field(0.25, gt=0.0)
+    """Per-token ``ref_kl_weights`` scale applied to OPSD-routed nodes (normalized independently of ``rl_scale``)."""
+
+    opsd_template: str = (
+        "Expert reference for the final <memory> update of this segment. Match its factual grounding, "
+        "conciseness, and which slots are updated vs. left keep/none; exact wording may vary:\n\n{demonstration}"
+    )
+    """System-message template prepended when prefill-scoring the live policy as the OPSD teacher."""
+
+    opsd_renderer: RendererConfig = Field(default_factory=AutoRendererConfig)
+    """Chat-template renderer used to render the prepended OPSD reference system block."""
+
+    opsd_max_tokens: int = Field(65536, ge=1024)
+    """Skip OPSD prefill scoring on any branch whose ``len(hint_block) + len(branch.token_ids)`` exceeds this cap."""
+
     @model_validator(mode="after")
     def validate_advantage_mode(self):
         if self.advantage_mode == "per_term" and (self.length_penalty is not None or self.length_weighted_baseline):

@@ -24,6 +24,7 @@ import gc
 import itertools
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -139,7 +140,11 @@ def pack_logprobs(output_token_logprobs: list) -> np.ndarray:
 
 
 def build_generate_response(
-    ret: dict[str, Any], prompt_token_ids: list[int] | None, prompt_len: int | None = None
+    ret: dict[str, Any],
+    prompt_token_ids: list[int] | None,
+    prompt_len: int | None = None,
+    *,
+    prompt_logprob_start: int | None = None,
 ) -> dict[str, Any]:
     """An SGLang ``/generate`` result -> prime-rl's ``/inference/v1/generate`` response.
 
@@ -157,7 +162,7 @@ def build_generate_response(
         prompt_len = len(prompt_token_ids or ())
     prompt_tokens = int(meta.get("prompt_tokens", prompt_len))
     completion_tokens = int(meta.get("completion_tokens", len(completion_ids)))
-    return {
+    response: dict[str, Any] = {
         "request_id": meta.get("id", ""),
         **({"prompt_token_ids": list(prompt_token_ids)} if prompt_token_ids is not None else {}),
         "choices": [
@@ -176,6 +181,24 @@ def build_generate_response(
             "prompt_tokens_details": {"cached_tokens": int(meta.get("cached_tokens", 0))},
         },
     }
+    if prompt_logprob_start is not None:
+        input_lps = meta.get("input_token_logprobs") or []
+        expected = prompt_len - prompt_logprob_start
+        if len(input_lps) != expected:
+            raise RuntimeError(
+                f"SGLang returned {len(input_lps)} input logprobs for {expected} prompt tokens "
+                f"(prompt_len={prompt_len}, logprob_start_len={prompt_logprob_start})"
+            )
+        prompt_logprobs: list[dict[int, dict[str, float]] | None] = [None] * prompt_logprob_start
+        for entry in input_lps:
+            lp, tok_id = entry[0], entry[1]
+            if lp is None:
+                prompt_logprobs.append(None)
+            else:
+                val = LOGPROB_SENTINEL if not math.isfinite(lp) else max(float(lp), LOGPROB_SENTINEL)
+                prompt_logprobs.append({int(tok_id): {"logprob": val}})
+        response["prompt_logprobs"] = prompt_logprobs
+    return response
 
 
 class SglangEngine:
@@ -199,6 +222,7 @@ class SglangEngine:
         routed_dp_rank: int | None = None,
         kv_eviction: dict[str, Any] | None = None,
         rid: str | None = None,
+        logprob_start_len: int = -1,
     ) -> dict[str, Any]:
         from sglang.srt.managers.io_struct import GenerateReqInput
 
@@ -207,7 +231,7 @@ class SglangEngine:
             input_ids=list(input_ids),
             sampling_params=sampling_params,
             return_logprob=True,
-            logprob_start_len=-1,
+            logprob_start_len=logprob_start_len,
             top_logprobs_num=0,
             stream=False,
             cache_salt=cache_salt,
@@ -606,6 +630,7 @@ async def generate_sglang(
     cache_salt: str | None = None,
     priority: int | None = None,
     prefix_len: int = 0,
+    logprob_start_len: int | None = None,
 ) -> dict[str, Any]:
     """Token-in / token-out generation on SGLang; the single SGLang call site.
 
@@ -615,8 +640,17 @@ async def generate_sglang(
     is only what follows the session's resident tokens) gets no prompt token ids
     back; its client already holds them.
     """
+    prompt_logprobs = sampling_params.get("prompt_logprobs")
+    prompt_logprob_start: int | None = None
+    if prompt_logprobs is not None:
+        if prompt_logprobs != 1:
+            raise GenerateRequestError("SGLang backend only supports prompt_logprobs=1")
+        if sessions is not None and trace_id is not None:
+            raise GenerateRequestError("prompt_logprobs is not supported on streaming sessions")
+        sampling_params = {k: v for k, v in sampling_params.items() if k != "prompt_logprobs"}
+        prompt_logprob_start = max(0, min(int(logprob_start_len or 0), max(0, len(token_ids) - 1)))
     params = translate_sampling_params(sampling_params)
-    kwargs = {"cache_salt": cache_salt, "priority": priority, "request": request}
+    kwargs: dict[str, Any] = {"cache_salt": cache_salt, "priority": priority, "request": request}
     if affinity is not None:
         kwargs["routed_dp_rank"] = affinity.rank(trace_id)
     if prefix_len and (sessions is None or trace_id is None):
@@ -624,6 +658,8 @@ async def generate_sglang(
     if sessions is not None and trace_id is not None:
         ret = await sessions.generate(trace_id, list(token_ids), params, prefix_len=prefix_len, **kwargs)
     else:
+        if prompt_logprob_start is not None:
+            kwargs["logprob_start_len"] = prompt_logprob_start
         ret = await engine.generate(token_ids, params, **kwargs)
     if _aborted(ret):
         finish = ret["meta_info"].get("finish_reason") or {}
@@ -631,7 +667,7 @@ async def generate_sglang(
     if prefix_len:
         response = build_generate_response(ret, None, prompt_len=ret.get("prompt_len"))
     else:
-        response = build_generate_response(ret, token_ids)
+        response = build_generate_response(ret, token_ids, prompt_logprob_start=prompt_logprob_start)
     if "prompt_len" in ret:
         # Ran on the trace's session: the client may send the next turn as a delta.
         response["session"] = True
@@ -702,6 +738,7 @@ async def inference_generate(request: Request):
             cache_salt=body.get("cache_salt"),
             priority=body.get("priority"),
             prefix_len=int(body.get("prefix_len") or 0),
+            logprob_start_len=body.get("logprob_start_len"),
             request=request,
         )
     except SessionDesyncError as e:

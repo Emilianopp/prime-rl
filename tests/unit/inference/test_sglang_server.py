@@ -112,3 +112,66 @@ def test_load_metrics_parse_as_the_controller_reads_them():
     assert snapshot.gauges["num_requests_running"] == 7
     assert snapshot.gauges["num_requests_waiting"] == 2
     assert snapshot.cache_config["kv_cache_size_tokens"] == "652322"
+
+
+def test_prompt_logprobs_sglang_full_and_tail_start():
+    import asyncio
+    import json
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateResponse
+    from prime_rl.inference.sglang.server import generate_sglang
+
+    seen_calls: list[dict] = []
+
+    class FakeEngine:
+        async def generate(self, input_ids, sampling_params, **kwargs):
+            seen_calls.append({"input_ids": list(input_ids), "sampling_params": dict(sampling_params), **kwargs})
+            start = kwargs.get("logprob_start_len", -1)
+            in_lps = [(None, input_ids[start], None)] + [
+                (-0.25 * i, tok, None) for i, tok in enumerate(input_ids[start + 1 :], start=start + 1)
+            ]
+            return {
+                "output_ids": [99],
+                "meta_info": {
+                    "id": "rid-plp",
+                    "finish_reason": {"type": "length"},
+                    "prompt_tokens": len(input_ids),
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "output_token_logprobs": [(-0.1, 99, None)],
+                    "input_token_logprobs": in_lps if start >= 0 else [],
+                },
+            }
+
+    async def _run():
+        # Full prompt logprobs (logprob_start_len defaults to 0)
+        resp_full = await generate_sglang(
+            FakeEngine(), [10, 20, 30, 40, 50], {"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 1}
+        )
+        # Tail prompt logprobs starting at index 2 (predicting tokens 3 and 4)
+        resp_tail = await generate_sglang(
+            FakeEngine(),
+            [10, 20, 30, 40, 50],
+            {"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 1},
+            logprob_start_len=2,
+        )
+        return resp_full, resp_tail
+
+    resp_full, resp_tail = asyncio.run(_run())
+    assert seen_calls[0]["logprob_start_len"] == 0
+    assert seen_calls[1]["logprob_start_len"] == 2
+    assert "prompt_logprobs" not in seen_calls[0]["sampling_params"]
+
+    parsed_full = GenerateResponse.model_validate_json(json.dumps(resp_full))
+    assert parsed_full.prompt_logprobs is not None and len(parsed_full.prompt_logprobs) == 5
+    assert parsed_full.prompt_logprobs[0] is None
+    assert parsed_full.prompt_logprobs[4][50].logprob == pytest.approx(-1.0)
+
+    parsed_tail = GenerateResponse.model_validate_json(json.dumps(resp_tail))
+    assert parsed_tail.prompt_logprobs is not None and len(parsed_tail.prompt_logprobs) == 5
+    assert parsed_tail.prompt_logprobs[:3] == [None, None, None]
+    assert parsed_tail.prompt_logprobs[3][40].logprob == pytest.approx(-0.75)
+    assert parsed_tail.prompt_logprobs[4][50].logprob == pytest.approx(-1.0)
+
+    # Unsupported prompt_logprobs > 1 rejected cleanly
+    with pytest.raises(GenerateRequestError):
+        asyncio.run(generate_sglang(FakeEngine(), [10, 20], {"max_tokens": 1, "prompt_logprobs": 5}))
