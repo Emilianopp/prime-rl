@@ -921,7 +921,25 @@ def test_board_opsd_branch_filtering_turn_log_and_end_to_end(tmp_path, monkeypat
     names = glyph.achievement_names()
     floor_entries = tuple(a for a in FLOOR_ENTRY if a)
 
-    # 1. board_write_request turn_log opt-in (default unchanged; turn_log adds compact log block)
+    # 1. play_segment with world_board_opsd=True + world_board_turn_log=True: verifies turn_log + timeline.lines()
+    #    are wired cleanly into board_write_request without UnboundLocalError and records board_meta.floors_visited
+    ps_task, ps_env = make(
+        tmp_path / "opsd_play",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=2,
+        trajectory_weight=1.0, trajectory_depth=True, trajectory_full=True,
+        world_brief=True, world_brief_mode="board", memory_writer="policy",
+        world_board_opsd=True, world_board_turn_log=True, judge_write_share=1.0,
+        write_weight=0.0, plan_brief=True, plan_next=True,
+    )
+    ps_agent = BoardWritingPlayer("<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>")
+    ps_out = asyncio.run(ps_env.play_segment(ps_task, ps_agent))
+    assert ps_out["write"]["mode"] == "board"
+    assert ps_out["write"]["board"]["state"] == "ok"
+    assert ps_out["trajectory"]["board_meta"]["floors_visited"] == [0]
+    assert any("THE TURN LOG of this segment" in p for p in ps_agent.received), "board_write_request must include turn log"
+
+    # 1b. board_write_request turn_log opt-in (default unchanged; turn_log adds compact log block)
     req_plain = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon")
     req_log = segments.board_write_request(
         "", has_milestone=False, next_floor="enter_dungeon",

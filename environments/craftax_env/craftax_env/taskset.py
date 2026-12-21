@@ -2284,7 +2284,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         traj_rows: list[tuple[int, str, int, str]] | None = None
         guide_track: dict[str, Any] | None = None  # trajectory_guide: the floor guide check's start, descents, sleeps
         traj_start: dict[str, str] = {}
-        if segmented and (self.trajectory_on() or cfg.trajectory_keep or self.board_writes_on() or self.board_judge_curate_on()):
+        if segmented and (
+            self.trajectory_on() or cfg.trajectory_keep or self.board_writes_on()
+            or self.board_judge_curate_on() or self.board_opsd_on() or cfg.world_board_turn_log
+        ):
             traj_rows = []
             parent_notes = parse_notes(notes_of_summary(node.get("summary")))
             traj_start = {"plan": "\n".join(parent_notes["PLAN"]) or "(none)",
@@ -2695,9 +2698,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     # additive single-world collaborative board: asked at EVERY segment end
                     cur_board = brief.board_of(brief_start)
                     req_log = turn_log_text(traj_rows) if (cfg.world_board_turn_log and traj_rows is not None) else ""
+                    tl_events = timeline.lines() if cfg.world_board_turn_log else []
                     req_events = (
-                        [e for e in events if any(w in e for w in ("died", "respawned", "floor", "descended", "ascended", "destroyed", "slept"))]
-                        if (cfg.world_board_turn_log and events) else None
+                        [e for e in tl_events if any(w in e for w in ("died", "respawned", "floor", "descended", "ascended", "destroyed", "slept"))]
+                        if tl_events else None
                     )
                     request = board_write_request(
                         brief_start["text"],
