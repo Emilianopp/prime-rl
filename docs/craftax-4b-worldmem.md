@@ -96,3 +96,24 @@ Tests: `environments/craftax_env/tests/test_world_board.py`, `tests/unit/orchest
 - **`env.world_board_judge_skip`** (knob `WORLD_BOARD_JUDGE_SKIP`, e.g. `openai`): judge backends the board check never
   uses. The write term is absolute, so its level follows the judge that answers: the Gemini fallback passed 28% of
   lessons, Haiku 9%, Codex 6%. With no judge left the proposals are "unjudged": score 0, nothing stored.
+
+
+## 2026-12-20: 2×2 Matrix Run Map & `v3kl` Continuation (`4b9177f75`)
+
+All 2×2 cells and the `v3kl` continuation live on this same branch (`craftax-4b-worldmem`), isolated on clusters by commit-stamped worktree copies (`wt-roots-<sha>`) and separate `CKPT_DIR`s (full job log in `jobs/worldmem-1217/race-2x2.txt`):
+
+| Cell | Cluster (Account) | Job IDs | Commits | Notes |
+|---|---|---|---|---|
+| `tr-mem40-v2` (train + mem) | `fir-emi` → `rorqual` (`yuns`) | `11538571` → `29803162` | `7c81a2ffc` → `4b44e6145` | Stopped & preserved read-only at `step_525` (`rorqual:/scratch/yuns/factory/craftax-ckpt/wm2x2-tr-mem40-v2-r1219` + `runs/craftax-kve-summary/29803162`); linear eval @200 ranked #1 (`12.66` mean / `16.38` best-4 / `53.1%` F1) |
+| `tr-nomem40` (train + no mem) | `fir-emi` (`emiliano`) | `11398968` → `11526343` → `11526344` | `9dfb8e169` → `7c81a2ffc` | Linear eval @200 `11.98` (`28.1%` F1); collapsed by @400 (`1.54` ach, `DO = 0%`) |
+| `fz-mem40` (frozen + mem) | `rorqual-emi` (`emiliano`) | `29641954` → `29641955` → `29659071` (slot `a`) | `9dfb8e169` | Packed pair on 1 node with `fz-nomem40` |
+| `fz-nomem40` (frozen + no mem) | `rorqual-emi` (`emiliano`) | `29641954` → `29641955` → `29659071` (slot `b`) | `9dfb8e169` | Packed pair on 1 node with `fz-mem40` |
+
+### `wm-trm-v3kl` (steps `525 → 1000`, commit `4b9177f75`)
+- **Diagnosis of `tr-mem40-v2` Block-2 plateau (`29803162`, steps 350–525):** Judge accurately ranked `new_ach` (`98.7%`) and F1 `dkills` (`97.0%`), but `prospect` (`w=1.0`) was anti-correlated with `new_ach`/`floor`/`exp`/`lit`, `state_value` (`w=1.0`, zeroed on death) inverted exploration/lighting in quiet F1 groups, and `FULL_RULES` gave free `advance` for passive walking toward closed (`< 8/8`) ladders.
+- **Code & knob fixes (`4b9177f75`, `knobs-v3kl-*.txt`):**
+  - Tightened `FULL_RULES` in `craftax_env/trajectory.py` (no free `advance` for walking toward closed `< 8/8` ladders, anti-passivity cap `advance <= 1` / `choice <= 1` without productive interaction, keep `advance` credit for productive combat/kills/lighting before death).
+  - Rebalanced weights: `TRAJECTORY_GRADE_WEIGHTS={advance=2.0,choice=1.5,prospect=0.0,safety=0.25,waste=0.25}`, `STATE_WEIGHT=0.25`, `LIGHT_WEIGHT=0.25`.
+  - Added CPU-offloaded base-model KL (`trainer.loss.kl_coef`, `KL_COEF=0.01`): `ref_model` is always loaded from frozen base `Qwen/Qwen3.5-4B` (`loading_from_checkpoint_later=False`, FSDP2 `CPUOffloadPolicy(pin_memory=True)`) — never the resumed checkpoint — adding Schulman `k3` KL on `loss_mask` and logging `base_kl/mean`.
+- **Execution:** Resumes from preserved `29803162@step_525` into a brand-new `CKPT_DIR` (`wm2x2-tr-mem40-v3kl`), racing across `rorqual-emi` (`29905113→14`), `trillium` (`1605802→03`), `rorqual` (`29888788→89`), `fir` (`12154624→25`), and `fir-emi` (`12154637→38`).
+
