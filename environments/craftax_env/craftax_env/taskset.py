@@ -1340,16 +1340,31 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         price: Any,
         costs: list | None,
     ) -> list[dict[str, Any]]:
-        """Run one `curate_board` + `apply_board_ops` call for the sibling group and derive a strictly
-        branch-grounded 3-slot `<memory>` OPSD reference for each branch in `infos`."""
+        """Run one `curate_board` + `apply_board_ops` call for the sibling group, derive a strictly
+        branch-grounded 3-slot `<memory>` reference for each branch, and run deterministic code checks
+        on each branch's generated 4B `<memory>` reply for telemetry and DAgger failure-gating."""
         from craftax_env.adherence import FLOOR_ENTRY
 
+        cfg = self.config
+        shared = infos[0]["trajectory"]
+        limits = brief.BoardLimits(max_landmarks=cfg.world_board_max_landmarks, max_lessons=cfg.world_board_max_lessons)
+        board_before = brief.board_of(
+            await asyncio.to_thread(brief.open_briefs(cfg.state_dir, int(shared["seed"])).read)
+        )
         summary = await self._curate_board(infos, verdicts=verdicts, gate=gate, price=price, costs=costs)
         if summary.get("error") or summary.get("skipped"):
             return [dict(summary) for _ in infos]
         names = glyph.achievement_names()
         floor_entries = tuple(a for a in FLOOR_ENTRY if a)
-        shared = infos[0]["trajectory"]
+        sample_places = set(brief._PLACE.findall(BOARD_EXAMPLE_F0)) | set(brief._PLACE.findall(BOARD_EXAMPLE_BELOW))
+        sample_ms = tuple(
+            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            if (v := brief._line(ex, "MILESTONE").strip()) and v.lower() not in ("keep", "none")
+        )
+        sample_ls = tuple(
+            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            if (v := brief._line(ex, "LESSON").strip()) and v.lower() not in ("keep", "none")
+        )
         per_branch: list[dict[str, Any]] = []
         for info in infos:
             t = info["trajectory"]
@@ -1370,6 +1385,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 fl_end = int(meta.get("floor") if "floor" in meta else (w.get("floor") or 0))
                 fl_max = int(meta.get("max_floor") if "max_floor" in meta else fl_end)
                 branch_floors = set(range(0, fl_max + 1)) | {fl_end}
+            branch_floor = int(meta.get("floor") if "floor" in meta else (w.get("floor") or 0))
             branch_reached = set(meta.get("achievements") or w.get("achievements") or [])
             demo, demo_meta = brief.build_branch_opsd_demo(
                 summary,
@@ -1379,12 +1395,55 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 floor_entries=floor_entries,
                 names=names,
             )
-            per_branch.append({**summary, "opsd_demo": demo, "opsd_meta": demo_meta})
+            # Deterministic code check on the 4B's generated <memory> reply (0 extra LLM calls):
+            # powers live 4B-writer telemetry and DAgger failure-gated SFT/OPSD routing.
+            unreadable = (w.get("board") or {}).get("state") == "unreadable"
+            slots_in = w.get("slots") or {}
+            refused_slots: list[str] = []
+            proposed_slots = 0
+            if not unreadable and w.get("mode") == "board":
+                branch_seen_places = set(brief._PLACE.findall(branch_seen))
+                game_text_b = "\n".join([
+                    str(shared.get("places") or ""),
+                    *(str(t.get(k) or "") for k in ("depth", "depth_end", "table", "around_end", "way_down")),
+                ])
+                played_b = int(info.get("turns_lost_of") or 0) or 10 ** 6
+                for kind in ("milestone", "landmark", "lesson"):
+                    slot = slots_in.get(kind) or {}
+                    if slot.get("state") != "candidate":
+                        continue
+                    proposed_slots += 1
+                    txt = str(slot.get("text") or "")
+                    if kind == "milestone":
+                        clean, _, _ = brief.check_board_milestone(
+                            txt, board_before["milestone"], branch_seen, branch_reached, floor_entries,
+                            game_text_b, names, sample_places, branch_seen_places, limits, sample_ms,
+                        )
+                    elif kind == "landmark":
+                        clean, _, _ = brief.check_board_landmark(
+                            txt, board_before["landmarks"], branch_seen, game_text_b, branch_floor,
+                            sample_places, branch_seen_places, limits,
+                        )
+                    else:
+                        clean, _, _ = brief.check_board_lesson(
+                            txt, board_before["lessons"], branch_seen, game_text_b, played_b,
+                            sample_places, branch_seen_places, limits, sample_ls,
+                        )
+                    if clean is None:
+                        refused_slots.append(kind)
+            check_meta = {
+                "unreadable": bool(unreadable),
+                "code_refused": bool(refused_slots),
+                "refused_slots": refused_slots,
+                "all_keep": (not unreadable and proposed_slots == 0),
+                "failed": bool(unreadable or refused_slots),
+            }
+            per_branch.append({**summary, "opsd_demo": demo, "opsd_meta": demo_meta, "opsd_check": check_meta})
         return per_branch
 
     def _attach_opsd(self, trace: Any) -> None:
-        """world_board_opsd: route the 4B `<memory>` reply nodes to node-scoped OPSD (`opsd_nodes` + `opsd_demo`)
-        on `trace.info` instead of scalar `write` RL reward."""
+        """world_board_opsd: route the 4B `<memory>` reply nodes to node-scoped OPSD / online SFT / DAgger
+        (`opsd_nodes` + `opsd_demo` + `opsd_mem_failed`) on `trace.info` instead of scalar `write` RL reward."""
         info = trace.info.get("craftax") or {}
         wrote = info.get("write")
         if not wrote or wrote.get("mode") != "board":
@@ -1395,16 +1454,24 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         bc = (info.get("trajectory_judge") or {}).get("board_curate") or {}
         demo = bc.get("opsd_demo")
         demo_meta = bc.get("opsd_meta") or {}
+        check_meta = bc.get("opsd_check") or {}
         active = bool(nodes and isinstance(demo, str) and demo.strip())
         if active:
             trace.info["opsd_demo"] = demo
         unreadable = (wrote.get("board") or {}).get("state") == "unreadable"
+        code_refused = bool(check_meta.get("code_refused"))
+        mem_failed = bool(unreadable or code_refused)
+        trace.info["opsd_mem_failed"] = mem_failed
         trace.record_metrics({
             "opsd_mem_active": float(active),
             "opsd_demo_keep": float(bool(demo_meta.get("all_keep"))) if active else 0.0,
             "opsd_demo_has_ms": float(bool(demo_meta.get("has_ms"))) if active else 0.0,
             "opsd_demo_has_lm": float(bool(demo_meta.get("has_lm"))) if active else 0.0,
             "opsd_demo_has_ls": float(bool(demo_meta.get("has_ls"))) if active else 0.0,
+            "opsd_4b_valid": float(not mem_failed) if active else 0.0,
+            "opsd_4b_code_refused": float(code_refused) if active else 0.0,
+            "opsd_4b_keep": float(bool(check_meta.get("all_keep"))) if active else 0.0,
+            "opsd_mem_failed": float(mem_failed) if active else 0.0,
             "write_board_unreadable": float(unreadable),
         })
 

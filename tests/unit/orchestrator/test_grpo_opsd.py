@@ -21,7 +21,14 @@ from prime_rl.trainer.rl.loss import compute_loss, setup_rl_loss_fn
 
 class _StubRenderer:
     def render_ids(self, messages, *, add_generation_prompt: bool = False) -> list[int]:
-        # Fixed 3-token hint block for deterministic alignment checks
+        if len(messages) == 1 and messages[0]["role"] == "system":
+            # Fixed 3-token hint block for deterministic OPSD alignment checks
+            return [901, 902, 903]
+        if len(messages) == 1 and add_generation_prompt:
+            return [701, 702]
+        if len(messages) == 2 and messages[1]["role"] == "assistant":
+            # 4-token target completion (different length than the 3-token sampled reply to test swap resizing)
+            return [701, 702, 801, 802, 803, 804]
         return [901, 902, 903]
 
 
@@ -187,3 +194,161 @@ def test_grpo_opsd_skips_cleanly_on_missing_demo_or_overflow_or_prefill_error():
     sc = trace_to_samples(ep_c.traces[0], env_name="craftax")[0]
     assert sc.rl_weights is not None and sc.rl_weights[2:4] == [1.0, 1.0] and sc.rl_weights[8:11] == [0.0, 0.0, 0.0]
     assert sc.ref_kl_weights is None
+
+
+def test_grpo_online_sft_mode_in_place_swap_eviction_and_trainer_loss():
+    cfg = GRPOAlgoConfig(
+        advantage_mode="per_term",
+        opsd_nodes_key="opsd_nodes",
+        opsd_mode="sft",
+        opsd_ce_weight=0.10,
+    )
+    clients = _StubClients()
+    algo = GRPOAlgorithm(cfg, clients)
+    algo.opsd_renderer = _StubRenderer()
+
+    ep_a = _make_mem_episode("sft-a", traj_score=1.0, notes_score=1.0)
+    ep_b = _make_mem_episode("sft-b", traj_score=0.0, notes_score=0.0)
+    # Give memory leaf a leading scaffold token (mask=False) + KV eviction metadata to verify both are preserved!
+    for ep in (ep_a, ep_b):
+        mem_node = ep.traces[0].nodes[5]
+        mem_node.token_ids = [49, 50, 51, 52]
+        mem_node.mask = [False, True, True, True]
+        mem_node.logprobs = [-0.6, -0.6, -0.6]
+        mem_node.eviction = {"spans": [[0, 1]], "at": 8}
+
+    asyncio.run(algo.score_group([ep_a, ep_b]))
+    assert clients.scored_inputs == []  # pure online SFT never calls SGLang prefill
+
+    samples = [trace_to_samples(ep.traces[0], env_name="craftax")[0] for ep in (ep_a, ep_b)]
+    for s in samples:
+        stamp_loss_routing(s, algo.action_loss_type)
+
+    sa = samples[0]
+    # Original memory leaf [49(F), 50(T), 51(T), 52(T)] -> swapped to [49(F), 801(T), 802(T), 803(T), 804(T)]
+    assert sa.token_ids[8:] == [49, 801, 802, 803, 804]
+    assert sa.mask[8:] == [False, True, True, True, True]
+    assert sa.kv_death is not None and len(sa.kv_death) == len(sa.token_ids) and sa.kv_death[0] == 8
+    assert sa.rl_weights[2:4] == [1.0, 1.0] and sa.rl_weights[5:7] == [1.0, 1.0]
+    assert sa.rl_weights[8:] == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert sa.ce_weights is not None and sa.ce_weights[8:] == [0.0, 0.10, 0.10, 0.10, 0.10]
+    assert sa.ref_kl_weights is None
+
+    t_logp = [torch.tensor([-0.5] * len(s.token_ids), dtype=torch.float32, requires_grad=True) for s in samples]
+    i_logp = [torch.tensor(s.logprobs, dtype=torch.float32) for s in samples]
+    advs = [torch.tensor(s.advantages, dtype=torch.float32) for s in samples]
+    masks = [torch.tensor(s.mask, dtype=torch.bool) for s in samples]
+    rl_ws = [torch.tensor(s.rl_weights, dtype=torch.float32) for s in samples]
+    ce_ws = [torch.tensor(s.ce_weights, dtype=torch.float32) for s in samples]
+
+    scaled, metrics = compute_loss(
+        trainer_logprobs=t_logp,
+        inference_logprobs=i_logp,
+        ref_logprobs=None,
+        advantages=advs,
+        loss_mask=masks,
+        rl_weights=rl_ws,
+        ce_weights=ce_ws,
+        ref_kl_weights=None,
+        rl_loss_fn=setup_rl_loss_fn(IPOLossConfig()),
+        rl_scale=8.0,
+        ce_scale=8.0,
+        ref_kl_scale=1.0,
+    )
+    assert torch.isfinite(scaled) and "nll" in metrics
+    scaled.backward()
+    assert t_logp[0].grad[2:4].abs().sum() > 0
+    assert t_logp[0].grad[9:13].abs().sum() > 0
+
+
+def test_grpo_dagger_mode_mixed_sft_and_opsd_and_annealing():
+    cfg = GRPOAlgoConfig(
+        advantage_mode="per_term",
+        opsd_nodes_key="opsd_nodes",
+        opsd_mode="dagger",
+        opsd_weight=0.25,
+        opsd_ce_weight=0.10,
+    )
+    clients = _StubClients()
+    algo = GRPOAlgorithm(cfg, clients)
+    algo.opsd_renderer = _StubRenderer()
+
+    ep_fail = _make_mem_episode("dag-fail", traj_score=1.0, notes_score=1.0)
+    ep_ok = _make_mem_episode("dag-ok", traj_score=0.0, notes_score=0.0)
+    ep_fail.traces[0].info["opsd_mem_failed"] = True
+    ep_ok.traces[0].info["opsd_mem_failed"] = False
+
+    asyncio.run(algo.score_group([ep_fail, ep_ok]))
+    # Only the valid branch runs SGLang OPSD prefill; the failed branch gets swapped to online SFT!
+    assert len(clients.scored_inputs) == 1
+    assert clients.start_lens == [10]
+
+    s_fail = trace_to_samples(ep_fail.traces[0], env_name="craftax")[0]
+    s_ok = trace_to_samples(ep_ok.traces[0], env_name="craftax")[0]
+    assert s_fail.ce_weights is not None and s_fail.ce_weights[8:] == [0.10, 0.10, 0.10, 0.10]
+    assert s_fail.ref_kl_weights is None and s_fail.rl_weights[8:] == [0.0, 0.0, 0.0, 0.0]
+    assert s_ok.ref_kl_weights is not None and s_ok.ref_kl_weights[8:] == [0.25, 0.25, 0.25]
+    assert s_ok.ce_weights is None and s_ok.rl_weights[8:] == [0.0, 0.0, 0.0]
+
+    # Mixed batch: both RL, CE (nll), and OPSD (ref_kl) train simultaneously with zero trainer changes
+    samples = [s_fail, s_ok]
+    t_logp = [torch.tensor([-0.5] * len(s.token_ids), dtype=torch.float32, requires_grad=True) for s in samples]
+    i_logp = [torch.tensor(s.logprobs, dtype=torch.float32) for s in samples]
+    r_logp = [
+        torch.tensor(s.ref_logprobs if s.ref_logprobs is not None else [0.0] * len(s.token_ids), dtype=torch.float32)
+        for s in samples
+    ]
+    advs = [torch.tensor(s.advantages, dtype=torch.float32) for s in samples]
+    masks = [torch.tensor(s.mask, dtype=torch.bool) for s in samples]
+    rl_ws = [torch.tensor(s.rl_weights, dtype=torch.float32) for s in samples]
+    ce_ws = [
+        torch.tensor(s.ce_weights if s.ce_weights is not None else [0.0] * len(s.token_ids), dtype=torch.float32)
+        for s in samples
+    ]
+    rk_ws = [
+        torch.tensor(s.ref_kl_weights if s.ref_kl_weights is not None else [0.0] * len(s.token_ids), dtype=torch.float32)
+        for s in samples
+    ]
+    scaled, metrics = compute_loss(
+        trainer_logprobs=t_logp,
+        inference_logprobs=i_logp,
+        ref_logprobs=r_logp,
+        advantages=advs,
+        loss_mask=masks,
+        rl_weights=rl_ws,
+        ce_weights=ce_ws,
+        ref_kl_weights=rk_ws,
+        rl_loss_fn=setup_rl_loss_fn(IPOLossConfig()),
+        rl_scale=8.0,
+        ce_scale=4.0,
+        ref_kl_scale=3.0,
+    )
+    assert torch.isfinite(scaled) and "nll" in metrics and "ref_kl" in metrics
+    scaled.backward()
+    assert t_logp[0].grad[8:12].abs().sum() > 0  # CE grad on failed trace
+    assert t_logp[1].grad[8:11].abs().sum() > 0  # OPSD ref_kl grad on valid trace
+
+    # Annealing schedule: starts at 1.0 (SFT even on valid trace), hits 0.0 after anneal_groups
+    cfg_ann = GRPOAlgoConfig(
+        advantage_mode="per_term",
+        opsd_nodes_key="opsd_nodes",
+        opsd_mode="dagger",
+        opsd_sft_prob_start=1.0,
+        opsd_sft_prob_end=0.0,
+        opsd_sft_anneal_groups=1,
+    )
+    c_ann = _StubClients()
+    a_ann = GRPOAlgorithm(cfg_ann, c_ann)
+    a_ann.opsd_renderer = _StubRenderer()
+    e1 = _make_mem_episode("ann-1", traj_score=1.0, notes_score=1.0)
+    e2 = _make_mem_episode("ann-2", traj_score=0.0, notes_score=0.0)
+    e1.traces[0].info["opsd_mem_failed"] = False
+    e2.traces[0].info["opsd_mem_failed"] = False
+    asyncio.run(a_ann.score_group([e1, e2]))
+    assert c_ann.scored_inputs == []  # group 0: p_sft == 1.0 -> SFT
+    e3 = _make_mem_episode("ann-3", traj_score=1.0, notes_score=1.0)
+    e4 = _make_mem_episode("ann-4", traj_score=0.0, notes_score=0.0)
+    e3.traces[0].info["opsd_mem_failed"] = False
+    e4.traces[0].info["opsd_mem_failed"] = False
+    asyncio.run(a_ann.score_group([e3, e4]))
+    assert len(c_ann.scored_inputs) == 2  # group 1: p_sft == 0.0 -> OPSD

@@ -1049,7 +1049,7 @@ def test_board_opsd_branch_filtering_turn_log_and_end_to_end(tmp_path, monkeypat
             **base_t, "turn_log": "t0 F1 (22,24) HP9 | MOVE_RIGHT: saw fountain", "record_end": "F1 (22,24) HP9",
             "board_meta": {"places": "KNOWN PLACES: fountain F1 (22,24)", "achievements": ["enter_dungeon"], "floor": 1, "max_floor": 1, "floors_visited": [0, 1]},
         },
-        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {}, "nodes": [5]},
+        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {"landmark": {"state": "candidate", "text": "F1 (22,24): fountain"}}, "nodes": [5]},
     })
     t_b = Trace({
         "node_id": "op-b", "parent": "p0", "group_key": "p0", "depth": 1, "record_before": "start",
@@ -1058,7 +1058,8 @@ def test_board_opsd_branch_filtering_turn_log_and_end_to_end(tmp_path, monkeypat
             **base_t, "turn_log": "t0 F0 (10,12) HP9 | DO: collected wood", "record_end": "F0 (10,12) HP9",
             "board_meta": {"places": "KNOWN PLACES: tree F0 (10,12)", "achievements": [], "floor": 0, "max_floor": 0, "floors_visited": [0]},
         },
-        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {}, "nodes": [5]},
+        # Unseen hallucinated coordinate (99,99) -> deterministic code check must flag opsd_mem_failed=True for DAgger!
+        "write": {"mode": "board", "board": {"state": "ok"}, "slots": {"landmark": {"state": "candidate", "text": "F0 (99,99): diamond mine"}}, "nodes": [5]},
     })
 
     async def _run_group():
@@ -1068,6 +1069,9 @@ def test_board_opsd_branch_filtering_turn_log_and_end_to_end(tmp_path, monkeypat
     assert curate_calls == 1
     assert "write" not in t_a.rewards and "write" not in t_b.rewards
     assert t_a.info["opsd_nodes"] == [5] and t_b.info["opsd_nodes"] == [5]
+    # Branch A had a valid grounded landmark -> opsd_mem_failed=False; Branch B hallucinated (99,99) -> opsd_mem_failed=True!
+    assert t_a.info["opsd_mem_failed"] is False and t_a.metrics["opsd_4b_valid"] == 1.0 and t_a.metrics["opsd_4b_code_refused"] == 0.0
+    assert t_b.info["opsd_mem_failed"] is True and t_b.metrics["opsd_4b_valid"] == 0.0 and t_b.metrics["opsd_4b_code_refused"] == 1.0
     # Branch A gets the F1 fountain + F1 lesson; Branch B gets keep/none/none (zero hallucination!)
     assert "F1 (22,24): fountain" in t_a.info["opsd_demo"]
     assert t_b.info["opsd_demo"] == "<memory>\nMILESTONE: keep\nLANDMARK: none\nLESSON: none\n</memory>"

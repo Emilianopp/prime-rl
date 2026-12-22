@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
+from verifiers.v1.types import AssistantMessage
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
@@ -43,12 +45,19 @@ class GRPOAlgorithm(Algorithm):
         self.default_term_std_floor = config.default_term_std_floor
         self.absolute_terms = set(config.absolute_terms)
         self.opsd_nodes_key = config.opsd_nodes_key
+        self.opsd_mode = config.opsd_mode
         self.opsd_demo_key = config.opsd_demo_key
+        self.opsd_failed_key = config.opsd_failed_key
         self.opsd_weight = float(config.opsd_weight)
+        self.opsd_ce_weight = float(config.opsd_ce_weight)
+        self.opsd_sft_prob_start = float(config.opsd_sft_prob_start)
+        self.opsd_sft_prob_end = float(config.opsd_sft_prob_end)
+        self.opsd_sft_anneal_groups = int(config.opsd_sft_anneal_groups)
         self.opsd_template = config.opsd_template
         self.opsd_renderer_config = config.opsd_renderer
         self.opsd_max_tokens = int(config.opsd_max_tokens)
         self.opsd_renderer: Renderer | None = None
+        self._opsd_groups_scored = 0
 
     async def setup(self) -> None:
         if self.opsd_nodes_key is not None:
@@ -198,12 +207,101 @@ class GRPOAlgorithm(Algorithm):
                 else:
                     node.loss_weights = {**(node.loss_weights or {}), "rl": [1.0 if m else 0.0 for m in node.mask]}
 
+    def _current_sft_prob(self) -> float:
+        if self.opsd_mode == "sft":
+            return 1.0
+        if self.opsd_mode == "opsd":
+            return 0.0
+        if self.opsd_sft_anneal_groups <= 0:
+            return self.opsd_sft_prob_start
+        frac = min(1.0, self._opsd_groups_scored / float(self.opsd_sft_anneal_groups))
+        return self.opsd_sft_prob_start + frac * (self.opsd_sft_prob_end - self.opsd_sft_prob_start)
+
+    def _route_trace_to_sft(self, trace: vf.Trace, sft_prob: float) -> bool:
+        if self.opsd_mode == "sft":
+            return True
+        if self.opsd_mode == "opsd":
+            return False
+        info = trace.info if isinstance(trace.info, dict) else {}
+        if bool(info.get(self.opsd_failed_key)):
+            return True
+        if sft_prob <= 0.0:
+            return False
+        if sft_prob >= 1.0:
+            return True
+        digest = hashlib.blake2b(f"{trace.id}:{self._opsd_groups_scored}".encode(), digest_size=8).digest()
+        u = int.from_bytes(digest, "big") / float(1 << 64)
+        return u < sft_prob
+
+    def _tokenize_demo_completion(self, demo: str) -> list[int]:
+        assert self.opsd_renderer is not None
+        prefix = self.opsd_renderer.render_ids([{"role": "user", "content": "x"}], add_generation_prompt=True)
+        full = self.opsd_renderer.render_ids(
+            [{"role": "user", "content": "x"}, {"role": "assistant", "content": demo}],
+            add_generation_prompt=False,
+        )
+        delta = list(full[len(prefix) :])
+        eos_id = getattr(getattr(self.opsd_renderer, "tokenizer", None), "eos_token_id", None)
+        if eos_id is not None and eos_id in delta:
+            last_eos = len(delta) - 1 - delta[::-1].index(eos_id)
+            delta = delta[: last_eos + 1]
+        return delta
+
+    def _apply_sft_swap(self, trace: vf.Trace, opsd_set: set[int], demo: str) -> bool:
+        """Replace the leaf memory node's completion tokens in-place with tokenized `demo` and stamp
+        masked NLL (`ce`) weights while preserving exact leading scaffold and KV-eviction offsets."""
+        logger = get_logger()
+        leaf_idx = max(opsd_set)
+        if any(n.parent == leaf_idx for n in trace.nodes):
+            logger.warning(f"Skipping SFT swap on trace {trace.id}: node {leaf_idx} is not a leaf")
+            return False
+        leaf = trace.nodes[leaf_idx]
+        target_ids = self._tokenize_demo_completion(demo)
+        if not target_ids:
+            return False
+        first_true = next((i for i, m in enumerate(leaf.mask) if m), len(leaf.token_ids))
+        scaffold = list(leaf.token_ids[:first_true])
+        new_token_ids = scaffold + target_ids
+        # Verify sequence length stays within opsd_max_tokens along this leaf's path.
+        path_len = 0
+        cur: int | None = leaf.parent
+        while cur is not None:
+            path_len += len(trace.nodes[cur].token_ids)
+            cur = trace.nodes[cur].parent
+        if path_len + len(new_token_ids) > self.opsd_max_tokens:
+            logger.warning(
+                f"Skipping SFT swap on trace {trace.id}: swapped length "
+                f"({path_len + len(new_token_ids)}) exceeds opsd_max_tokens={self.opsd_max_tokens}"
+            )
+            return False
+        leaf.message = AssistantMessage(content=demo)
+        leaf.token_ids = new_token_ids
+        leaf.renderer_token_ids = None
+        leaf.mask = [False] * len(scaffold) + [True] * len(target_ids)
+        leaf.is_content = []
+        leaf.logprobs = [0.0] * len(target_ids)
+        leaf.advantages = [0.0] * len(target_ids)
+        leaf.reference_logprobs = None
+        leaf.sampling_mask = None
+        leaf.routed_experts = None
+        leaf.loss_weights = {
+            **(leaf.loss_weights or {}),
+            "rl": [0.0] * len(new_token_ids),
+            "ce": [0.0] * len(scaffold) + [self.opsd_ce_weight] * len(target_ids),
+        }
+        for idx in opsd_set:
+            if idx != leaf_idx:
+                n = trace.nodes[idx]
+                n.loss_weights = {**(n.loss_weights or {}), "rl": [0.0] * len(n.token_ids)}
+        return True
+
     async def _score_opsd_nodes(self, traces: list[vf.Trace], opsd_sets: dict[int, set[int]]) -> None:
-        """Prefill-score OPSD-routed nodes under the live policy conditioned on `trace.info[opsd_demo_key]`
-        and attach per-token `ref_logprobs` + `ref_kl` loss weights strictly on those nodes."""
+        """Route memory nodes in `opsd_sets` to online SFT (`ce`) and/or OPSD (`ref_kl`) per `opsd_mode`."""
         if self.opsd_renderer is None:
             raise RuntimeError("GRPOAlgorithm with opsd_nodes_key requires setup() before score_group()")
         logger = get_logger()
+        sft_prob = self._current_sft_prob()
+        self._opsd_groups_scored += 1
         jobs: list[tuple[vf.Trace, vf.Branch, set[int], list[int], int]] = []
         for trace in traces:
             opsd_set = opsd_sets.get(id(trace))
@@ -211,6 +309,9 @@ class GRPOAlgorithm(Algorithm):
                 continue
             demo = (trace.info or {}).get(self.opsd_demo_key) if isinstance(trace.info, dict) else None
             if not isinstance(demo, str) or not demo.strip():
+                continue
+            if self._route_trace_to_sft(trace, sft_prob):
+                self._apply_sft_swap(trace, opsd_set, demo)
                 continue
             hint = self.opsd_template.format(demonstration=demo)
             hint_block = self.opsd_renderer.render_ids(

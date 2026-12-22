@@ -227,16 +227,38 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     that scores 0 must not sit above a group mean pulled down by the siblings' false lines)."""
 
     opsd_nodes_key: str | None = None
-    """Optional node-scoped On-Policy Self-Distillation (OPSD / SDFT) on selected sampled turns inside a GRPO
-    trace (e.g. ``"opsd_nodes"`` for Craftax ``<memory>`` turns). Listed node indices train via ``ref_kl``
-    against the live policy conditioned on ``trace.info[opsd_demo_key]`` (zero teacher logprobs required)
-    while all other turns (actions, notes/plan) keep pure GRPO ``rl`` loss untouched."""
+    """Optional node-scoped memory distillation on selected sampled turns inside a GRPO trace (e.g. ``"opsd_nodes"``
+    for Craftax ``<memory>`` turns). Controlled by ``opsd_mode``: ``"opsd"`` trains via ``ref_kl`` against the live
+    policy conditioned on ``trace.info[opsd_demo_key]``; ``"sft"`` swaps the leaf node in-place to the tokenized demo
+    with masked NLL (``ce``); ``"dagger"`` routes failed branches (``trace.info[opsd_failed_key]``) or annealed draws
+    to ``ce`` and valid branches to ``ref_kl``. All other turns (actions, notes/plan) keep pure GRPO ``rl`` untouched."""
+
+    opsd_mode: Literal["opsd", "sft", "dagger"] = "opsd"
+    """Distillation mode for nodes listed in ``opsd_nodes_key``: ``"opsd"`` (pure on-policy reverse-KL),
+    ``"sft"`` (online per-node masked NLL on tokenized ``opsd_demo``), or ``"dagger"`` (failure-gated + optional
+    annealed hybrid of online SFT and OPSD)."""
 
     opsd_demo_key: str = "opsd_demo"
-    """Key on ``trace.info`` carrying the text-only reference demonstration for node-scoped OPSD."""
+    """Key on ``trace.info`` carrying the text-only reference demonstration for node-scoped OPSD / online SFT."""
+
+    opsd_failed_key: str = "opsd_mem_failed"
+    """Boolean key on ``trace.info`` flagging that the policy's generated memory reply failed format or deterministic
+    grounding checks (used by ``opsd_mode = "dagger"`` to route failed branches to online SFT)."""
 
     opsd_weight: float = Field(0.25, gt=0.0)
     """Per-token ``ref_kl_weights`` scale applied to OPSD-routed nodes (normalized independently of ``rl_scale``)."""
+
+    opsd_ce_weight: float = Field(0.10, gt=0.0)
+    """Per-token ``ce_weights`` scale applied to SFT-routed memory nodes (normalized independently of ``rl_scale``)."""
+
+    opsd_sft_prob_start: float = Field(0.0, ge=0.0, le=1.0)
+    """Optional annealed SFT probability floor at group 0 for ``opsd_mode = "dagger"`` (0.0 = pure failure-gated DAgger)."""
+
+    opsd_sft_prob_end: float = Field(0.0, ge=0.0, le=1.0)
+    """Final annealed SFT probability floor reached after ``opsd_sft_anneal_groups`` groups in ``"dagger"`` mode."""
+
+    opsd_sft_anneal_groups: int = Field(0, ge=0)
+    """Number of scored sibling groups over which ``opsd_sft_prob_start`` linearly anneals to ``opsd_sft_prob_end``."""
 
     opsd_template: str = (
         "Expert reference for the final <memory> update of this segment. Match its factual grounding, "
@@ -245,10 +267,10 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     """System-message template prepended when prefill-scoring the live policy as the OPSD teacher."""
 
     opsd_renderer: RendererConfig = Field(default_factory=AutoRendererConfig)
-    """Chat-template renderer used to render the prepended OPSD reference system block."""
+    """Chat-template renderer used to render the prepended OPSD reference system block and SFT demo tokens."""
 
     opsd_max_tokens: int = Field(65536, ge=1024)
-    """Skip OPSD prefill scoring on any branch whose ``len(hint_block) + len(branch.token_ids)`` exceeds this cap."""
+    """Skip OPSD prefill scoring / SFT swap on any branch whose sequence length exceeds this cap."""
 
     @model_validator(mode="after")
     def validate_advantage_mode(self):
