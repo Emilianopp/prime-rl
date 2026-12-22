@@ -351,12 +351,17 @@ BOARD_EXAMPLE_BELOW = (
 BOARD_MILESTONE_FIRST = "There is no milestone yet: write the first one."
 BOARD_MILESTONE_NEXT = ('Rewrite ONLY if the current milestone was reached or this segment saw the deepest floor\'s '
                         'down-ladder that MILESTONE lacks or has wrong; otherwise answer "keep".')
+BOARD_SHAPLEY_NOTE = (
+    " Other branches on this map are writing updates at the same time: prefer specific, durable insights "
+    "from your own path (negative-space pruning, route workarounds, deep-floor tactics, world mechanics) over "
+    "obvious basics that other branches will also report — never report transient mob sightings or single-try state."
+)
 BOARD_WRITE_PROMPT = """\
 MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
 serve only your own next segment; what you write here updates this world's SHARED WORLD MEMORY, which every later \
 try on THIS map reads at its start. A reviewer who sees the whole map scores each item you propose (0-3) and only \
 grounded, new, useful items enter the shared memory. Answering "keep" or "none" is normal and costs nothing; \
-invented places, false claims, or unreadable formatting count against you.
+invented places, false claims, or unreadable formatting count against you.{shapley_note}
 
 Update any of these three slots with what THIS segment newly discovered (at most ONE line per slot; do NOT repeat \
 anything already in WORLD MEMORY below):
@@ -384,10 +389,10 @@ MEMORY, still: the game could not read your memory reply ({why}). Write your rep
 using the headers MILESTONE:, LANDMARK:, and LESSON: ("keep" and "none" are allowed). No <action> tag."""
 
 BOARD_EXAMPLE_LESSON_F0 = (
-    "LESSON: zombies near F0 (27,15) killed me at night when unarmed; craft a sword before fighting."
+    "LESSON: F0 water barrier along row 28 blocks south travel from (27,20); cross east past col 32 to reach unexplored ground."
 )
 BOARD_EXAMPLE_LESSON_BELOW = (
-    "LESSON: orcs on F1 hit hard; engage only with a stone sword and HP>=6, and drink first."
+    "LESSON: F1 row-40 corridor west of (40,35) is a dead end with no ladder; explore north and light dark rooms with torches."
 )
 BOARD_WRITE_PROMPT_LESSONS_ONLY = """\
 MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
@@ -395,12 +400,14 @@ serve only your own next segment; what you write here updates this world's SHARE
 try on THIS map reads at its start. MILESTONE and LANDMARKS are maintained automatically by the game — do NOT write \
 them here. A reviewer who sees the whole map scores your LESSON (0-3) and only grounded, new, useful lessons enter \
 the shared memory. Answering "none" is normal and costs nothing; invented places, false claims, or repeating existing \
-lessons count against you.
+lessons count against you.{shapley_note}
 
 Write at most ONE line for LESSON with what THIS segment newly learned (do NOT repeat anything already in WORLD MEMORY below):
-LESSON: at most ONE concise world/floor lesson learned from what actually happened in this segment (a hazard, \
-combat/survival lesson, blocked route or lava/water barrier workaround, or what worked here), or "none". Do NOT \
-repeat basic game rules already in CONFIRMED RULES, general filler, or invented turn counts.
+LESSON: at most ONE concise, durable world/floor lesson learned from what actually happened in this segment — prefer \
+progression blockers, blocked-route workarounds, negative-space search pruning (areas confirmed to have no ladder), \
+deep-floor/torch tactics, or world-specific mechanics (e.g. potion effects), or "none". Do NOT write transient mob \
+sightings (e.g. "skeleton at (r,c)"), single-try inventory/position state ("I am stuck", "Wood:1"), basic crafting \
+rules already in CONFIRMED RULES, general filler, or invented turn counts.
 
 WORLD MEMORY now:
 {board}
@@ -424,12 +431,15 @@ def board_write_request(
     next_floor: str | None = None,
     open_tools: list[str] | tuple[str, ...] | None = None,
     code_ml: bool = False,
+    shapley_prompt: bool = False,
 ) -> str:
     """The per-segment single-world memory update request (`world_brief_mode = "board"`)."""
+    sn = BOARD_SHAPLEY_NOTE if shapley_prompt else ""
     if code_ml:
         return BOARD_WRITE_PROMPT_LESSONS_ONLY.format(
             board=board_text.strip() if board_text and board_text.strip() else "(none yet)",
             example=BOARD_EXAMPLE_LESSON_F0 if next_floor == "enter_dungeon" else BOARD_EXAMPLE_LESSON_BELOW,
+            shapley_note=sn,
         )
     if open_tools is None:
         tools = ", or of a main tool not unlocked yet"
@@ -443,6 +453,7 @@ def board_write_request(
         tools=tools,
         board=board_text.strip() if board_text and board_text.strip() else "(none yet)",
         example=BOARD_EXAMPLE_F0 if next_floor == "enter_dungeon" else BOARD_EXAMPLE_BELOW,
+        shapley_note=sn,
     )
 
 

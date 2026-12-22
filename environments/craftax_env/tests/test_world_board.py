@@ -839,3 +839,255 @@ def test_world_board_code_ml_multi_branch_and_lessons_only(tmp_path, monkeypatch
     b_env = brief.board_of(brief.open_briefs(env.config.state_dir, seed).read())
     assert b_env["milestone"].startswith("enter_dungeon (F1 Dungeon):")
     assert out["trace"].rewards["write"] == 0.0
+
+
+def test_lesson_durability_and_transient_f0_mob_guards():
+    """Deterministic lesson checks reject single-try state and transient F0 mob sightings while keeping durable lessons."""
+    seen = "F0 (10,12) F0 (22,18) F1 (14,16) F2 (20,20)"
+    game = "F0 (Overworld)"
+
+    # Single-try / ephemeral state rejected (score 0 -> -write_repeat_penalty)
+    for bad in (
+        "I am currently at F0 (10,12) with Wood:2 and Stone:1.",
+        "Too far north from the crafting table right now.",
+        "Stuck at F0 (10,12) trying to mine iron.",
+        "My health is at 3 so I must retreat immediately.",
+    ):
+        clean, sc, why = brief.check_board_lesson(bad, [], seen, game, played_turns=40)
+        assert clean is None and sc == 0, f"expected ephemeral reject for {bad!r}, got {(clean, sc, why)}"
+
+    # Transient Overworld (F0) mob coordinate sightings rejected (blocks Shapley k=1 mob exploit)
+    for bad_mob in (
+        "Skeleton at F0 (10,12) deals ranged damage.",
+        "Zombie near F0 (22,18) chased me at night.",
+        "Spider patrolling F0 (10,12) in the woods.",
+    ):
+        clean, sc, why = brief.check_board_lesson(bad_mob, [], seen, game, played_turns=40)
+        assert clean is None and sc == 0 and "transient F0 mob" in why, f"got {(clean, sc, why)}"
+
+    # Durable lessons pass: F1+ combat/routing, F0 route/negative-space/choke, world-specific potions
+    for good in (
+        "F1 corridor east of (14,16) leads to the down-ladder; go north around lava.",
+        "West edge of F0 is solid ocean; search east for the down-ladder.",
+        "Red potion restored health on this seed; save blue potions for mana.",
+        "Orcs on F1 near (14,16) hit for 3 HP; bring stone sword and heal first.",
+        "Skeletons guard the F0 down-ladder choke at (10,12); approach from south.",
+    ):
+        clean, sc, why = brief.check_board_lesson(good, [], seen, game, played_turns=40)
+        assert clean is not None and sc == 0, f"expected pass for {good!r}, got {(clean, sc, why)}"
+
+
+def test_shapley_protect_deep_bonus_and_strict_repeat_penalty(tmp_path, monkeypatch):
+    """Shapley splits duplicate F0 lessons, protects F1+ lessons from 1/k discounting, applies deep_bonus,
+    and keeps code/judge-rejected repeats strictly negative (-write_repeat_penalty)."""
+    cfg = dict(
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=5,
+        trajectory_weight=1.0, trajectory_full=True,
+        world_brief=True, world_brief_mode="board", world_board_min_score=2,
+        world_board_code_ml=True,
+        world_board_shapley=True, world_board_shapley_beta=0.5,
+        world_board_shapley_code_dup=True, world_board_shapley_prompt=True,
+        world_board_shapley_protect_deep=True, world_board_deep_bonus=1.5,
+        memory_writer="policy", write_weight=0.5, write_penalty=0.25, write_repeat_penalty=0.05,
+        plan_brief=True, plan_next=True,
+    )
+    task, env = make(tmp_path, **cfg)
+    seed = int(task.data.info["seed"])
+    bf = brief.open_briefs(env.config.state_dir, seed)
+    brief.apply_board_updates(
+        bf,
+        milestone="enter_gnomish_mines (F2): kill 8 on F1.",
+        lessons=["West edge of F0 is solid ocean; search east for stone."],
+        node="init",
+    )
+
+    # Shapley prompt reminder appears in lessons-only write request
+    req = segments.board_write_request(bf.read()["text"], has_milestone=True, code_ml=True, shapley_prompt=True)
+    assert "Other branches on this map are writing updates at the same time:" in req
+
+    async def fake_board_judge(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        # S1 & S2: duplicate F0 durable lessons (quality 3, k=2)
+        # S3 & S4: duplicate F1 deep lessons (quality 3, k=2, protected_deep=True + deep_bonus=1.5)
+        ans = {
+            "items": [
+                {"id": "S1", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "ok"},
+                {"id": "S2", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": "S1", "score": 3, "why": "dup of S1"},
+                {"id": "S3", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": None, "score": 3, "why": "deep"},
+                {"id": "S4", "grounded": True, "new": True, "useful": True, "contradicted": False, "duplicate_of": "S3", "score": 3, "why": "dup deep"},
+            ],
+            "best_milestone": None,
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_board_judge)
+
+    shared = {
+        "turn_log": "t0 F0 (10,12) HP9 | MOVE_RIGHT: moved", "record_end": "GAME RECORD end",
+        "plan": "1. explore", "survival": "none", "notes_state": True,
+        "places": "KNOWN PLACES: F0 (10,12), F1 (14,16)", "next_step": "enter_gnomish_mines",
+        "table": "open achievements", "seed": seed,
+        "brief": {"text": bf.read()["text"], "version": bf.read()["version"], "mode": "board"},
+    }
+    writes = [
+        # Branch 0 & 1: duplicate F0 durable route lessons (k=2 -> mult=0.75)
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0}, "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "South edge of F0 ends in deep water; route northeast for coal."},
+        }, "achievements": ["enter_dungeon"], "floor": 0, "places": "F0 (10,12)", "nodes": []},
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0}, "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "South side of F0 ends in deep water; route northeast for coal."},
+        }, "achievements": ["enter_dungeon"], "floor": 0, "places": "F0 (10,12)", "nodes": []},
+        # Branch 2 & 3: duplicate F1 deep lessons (protected -> mult=1.0, deep_bonus=1.5 -> score=1.5)
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0}, "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "F1 corridor east of (14,16) is a dead end; take north passage for ladder."},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (14,16)", "nodes": []},
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0}, "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "F1 east corridor from (14,16) dead-ends; take north passage for ladder."},
+        }, "achievements": ["enter_dungeon"], "floor": 1, "places": "F1 (14,16)", "nodes": []},
+        # Branch 4: transient F0 mob sighting -> code-refused with strictly negative -write_repeat_penalty (-0.05)
+        {"mode": "board", "board": {"state": "ok"}, "slots": {
+            "milestone": {"state": "keep", "score": 0}, "landmark": {"state": "none", "score": 0},
+            "lesson": {"state": "candidate", "score": 0, "text": "Skeleton at F0 (10,12) shoots arrows."},
+        }, "achievements": ["enter_dungeon"], "floor": 0, "places": "F0 (10,12)", "nodes": []},
+    ]
+    infos = [{"node_id": f"s-{i}", "parent": "p0", "group_key": "p0", "depth": 2, "record_before": "start",
+              "turns": 40, "turns_lost_of": 40, "trajectory": dict(shared), "write": w}
+             for i, w in enumerate(writes)]
+    res = asyncio.run(env._check_writes(infos, gate=None, price=None, costs=[]))
+    assert res[0]["score"] == pytest.approx(0.75)
+    assert res[1]["score"] == pytest.approx(0.75)
+    assert res[0]["slots"]["lesson"]["cluster_size"] == 2 and res[0]["slots"]["lesson"]["protected_deep"] is False
+    assert res[2]["score"] == pytest.approx(1.5)
+    assert res[3]["score"] == pytest.approx(1.5)
+    assert res[2]["slots"]["lesson"]["protected_deep"] is True and res[2]["slots"]["lesson"]["shapley_mult"] == 1.0
+    assert res[4]["slots"]["lesson"]["state"] == "refused" and res[4]["score"] == pytest.approx(-0.05)
+
+
+def test_jboard_code_ml_and_survival_lesson_cap(tmp_path, monkeypatch):
+    """JBoard (`memory_writer='judge'`) with `world_board_code_ml=True`:
+    - Code deterministically maintains MILESTONE + LANDMARKS from `code_board_obs`
+    - Judge curator uses `BOARD_CURATE_LESSONS_ONLY` and curates LESSONS only (ADD/UPDATE/DROP)
+    - Deterministic `max_survival_lessons` cap prevents survival/vitals lesson saturation
+    - Code MILESTONE + LANDMARKS still update even if the curator call fails."""
+    import craftax.craftax.constants as C
+
+    # 1. Unit test apply_board_ops with code_obs + max_survival_lessons=2
+    game = glyph.CraftaxGame(7, None)
+    bmap = np.array(game.state.map, copy=True)
+    imap = np.array(game.state.item_map, copy=True)
+    bmap[1, 14, 14] = C.BlockType.FOUNTAIN.value
+    imap[1] = C.ItemType.NONE.value
+    imap[1, 5, 5] = C.ItemType.LADDER_UP.value
+    imap[1, 22, 22] = C.ItemType.LADDER_DOWN_BLOCKED.value
+    game.state = game.state.replace(map=bmap, item_map=imap)
+    game.achievements = ["enter_dungeon"]
+    exp = np.zeros(bmap.shape, dtype=bool)
+    exp[1, 4:24, 4:24] = True
+    obs = brief.extract_code_board_obs(game, exp, map_before=bmap, item_map_before=imap)
+
+    bf = brief.open_briefs(str(tmp_path), 99)
+    limits = brief.BoardLimits(max_landmarks=12, max_lessons=8, max_survival_lessons=2)
+    seen = "F1 (5,5) F1 (14,14) F1 (22,22) F0 (24,24)"
+    ops1 = {
+        "milestone": "enter_dungeon: judge milestone should be ignored in code_ml",
+        "landmarks": [{"op": "add", "text": "F0 (24,24): judge landmark should be ignored"}],
+        "lessons": [
+            {"op": "add", "text": "Drink water before thirst drops below 2 on F1."},
+            {"op": "add", "text": "Sleep inside stone walls to avoid night ambush deaths."},
+            {"op": "add", "text": "Eat food before hunger hits 1 or HP drains fast."},  # 3rd survival -> refused by cap!
+            {"op": "add", "text": "North corridor from F1 (5,5) dead-ends; head southeast to ladder (22,22)."},
+        ],
+    }
+    s1 = brief.apply_board_ops(
+        bf, ops1, seen_text=seen, game_text="F1 (Dungeon)", reached={"enter_dungeon"},
+        limits=limits, max_ops_per_kind=(4, 2, 2), code_obs=[obs], node="j1",
+    )
+    assert s1["code_ml"] is True and s1["changed"] is True
+    assert s1["lm_add"] >= 1 and s1["ls_add"] == 3 and s1["refused"] == 1
+    assert any("survival/vitals lesson cap (2)" in r["why"] for r in s1["refused_items"])
+    doc1 = bf.read()
+    b1 = brief.board_of(doc1)
+    assert b1["milestone"].startswith("enter_gnomish_mines (F2 Gnomish Mines):")
+    assert any("F1 (22,22): down-ladder" in x for x in b1["landmarks"])
+    assert not any("judge landmark" in x for x in b1["landmarks"])
+    assert len(b1["lessons"]) == 3
+    rendered_ids = brief.render_board_with_ids(doc1, limits, code_ml=True)
+    assert "AUTO-MAINTAINED BY CODE" in rendered_ids
+    assert "survival/vitals: 2/2" in rendered_ids
+
+    # Dropping S1 frees a survival slot so a new survival lesson can be added in the same call (drop -> update -> add)
+    ops2 = {
+        "milestone": None,
+        "landmarks": [],
+        "lessons": [
+            {"op": "drop", "id": "S1", "why": "replaced"},
+            {"op": "add", "text": "Eat food before hunger hits 1 or HP drains fast."},
+        ],
+    }
+    s2 = brief.apply_board_ops(
+        bf, ops2, seen_text=seen, game_text="F1 (Dungeon)", reached={"enter_dungeon"},
+        limits=limits, code_obs=[obs], node="j2",
+    )
+    assert s2["ls_drop"] == 1 and s2["ls_add"] == 1 and s2["refused"] == 0
+
+    # 2. End-to-end CraftaxEnv (memory_writer="judge", world_board_code_ml=True, trajectory_weight=0.0)
+    curator_prompts = []
+
+    async def fake_curator(self, messages, *, trace=None, schema=None, parse=None, **sampling):
+        curator_prompts.append(messages)
+        ans = {
+            "milestone": None,
+            "landmarks": [],
+            "lessons": [{"op": "add", "text": "West half of F0 is open grass; head east to find stone and coal."}],
+        }
+        return SimpleNamespace(parsed=parse(SimpleNamespace(text=json.dumps(ans))), usage=None)
+
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_curator)
+    j_task, j_env = make(
+        tmp_path / "jboard_cml",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=1,
+        trajectory_weight=0.0, world_brief=True, world_brief_mode="board",
+        world_board_code_ml=True, world_board_max_landmarks=16, world_board_max_lessons=8,
+        world_board_max_survival_lessons=3,
+        memory_writer="judge", judge_write_share=1.0,
+        plan_brief=True, plan_next=True,
+    )
+    j_seed = int(j_task.data.info["seed"])
+    assert j_env.board_judge_curate_on() is True and j_env.board_writes_on() is False
+    # Policy is NOT asked for <memory> write in judge mode
+    p_jb = BoardWritingPlayer("unused")
+    out_j = asyncio.run(j_env.play_segment(j_task, p_jb))
+    assert not any(m.startswith("MEMORY.") for m in p_jb.received)
+    assert "code_board_obs" in out_j and "board_meta" in out_j["trajectory"]
+    asyncio.run(j_env.finalize(j_task, SimpleNamespace(traces=[out_j["trace"]])))
+    assert len(curator_prompts) == 1
+    assert "MILESTONE and LANDMARKS are maintained automatically by the game" in curator_prompts[0]
+    assert "survival/vitals: 0/3" in curator_prompts[0]
+    jb_board = brief.board_of(brief.open_briefs(j_env.config.state_dir, j_seed).read())
+    assert jb_board["milestone"].startswith("enter_dungeon (F1 Dungeon):")
+    assert any("West half of F0" in x for x in jb_board["lessons"])
+
+    # 3. Curator failure fallback: code MILESTONE + LANDMARKS still persist!
+    async def fail_curator(self, *a, **kw):
+        raise RuntimeError("judge timeout")
+
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fail_curator)
+    j_task2, j_env2 = make(
+        tmp_path / "jboard_cml_fail",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=1,
+        trajectory_weight=0.0, world_brief=True, world_brief_mode="board",
+        world_board_code_ml=True, memory_writer="judge", judge_write_share=1.0,
+        plan_brief=True, plan_next=True,
+    )
+    j_seed2 = int(j_task2.data.info["seed"])
+    out_j2 = asyncio.run(j_env2.play_segment(j_task2, BoardWritingPlayer("unused")))
+    asyncio.run(j_env2.finalize(j_task2, SimpleNamespace(traces=[out_j2["trace"]])))
+    jb_board2 = brief.board_of(brief.open_briefs(j_env2.config.state_dir, j_seed2).read())
+    assert jb_board2["milestone"].startswith("enter_dungeon (F1 Dungeon):")
+    assert out_j2["trace"].info["craftax"]["trajectory_judge"]["board_curate"]["error"] == "curator call failed"

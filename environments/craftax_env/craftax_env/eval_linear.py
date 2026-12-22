@@ -169,23 +169,26 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
     os.makedirs(state_dir, exist_ok=True)
     ep_log = os.path.join(out_dir, "episodes.jsonl")
 
+    mem_writer = getattr(args, "memory_writer", "policy")
     judge_cfg = None
-    if args.world_brief and args.world_board_judge:
+    if args.world_brief and (args.world_board_judge or mem_writer == "judge"):
         jkw: dict[str, Any] = {
             "backend": args.judge_backend,
             "model": args.judge_model,
-            "claude_effort": args.judge_effort,
-            "claude_concurrency": args.judge_concurrency,
         }
         if args.judge_backend == "openai":
             jkw["base_url"] = "https://generativelanguage.googleapis.com/v1beta/openai/"
             jkw["api_key_var"] = "GEMINI_API_KEY"
+        if args.judge_effort:
+            os.environ.setdefault("CLAUDE_JUDGE_EFFORT", str(args.judge_effort))
+        if args.judge_concurrency:
+            os.environ.setdefault("CLAUDE_JUDGE_CONCURRENCY", str(args.judge_concurrency))
         if args.judge_token_file:
-            jkw["claude_token_file"] = args.judge_token_file
+            os.environ["CLAUDE_JUDGE_TOKEN_FILE"] = str(args.judge_token_file)
         if args.judge_config_dir:
-            jkw["claude_config_dir"] = args.judge_config_dir
+            os.environ["CLAUDE_JUDGE_CONFIG_DIR"] = str(args.judge_config_dir)
         if args.judge_bin:
-            jkw["claude_bin"] = args.judge_bin
+            os.environ["CLAUDE_JUDGE_BIN"] = str(args.judge_bin)
         if args.judge_fallback_backend:
             jkw["fallback_backend"] = args.judge_fallback_backend
             jkw["fallback_model"] = args.judge_fallback_model or args.judge_model
@@ -254,10 +257,12 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         world_board_min_score=2,
         world_board_max_landmarks=args.max_landmarks,
         world_board_max_lessons=args.max_lessons,
-        world_board_judge=bool(args.world_board_judge),
+        world_board_max_survival_lessons=int(getattr(args, "max_survival_lessons", 3)),
+        world_board_judge=bool(args.world_board_judge) or (mem_writer == "judge"),
         world_board_code_ml=bool(getattr(args, "world_board_code_ml", 0)),
-        memory_writer="policy" if args.world_brief else "judge",
-        write_weight=0.5 if args.world_brief else 0.0,
+        memory_writer=mem_writer if args.world_brief else "judge",
+        judge_write_share=1.0,
+        write_weight=0.5 if (args.world_brief and mem_writer == "policy") else 0.0,
         write_penalty=0.25,
         write_repeat_penalty=0.10,
         judge=judge_cfg,
@@ -278,80 +283,81 @@ async def run_world(
 ) -> list[dict[str, Any]]:
     seed = int(base_task.data.info["seed"])
     rows: list[dict[str, Any]] = []
-    async with sem:
-        for attempt in range(1, args.attempts + 1):
-            t0 = time.monotonic()
-            parent_id: str | None = None
-            state_path: str | None = None
-            state_sha: str | None = None
-            summary: str | None = None
-            best_ach = 0
-            best_score = 0.0
-            max_floor = 0
-            total_turns = 0
-            total_deaths = 0
-            ended_by = "max_segments"
-            segs_done = 0
-            unlocked: set[str] = set()
+    for attempt in range(1, args.attempts + 1):
+        t0 = time.monotonic()
+        parent_id: str | None = None
+        state_path: str | None = None
+        state_sha: str | None = None
+        summary: str | None = None
+        best_ach = 0
+        best_score = 0.0
+        max_floor = 0
+        total_turns = 0
+        total_deaths = 0
+        ended_by = "max_segments"
+        segs_done = 0
+        unlocked: set[str] = set()
 
-            for seg in range(1, args.max_segments + 1):
-                node = {
-                    "id": f"s{seed}-a{attempt}-d{seg}",
-                    "parent": parent_id,
-                    "depth": seg - 1,
-                    "branch": 0,
-                    "state_path": state_path,
-                    "state_sha256": state_sha,
-                    "summary": summary,
-                }
-                seg_task = child_task(base_task, node)
-                out = await env.play_segment(seg_task, player)
-                trace = out["trace"]
-                await env.finalize(seg_task, SimpleNamespace(traces=[trace]))
-                info = trace.info.get("craftax") or {}
-                segs_done = seg
-                achs = list(info.get("achievements") or [])
-                unlocked.update(achs)
-                best_ach = max(best_ach, len(achs))
-                best_score = max(best_score, float(trace.metrics.get("achievement_score", 0.0)))
-                max_floor = max(max_floor, int(info.get("max_floor", 0)))
-                total_turns += int(info.get("turns", 0))
-                total_deaths += len(info.get("deaths") or [])
-                ended_by = str(info.get("ended_by") or "")
-                if not info.get("continues"):
-                    break
-                parent_id = info.get("node_id")
-                state_path = info.get("state_path")
-                state_sha = info.get("state_sha256")
-                summary = info.get("summary")
-
-            board_doc = brief.open_briefs(env.config.state_dir, seed).read() if args.world_brief else {}
-            board = brief.board_of(board_doc) if args.world_brief else {"landmarks": [], "lessons": [], "milestone": ""}
-            row = {
-                "seed": seed,
-                "attempt": attempt,
-                "segments": segs_done,
-                "turns": total_turns,
-                "deaths": total_deaths,
-                "achievements": best_ach,
-                "achievement_names": sorted(unlocked),
-                "achievement_score": best_score,
-                "max_floor": max_floor,
-                "ended_by": ended_by,
-                "elapsed_s": round(time.monotonic() - t0, 1),
-                "board_version": int(board_doc.get("version", 0)) if args.world_brief else 0,
-                "board_landmarks": len(board["landmarks"]),
-                "board_lessons": len(board["lessons"]),
+        for seg in range(1, args.max_segments + 1):
+            node = {
+                "id": f"s{seed}-a{attempt}-d{seg}",
+                "parent": parent_id,
+                "depth": seg - 1,
+                "branch": 0,
+                "state_path": state_path,
+                "state_sha256": state_sha,
+                "summary": summary,
             }
-            rows.append(row)
-            with open(attempts_log, "a") as f:
-                f.write(json.dumps(row) + "\n")
-            print(
-                f"[seed={seed} att={attempt}/{args.attempts}] segs={segs_done} ach={best_ach} "
-                f"maxF={max_floor} deaths={total_deaths} end={ended_by} board=v{row['board_version']} "
-                f"({row['board_landmarks']}L/{row['board_lessons']}S) {row['elapsed_s']}s",
-                flush=True,
-            )
+            seg_task = child_task(base_task, node)
+            # Hold GPU concurrency slot only during SGLang rollouts, never while waiting on LLM judge finalize().
+            async with sem:
+                out = await env.play_segment(seg_task, player)
+            trace = out["trace"]
+            await env.finalize(seg_task, SimpleNamespace(traces=[trace]))
+            info = trace.info.get("craftax") or {}
+            segs_done = seg
+            achs = list(info.get("achievements") or [])
+            unlocked.update(achs)
+            best_ach = max(best_ach, len(achs))
+            best_score = max(best_score, float(trace.metrics.get("achievement_score", 0.0)))
+            max_floor = max(max_floor, int(info.get("max_floor", 0)))
+            total_turns += int(info.get("turns", 0))
+            total_deaths += len(info.get("deaths") or [])
+            ended_by = str(info.get("ended_by") or "")
+            if not info.get("continues"):
+                break
+            parent_id = info.get("node_id")
+            state_path = info.get("state_path")
+            state_sha = info.get("state_sha256")
+            summary = info.get("summary")
+
+        board_doc = brief.open_briefs(env.config.state_dir, seed).read() if args.world_brief else {}
+        board = brief.board_of(board_doc) if args.world_brief else {"landmarks": [], "lessons": [], "milestone": ""}
+        row = {
+            "seed": seed,
+            "attempt": attempt,
+            "segments": segs_done,
+            "turns": total_turns,
+            "deaths": total_deaths,
+            "achievements": best_ach,
+            "achievement_names": sorted(unlocked),
+            "achievement_score": best_score,
+            "max_floor": max_floor,
+            "ended_by": ended_by,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+            "board_version": int(board_doc.get("version", 0)) if args.world_brief else 0,
+            "board_landmarks": len(board["landmarks"]),
+            "board_lessons": len(board["lessons"]),
+        }
+        rows.append(row)
+        with open(attempts_log, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        print(
+            f"[seed={seed} att={attempt}/{args.attempts}] segs={segs_done} ach={best_ach} "
+            f"maxF={max_floor} deaths={total_deaths} end={ended_by} board=v{row['board_version']} "
+            f"({row['board_landmarks']}L/{row['board_lessons']}S) {row['elapsed_s']}s",
+            flush=True,
+        )
     return rows
 
 
@@ -446,9 +452,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--on-death", choices=("end", "respawn"), default="end", help="end=single-life; respawn=continuous")
     p.add_argument("--world-brief", type=int, choices=(0, 1), default=1, help="1=WORLD MEMORY board, 0=notes only")
     p.add_argument("--world-board-judge", type=int, choices=(0, 1), default=0, help="0=code-only board, 1=LLM judge")
-    p.add_argument("--world-board-code-ml", type=int, choices=(0, 1), default=0, help="1=code writes MILESTONE+LANDMARKS, policy writes LESSONS")
+    p.add_argument("--world-board-code-ml", type=int, choices=(0, 1), default=0, help="1=code writes MILESTONE+LANDMARKS, writer maintains LESSONS")
+    p.add_argument("--memory-writer", choices=("policy", "judge"), default="policy", help="policy=4B writes board, judge=judge curates board (ADD/UPDATE/DROP)")
     p.add_argument("--max-landmarks", type=int, default=16)
     p.add_argument("--max-lessons", type=int, default=12)
+    p.add_argument("--max-survival-lessons", type=int, default=3, help="Survival/vitals lesson cap for judge curation (0=uncapped)")
     p.add_argument("--segment-turns", type=int, default=40)
     p.add_argument("--segment-tokens", type=int, default=52000)
     p.add_argument("--window-turns", type=int, default=20)
