@@ -281,80 +281,81 @@ async def run_world(
 ) -> list[dict[str, Any]]:
     seed = int(base_task.data.info["seed"])
     rows: list[dict[str, Any]] = []
-    async with sem:
-        for attempt in range(1, args.attempts + 1):
-            t0 = time.monotonic()
-            parent_id: str | None = None
-            state_path: str | None = None
-            state_sha: str | None = None
-            summary: str | None = None
-            best_ach = 0
-            best_score = 0.0
-            max_floor = 0
-            total_turns = 0
-            total_deaths = 0
-            ended_by = "max_segments"
-            segs_done = 0
-            unlocked: set[str] = set()
+    for attempt in range(1, args.attempts + 1):
+        t0 = time.monotonic()
+        parent_id: str | None = None
+        state_path: str | None = None
+        state_sha: str | None = None
+        summary: str | None = None
+        best_ach = 0
+        best_score = 0.0
+        max_floor = 0
+        total_turns = 0
+        total_deaths = 0
+        ended_by = "max_segments"
+        segs_done = 0
+        unlocked: set[str] = set()
 
-            for seg in range(1, args.max_segments + 1):
-                node = {
-                    "id": f"s{seed}-a{attempt}-d{seg}",
-                    "parent": parent_id,
-                    "depth": seg - 1,
-                    "branch": 0,
-                    "state_path": state_path,
-                    "state_sha256": state_sha,
-                    "summary": summary,
-                }
-                seg_task = child_task(base_task, node)
-                out = await env.play_segment(seg_task, player)
-                trace = out["trace"]
-                await env.finalize(seg_task, SimpleNamespace(traces=[trace]))
-                info = trace.info.get("craftax") or {}
-                segs_done = seg
-                achs = list(info.get("achievements") or [])
-                unlocked.update(achs)
-                best_ach = max(best_ach, len(achs))
-                best_score = max(best_score, float(trace.metrics.get("achievement_score", 0.0)))
-                max_floor = max(max_floor, int(info.get("max_floor", 0)))
-                total_turns += int(info.get("turns", 0))
-                total_deaths += len(info.get("deaths") or [])
-                ended_by = str(info.get("ended_by") or "")
-                if not info.get("continues"):
-                    break
-                parent_id = info.get("node_id")
-                state_path = info.get("state_path")
-                state_sha = info.get("state_sha256")
-                summary = info.get("summary")
-
-            board_doc = brief.open_briefs(env.config.state_dir, seed).read() if args.world_brief else {}
-            board = brief.board_of(board_doc) if args.world_brief else {"landmarks": [], "lessons": [], "milestone": ""}
-            row = {
-                "seed": seed,
-                "attempt": attempt,
-                "segments": segs_done,
-                "turns": total_turns,
-                "deaths": total_deaths,
-                "achievements": best_ach,
-                "achievement_names": sorted(unlocked),
-                "achievement_score": best_score,
-                "max_floor": max_floor,
-                "ended_by": ended_by,
-                "elapsed_s": round(time.monotonic() - t0, 1),
-                "board_version": int(board_doc.get("version", 0)) if args.world_brief else 0,
-                "board_landmarks": len(board["landmarks"]),
-                "board_lessons": len(board["lessons"]),
+        for seg in range(1, args.max_segments + 1):
+            node = {
+                "id": f"s{seed}-a{attempt}-d{seg}",
+                "parent": parent_id,
+                "depth": seg - 1,
+                "branch": 0,
+                "state_path": state_path,
+                "state_sha256": state_sha,
+                "summary": summary,
             }
-            rows.append(row)
-            with open(attempts_log, "a") as f:
-                f.write(json.dumps(row) + "\n")
-            print(
-                f"[seed={seed} att={attempt}/{args.attempts}] segs={segs_done} ach={best_ach} "
-                f"maxF={max_floor} deaths={total_deaths} end={ended_by} board=v{row['board_version']} "
-                f"({row['board_landmarks']}L/{row['board_lessons']}S) {row['elapsed_s']}s",
-                flush=True,
-            )
+            seg_task = child_task(base_task, node)
+            # Hold GPU concurrency slot only during SGLang rollouts, never while waiting on LLM judge finalize().
+            async with sem:
+                out = await env.play_segment(seg_task, player)
+            trace = out["trace"]
+            await env.finalize(seg_task, SimpleNamespace(traces=[trace]))
+            info = trace.info.get("craftax") or {}
+            segs_done = seg
+            achs = list(info.get("achievements") or [])
+            unlocked.update(achs)
+            best_ach = max(best_ach, len(achs))
+            best_score = max(best_score, float(trace.metrics.get("achievement_score", 0.0)))
+            max_floor = max(max_floor, int(info.get("max_floor", 0)))
+            total_turns += int(info.get("turns", 0))
+            total_deaths += len(info.get("deaths") or [])
+            ended_by = str(info.get("ended_by") or "")
+            if not info.get("continues"):
+                break
+            parent_id = info.get("node_id")
+            state_path = info.get("state_path")
+            state_sha = info.get("state_sha256")
+            summary = info.get("summary")
+
+        board_doc = brief.open_briefs(env.config.state_dir, seed).read() if args.world_brief else {}
+        board = brief.board_of(board_doc) if args.world_brief else {"landmarks": [], "lessons": [], "milestone": ""}
+        row = {
+            "seed": seed,
+            "attempt": attempt,
+            "segments": segs_done,
+            "turns": total_turns,
+            "deaths": total_deaths,
+            "achievements": best_ach,
+            "achievement_names": sorted(unlocked),
+            "achievement_score": best_score,
+            "max_floor": max_floor,
+            "ended_by": ended_by,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+            "board_version": int(board_doc.get("version", 0)) if args.world_brief else 0,
+            "board_landmarks": len(board["landmarks"]),
+            "board_lessons": len(board["lessons"]),
+        }
+        rows.append(row)
+        with open(attempts_log, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        print(
+            f"[seed={seed} att={attempt}/{args.attempts}] segs={segs_done} ach={best_ach} "
+            f"maxF={max_floor} deaths={total_deaths} end={ended_by} board=v{row['board_version']} "
+            f"({row['board_landmarks']}L/{row['board_lessons']}S) {row['elapsed_s']}s",
+            flush=True,
+        )
     return rows
 
 
