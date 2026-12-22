@@ -12,6 +12,7 @@ refuses one with any other coordinate, so the judge's view of the true map never
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import time
@@ -361,6 +362,17 @@ repeating earlier tries' mistakes. Torches and player-built stations from earlie
 floors, remembered landmarks stay hidden until you light them with torches.
 {text}"""
 """The system prompt's block under `world_brief_mode = "board"`."""
+
+BOARD_BLOCK_CODE_ML = """\
+WORLD MEMORY (shared across all tries on this map)
+MILESTONE and LANDMARKS are maintained automatically by the game from every try's discoveries on this map; LESSONS \
+are written by earlier tries (yours and other branches'). Every try on this map reads the same memory. Use MILESTONE \
+as the world's long-term goal (make your PLAN the next steps toward it from where you stand now), LANDMARKS for \
+permanent map places earlier tries found (you may not have seen them yet), and LESSONS to avoid repeating earlier \
+tries' mistakes. Torches and player-built stations from earlier tries are not shared; on dark floors, remembered \
+landmarks stay hidden until you light them with torches.
+{text}"""
+"""The system prompt's block under `world_brief_mode = "board"` with `world_board_code_ml = True`."""
 
 _FLOOR_PLACE = re.compile(r"\bF\s*(\d)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
 _ENCHANT_TABLE = re.compile(r"\b(?:ice|fire)?\s*enchant(?:ment|ing)?\s+table\b", re.IGNORECASE)
@@ -756,5 +768,339 @@ def apply_board_updates(
                **({"evicted": evicted} if evicted else {}), "text": text}
         return {"changed": True, "version": ver, "milestone": added_ms,
                 "landmarks": len(added_lm), "lessons": len(added_ls)}, [row]
+
+    return briefs.update(change)
+
+
+# --- code-written MILESTONE and LANDMARKS (`world_board_code_ml = True`) ----------------------
+# Code maintains MILESTONE and LANDMARKS deterministically from the union of all branches' seen maps
+# (zero hallucinations, zero branch-specific kill/inventory leakage), while the policy writes LESSONS only.
+
+# (kind, priority, per_floor_cap, cluster_radius, pinned, label)
+_CODE_LM_SPECS: dict[str, tuple[int, int, int, bool, str]] = {
+    "ladder_down":  (0, 1, 0, True,  "down-ladder"),
+    "ladder_up":    (1, 1, 0, True,  "up-ladder"),
+    "enchant_fire": (2, 2, 0, True,  "fire enchantment table"),
+    "enchant_ice":  (2, 2, 0, True,  "ice enchantment table"),
+    "necromancer":  (2, 1, 0, True,  "necromancer"),
+    "grave":        (3, 3, 0, True,  "grave"),
+    "chest":        (3, 4, 0, False, "chest"),
+    "fountain":     (4, 3, 0, False, "fountain"),
+    "diamond":      (5, 3, 2, False, "diamond vein"),
+    "sapphire":     (5, 2, 2, False, "sapphire vein"),
+    "ruby":         (5, 2, 2, False, "ruby vein"),
+    "iron":         (6, 2, 2, False, "iron vein"),
+    "coal":         (7, 2, 2, False, "coal vein"),
+    "water":        (8, 1, 2, False, "water"),
+    "lava":         (9, 1, 2, False, "lava"),
+}
+
+
+def _pack_mask(mask_2d: Any) -> str:
+    import numpy as np
+
+    arr = np.asarray(mask_2d, dtype=np.uint8).reshape(-1)
+    return base64.b64encode(np.packbits(arr).tobytes()).decode("ascii")
+
+
+def _unpack_mask(b64: str, shape: tuple[int, int]) -> Any:
+    import numpy as np
+
+    h, w = shape
+    raw = np.frombuffer(base64.b64decode(b64.encode("ascii")), dtype=np.uint8)
+    bits = np.unpackbits(raw)[: h * w]
+    return bits.reshape((h, w)).astype(bool)
+
+
+def _cluster_points(pts: list[tuple[int, int]], anchor: tuple[int, int], radius: int, limit: int) -> list[tuple[int, int]]:
+    """Rank (row, col) points nearest `anchor` (Chebyshev) and greedily drop points within `radius` of a kept one."""
+    ranked = sorted(set(pts), key=lambda rc: (max(abs(rc[0] - anchor[0]), abs(rc[1] - anchor[1])), rc[0], rc[1]))
+    picks: list[tuple[int, int]] = []
+    for r, c in ranked:
+        if radius > 0 and any(max(abs(r - a), abs(c - b)) <= radius for a, b in picks):
+            continue
+        picks.append((r, c))
+        if len(picks) >= limit:
+            break
+    return picks
+
+
+def _format_code_landmark(floor: int, kind: str, row: int, col: int) -> str:
+    from craftax_env.glyph import FLOOR_NAMES
+
+    if kind == "ladder_down" and floor + 1 < len(FLOOR_NAMES):
+        label = f"down-ladder to F{floor + 1} ({FLOOR_NAMES[floor + 1]})"
+    elif kind == "ladder_up" and floor > 0:
+        label = f"up-ladder to F{floor - 1} ({FLOOR_NAMES[floor - 1]})"
+    else:
+        label = _CODE_LM_SPECS[kind][4]
+    return f"F{floor} ({row},{col}): {label}"
+
+
+def extract_code_board_obs(
+    game: Any,
+    explored: Any,
+    *,
+    map_before: Any = None,
+    item_map_before: Any = None,
+) -> dict[str, Any]:
+    """Extract a compact, JSON-serializable snapshot of all permanent landmarks and explored cells this branch saw.
+    Pass `map_before` / `item_map_before` (from segment start) so chests opened or ores mined during this segment
+    still register as permanent map landmarks of the seed for other branches."""
+    import craftax.craftax.constants as C
+    import numpy as np
+
+    exp = np.asarray(explored, dtype=bool)
+    n_floors, h, w = exp.shape
+    maps = [np.asarray(game.state.map)]
+    imaps = [np.asarray(game.state.item_map)]
+    if map_before is not None:
+        maps.append(np.asarray(map_before))
+    if item_map_before is not None:
+        imaps.append(np.asarray(item_map_before))
+
+    block_kinds: tuple[tuple[str, tuple[int, ...]], ...] = (
+        ("enchant_fire", (C.BlockType.ENCHANTMENT_TABLE_FIRE.value,)),
+        ("enchant_ice", (C.BlockType.ENCHANTMENT_TABLE_ICE.value,)),
+        ("necromancer", (C.BlockType.NECROMANCER.value, C.BlockType.NECROMANCER_VULNERABLE.value)),
+        ("grave", (C.BlockType.GRAVE.value, C.BlockType.GRAVE2.value, C.BlockType.GRAVE3.value)),
+        ("chest", (C.BlockType.CHEST.value,)),
+        ("fountain", (C.BlockType.FOUNTAIN.value,)),
+        ("diamond", (C.BlockType.DIAMOND.value,)),
+        ("sapphire", (C.BlockType.SAPPHIRE.value,)),
+        ("ruby", (C.BlockType.RUBY.value,)),
+        ("iron", (C.BlockType.IRON.value,)),
+        ("coal", (C.BlockType.COAL.value,)),
+        ("water", (C.BlockType.WATER.value,)),
+        ("lava", (C.BlockType.LAVA.value,)),
+    )
+
+    landmarks: list[list[Any]] = []  # [floor, kind, row, col]
+    explored_b64: dict[str, str] = {}
+    for f in range(n_floors):
+        seen = exp[f]
+        if not seen.any():
+            continue
+        explored_b64[str(f)] = _pack_mask(seen)
+        up_mask = np.zeros((h, w), dtype=bool)
+        down_mask = np.zeros((h, w), dtype=bool)
+        for im in imaps:
+            imf = im[f]
+            up_mask |= imf == C.ItemType.LADDER_UP.value
+            down_mask |= np.isin(imf, [C.ItemType.LADDER_DOWN.value, C.ItemType.LADDER_DOWN_BLOCKED.value])
+        up_pts = [(int(r), int(c)) for r, c in np.argwhere(up_mask & seen)]
+        down_pts = [(int(r), int(c)) for r, c in np.argwhere(down_mask & seen)]
+        anchor = up_pts[0] if up_pts else (h // 2, w // 2)
+        for r, c in down_pts[:1]:
+            landmarks.append([f, "ladder_down", r, c])
+        for r, c in up_pts[:1]:
+            landmarks.append([f, "ladder_up", r, c])
+        for kind, vals in block_kinds:
+            _, cap, radius, _, _ = _CODE_LM_SPECS[kind]
+            bm = np.zeros((h, w), dtype=bool)
+            for m in maps:
+                bm |= np.isin(m[f], vals)
+            pts = [(int(r), int(c)) for r, c in np.argwhere(bm & seen)]
+            if not pts:
+                continue
+            # Keep up to max(cap * 3, 6) clustered patches per branch so merging with a later up-ladder anchor stays accurate
+            kept = _cluster_points(pts, anchor, radius, max(cap * 3, 6))
+            for r, c in kept:
+                landmarks.append([f, kind, r, c])
+
+    deep = max(deepest_floor(game.achievements), int(game.floor))
+    return {
+        "deepest_floor": deep,
+        "shape": [h, w],
+        "explored_b64": explored_b64,
+        "landmarks": landmarks,
+    }
+
+
+def _unexplored_hint(seen_2d: Any) -> str:
+    """Summarize % explored and the top 1-2 most unseen map quadrants on a floor (zero oracle info)."""
+    import numpy as np
+
+    seen = np.asarray(seen_2d, dtype=bool)
+    h, w = seen.shape
+    pct = int(round(100.0 * float(seen.mean())))
+    mh, mw = h // 2, w // 2
+    quads = [
+        (f"NW (rows 0-{mh - 1}, cols 0-{mw - 1})", int((~seen[:mh, :mw]).sum())),
+        (f"NE (rows 0-{mh - 1}, cols {mw}-{w - 1})", int((~seen[:mh, mw:]).sum())),
+        (f"SW (rows {mh}-{h - 1}, cols 0-{mw - 1})", int((~seen[mh:, :mw]).sum())),
+        (f"SE (rows {mh}-{h - 1}, cols {mw}-{w - 1})", int((~seen[mh:, mw:]).sum())),
+    ]
+    quads.sort(key=lambda kv: (-kv[1], kv[0]))
+    top = [name for name, cnt in quads[:2] if cnt >= max(40, (h * w) // 32)]
+    if top:
+        return f"{pct}% explored; most unseen in {', '.join(top)}"
+    return f"{pct}% explored"
+
+
+def build_code_milestone(
+    deepest: int,
+    selected_landmarks: list[tuple[int, str, int, int]],
+    explored_union: dict[int, Any],
+) -> str:
+    """Build the deterministic, world-invariant MILESTONE line (zero per-try kill/inventory/position leakage)."""
+    from craftax_env.adherence import FLOOR_ENTRY
+    from craftax_env.glyph import FLOOR_NAMES, LAST_FLOOR
+
+    if deepest >= LAST_FLOOR:
+        return f"defeat_necromancer (F{LAST_FLOOR} {FLOOR_NAMES[LAST_FLOOR]}): destroy graves and defeat the Necromancer on F{LAST_FLOOR}."
+    target_fl = deepest + 1
+    goal = FLOOR_ENTRY[target_fl] if target_fl < len(FLOOR_ENTRY) else f"enter_floor_{target_fl}"
+    target_name = FLOOR_NAMES[target_fl] if target_fl < len(FLOOR_NAMES) else f"Floor {target_fl}"
+    down_by_fl = {f: f"F{f} ({r},{c})" for f, k, r, c in selected_landmarks if k == "ladder_down"}
+    cur_loc = down_by_fl.get(deepest)
+
+    if deepest == 0:
+        if cur_loc:
+            return f"{goal} (F1 {target_name}): open F0 down-ladder is at {cur_loc} — stand on it and DESCEND when ready."
+        hint = _unexplored_hint(explored_union[0]) if 0 in explored_union else "0% explored"
+        return f"{goal} (F1 {target_name}): F0 down-ladder not seen yet ({hint}) — explore unseen F0 ground to find it and DESCEND."
+
+    prev_steps = [down_by_fl.get(f, f"F{f} down-ladder (unseen)") for f in range(deepest)]
+    route = " -> ".join(prev_steps)
+    kills_note = " (8 kills/floor on F1+)" if deepest >= 2 else ""
+    if cur_loc:
+        return (f"{goal} (F{target_fl} {target_name}): via {route}{kills_note} to F{deepest}; "
+                f"kill 8 monsters on F{deepest} to open down-ladder at {cur_loc}, then DESCEND.")
+    hint = _unexplored_hint(explored_union[deepest]) if deepest in explored_union else "0% explored"
+    return (f"{goal} (F{target_fl} {target_name}): via {route}{kills_note} to F{deepest}; "
+            f"kill 8 monsters on F{deepest} and find F{deepest}'s down-ladder ({hint}; light dark rooms with torches), then DESCEND.")
+
+
+def merge_code_board(
+    prev_state: dict[str, Any] | None,
+    obs_list: list[dict[str, Any]],
+    *,
+    max_landmarks: int = 24,
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Merge branch observations into persisted `code_state` and render (milestone, landmarks, new_code_state)."""
+    import numpy as np
+
+    prev = prev_state if isinstance(prev_state, dict) else {}
+    shape_raw = prev.get("shape") or next((o.get("shape") for o in obs_list if o.get("shape")), [48, 48])
+    shape = (int(shape_raw[0]), int(shape_raw[1]))
+    h, w = shape
+
+    deepest = int(prev.get("deepest_floor", 0))
+    explored_union: dict[int, Any] = {}
+    for fk, b64 in (prev.get("explored_b64") or {}).items():
+        explored_union[int(fk)] = _unpack_mask(b64, shape)
+
+    raw_pts: dict[tuple[int, str], set[tuple[int, int]]] = {}
+    for entry in (prev.get("raw_landmarks") or []):
+        if len(entry) == 4 and entry[1] in _CODE_LM_SPECS:
+            raw_pts.setdefault((int(entry[0]), str(entry[1])), set()).add((int(entry[2]), int(entry[3])))
+
+    for obs in obs_list:
+        if not isinstance(obs, dict):
+            continue
+        deepest = max(deepest, int(obs.get("deepest_floor", 0)))
+        for fk, b64 in (obs.get("explored_b64") or {}).items():
+            f = int(fk)
+            m = _unpack_mask(b64, shape)
+            explored_union[f] = m if f not in explored_union else (explored_union[f] | m)
+        for entry in (obs.get("landmarks") or []):
+            if len(entry) == 4 and entry[1] in _CODE_LM_SPECS:
+                raw_pts.setdefault((int(entry[0]), str(entry[1])), set()).add((int(entry[2]), int(entry[3])))
+
+    floors_present = sorted(set(explored_union.keys()) | {f for f, _ in raw_pts})
+    anchors: dict[int, tuple[int, int]] = {}
+    for f in floors_present:
+        ups = sorted(raw_pts.get((f, "ladder_up"), ()))
+        anchors[f] = ups[0] if ups else (h // 2, w // 2)
+
+    # Per-floor clustered selection (and compact raw_landmarks persistence)
+    candidates: list[tuple[int, str, int, int, int, bool, int]] = []  # (floor, kind, r, c, prio, pinned, rank_in_kind)
+    compact_raw: list[list[Any]] = []
+    for f in floors_present:
+        anchor = anchors[f]
+        for kind, (prio, cap, radius, pinned, _) in _CODE_LM_SPECS.items():
+            pts = list(raw_pts.get((f, kind), ()))
+            if not pts:
+                continue
+            kept_raw = _cluster_points(pts, anchor, radius, max(cap * 3, 6))
+            for r, c in kept_raw:
+                compact_raw.append([f, kind, r, c])
+            for rank_i, (r, c) in enumerate(kept_raw[:cap]):
+                candidates.append((f, kind, r, c, prio, pinned, rank_i))
+
+    # Enforce global max_landmarks: keep all pinned items first, then high-value (prio<=5) & deeper floors before common resources
+    if len(candidates) > max_landmarks:
+        by_keep = sorted(
+            candidates,
+            key=lambda x: (not x[5], x[4] >= 6, -x[0], x[4], x[6], x[2], x[3]),
+        )
+        candidates = by_keep[:max_landmarks]
+
+    # Render ordered cleanly by (floor, priority, row, col)
+    candidates.sort(key=lambda x: (x[0], x[4], x[2], x[3]))
+    selected = [(f, kind, r, c) for f, kind, r, c, _, _, _ in candidates]
+    landmark_lines = [_format_code_landmark(f, kind, r, c) for f, kind, r, c in selected]
+    milestone = build_code_milestone(deepest, selected, explored_union)
+
+    new_state = {
+        "deepest_floor": deepest,
+        "shape": [h, w],
+        "explored_b64": {str(f): _pack_mask(explored_union[f]) for f in sorted(explored_union)},
+        "raw_landmarks": compact_raw,
+    }
+    return milestone, landmark_lines, new_state
+
+
+def apply_code_board_updates(
+    briefs: JsonFile,
+    *,
+    obs_list: list[dict[str, Any]],
+    lessons: list[str] = (),
+    limits: BoardLimits = BoardLimits(),
+    node: str | None = None,
+) -> dict[str, Any]:
+    """Deterministically update MILESTONE and LANDMARKS from `obs_list` and merge approved `lessons` under lock."""
+    def change(doc: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        board = board_of(doc)
+        old_ms = board["milestone"]
+        old_lms = list(board["landmarks"])
+        prev_state = doc.get("code_state")
+        new_ms, new_lms, new_state = (
+            merge_code_board(prev_state, obs_list, max_landmarks=limits.max_landmarks)
+            if obs_list else (old_ms, old_lms, prev_state)
+        )
+        added_ls: list[str] = []
+        evicted: list[str] = []
+        for ls in lessons:
+            if _lesson_dup(ls, board["lessons"]):
+                continue
+            board["lessons"].append(ls)
+            added_ls.append(ls)
+            while len(board["lessons"]) > limits.max_lessons:
+                evicted.append(f"lesson:{board['lessons'].pop(0)}")
+
+        ms_changed = bool(obs_list) and new_ms != old_ms
+        lms_changed = bool(obs_list) and new_lms != old_lms
+        state_changed = bool(obs_list) and new_state != prev_state
+        if obs_list:
+            board["milestone"] = new_ms
+            board["landmarks"] = new_lms
+            doc["code_state"] = new_state
+
+        if not (ms_changed or lms_changed or added_ls):
+            return {"changed": state_changed, "version": int(doc.get("version", 0)),
+                    "milestone": False, "landmarks": 0, "lessons": 0}, []
+
+        ver = int(doc.get("version", 0)) + 1
+        text = render_board(board)
+        doc.update(board=board, text=text, version=ver, node=node, at=time.time())
+        added_lms = [x for x in new_lms if x not in old_lms]
+        row = {"version": ver, "node": node, "code_ml": True,
+               "milestone": new_ms if ms_changed else None,
+               "landmarks_added": added_lms, "lessons_added": added_ls,
+               **({"evicted": evicted} if evicted else {}), "text": text}
+        return {"changed": True, "version": ver, "milestone": ms_changed,
+                "landmarks": len(added_lms), "lessons": len(added_ls)}, [row]
 
     return briefs.update(change)

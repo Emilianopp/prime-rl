@@ -715,3 +715,127 @@ def test_board_lessons_fifo_try_state_stripped_and_fountain_cap(tmp_path):
     assert clean is None and "at most 2" in why
     clean, _, why = brief.check_board_landmark("F0 (3,3): young plant (just planted)", [], seen, "", limits=limits)
     assert clean is None and "planted" in why
+
+
+def test_world_board_code_ml_multi_branch_and_lessons_only(tmp_path, monkeypatch):
+    """world_board_code_ml=True: code deterministically maintains MILESTONE and LANDMARKS from the union of all
+    branches' seen maps (including chests opened / ores mined during a segment, monotonic deepest floor, pinned
+    ladders/enchantment tables, and migration from old policy boards), while the policy writes LESSONS only."""
+    import craftax.craftax.constants as C
+
+    # 1. Lessons-only prompt & parser (also backwards-compatible with resumed checkpoints emitting MILESTONE/LANDMARK)
+    req = segments.board_write_request("", has_milestone=False, next_floor="enter_dungeon", code_ml=True)
+    assert "MILESTONE and LANDMARKS are maintained automatically" in req
+    assert "LESSON:" in req
+    assert segments.read_board_write("<memory>\nLESSON: Watch for skeleton archers.\n</memory>", lessons_only=True) == {
+        "milestone": "", "landmark": "", "lesson": "Watch for skeleton archers.",
+    }
+    assert segments.read_board_write(
+        "<memory>\nMILESTONE: enter_dungeon: ignored\nLANDMARK: F0 (5,5): ignored\nLESSON: Orcs hit hard.\n</memory>",
+        lessons_only=True,
+    ) == {"milestone": "", "landmark": "", "lesson": "Orcs hit hard."}
+    assert segments.read_board_write("<memory>\nLESSON: none\n</memory>", lessons_only=True) == {
+        "milestone": "", "landmark": "", "lesson": "",
+    }
+    assert segments.read_board_write("<memory>\nLANDMARK: F0 (5,5): coal\n</memory>", lessons_only=True) is None
+
+    # 2. Extract + merge across synthetic F0/F1/F2/F3 branches, including opened chest via map_before and migration
+    game = glyph.CraftaxGame(7, None)
+    bmap_start = np.array(game.state.map, copy=True)
+    imap_start = np.array(game.state.item_map, copy=True)
+    # Plant a chest on F1 at (10,12) at start, then simulate opening it before segment end
+    bmap_start[1, 10, 12] = C.BlockType.CHEST.value
+    bmap_start[1, 14, 14] = C.BlockType.FOUNTAIN.value
+    bmap_start[2, 20, 22] = C.BlockType.DIAMOND.value
+    bmap_start[3, 18, 19] = C.BlockType.ENCHANTMENT_TABLE_ICE.value
+    # Clear procedural ladders on F1..F3 before planting deterministic test ladders
+    imap_start[1:4] = C.ItemType.NONE.value
+    imap_start[1, 5, 5] = C.ItemType.LADDER_UP.value
+    imap_start[1, 25, 25] = C.ItemType.LADDER_DOWN_BLOCKED.value
+    imap_start[2, 6, 6] = C.ItemType.LADDER_UP.value
+    imap_start[2, 30, 30] = C.ItemType.LADDER_DOWN_BLOCKED.value
+    imap_start[3, 8, 8] = C.ItemType.LADDER_UP.value
+
+    bmap_end = np.array(bmap_start, copy=True)
+    bmap_end[1, 10, 12] = C.BlockType.PATH.value  # chest opened during segment!
+    game.state = game.state.replace(map=bmap_end, item_map=imap_start)
+
+    exp_a = np.zeros(bmap_start.shape, dtype=bool)
+    exp_a[0, :24, :24] = True
+    exp_a[1, 4:16, 4:16] = True  # sees F1 up-ladder, opened chest, fountain (NOT F1 down-ladder yet)
+    game.achievements = ["enter_dungeon"]
+    obs_a = brief.extract_code_board_obs(game, exp_a, map_before=bmap_start, item_map_before=imap_start)
+
+    # Pre-seed an old policy-written step_200 board with junk landmark + valid lesson -> migration must replace
+    # milestone & landmarks cleanly while preserving existing lessons!
+    bf = brief.open_briefs(str(tmp_path), 77)
+    brief.apply_board_updates(
+        bf,
+        milestone="enter_gnomish_mines: old policy milestone",
+        landmarks=["F0 (1,1): water fountain"],
+        lessons=["Orcs hit hard; heal above 6 HP before fighting."],
+        node="pre",
+    )
+    r1 = brief.apply_code_board_updates(bf, obs_list=[obs_a], limits=brief.BoardLimits(max_landmarks=16, max_lessons=8), node="n1")
+    assert r1["changed"] and r1["milestone"]
+    b1 = brief.board_of(bf.read())
+    assert b1["milestone"].startswith("enter_gnomish_mines (F2 Gnomish Mines):")
+    assert "F1's down-ladder" in b1["milestone"] and "most unseen in" in b1["milestone"]
+    assert any("F1 (10,12): chest" in x for x in b1["landmarks"])  # opened chest captured via map_before!
+    assert any("F1 (14,14): fountain" in x for x in b1["landmarks"])
+    assert not any("water fountain" in x for x in b1["landmarks"])  # junk replaced
+    assert b1["lessons"] == ["Orcs hit hard; heal above 6 HP before fighting."]  # existing lessons preserved
+
+    # Branch B reaches F3 (sees F1/F2 down-ladders, F2 diamond, F3 ice enchant table, F3 up-ladder)
+    exp_b = np.zeros(bmap_start.shape, dtype=bool)
+    exp_b[1, 24:27, 24:27] = True
+    exp_b[2, 5:32, 5:32] = True
+    exp_b[3, 7:21, 7:21] = True
+    game.achievements = ["enter_dungeon", "enter_gnomish_mines", "enter_sewers"]
+    obs_b = brief.extract_code_board_obs(game, exp_b, map_before=bmap_start, item_map_before=imap_start)
+    brief.apply_code_board_updates(bf, obs_list=[obs_b], limits=brief.BoardLimits(max_landmarks=8, max_lessons=8), node="n2")
+    b2 = brief.board_of(bf.read())
+    assert b2["milestone"].startswith("enter_vault (F4 Vaults):")
+    assert "F1 (25,25)" in b2["milestone"] and "F2 (30,30)" in b2["milestone"]
+    # Pinned ladders + F3 ice enchantment table survive tight max_landmarks=8
+    assert any("F3 (18,19): ice enchantment table" in x for x in b2["landmarks"])
+    assert any("F2 (30,30): down-ladder" in x for x in b2["landmarks"])
+    assert len(b2["landmarks"]) <= 8
+
+    # Later Branch C on F0 must NEVER regress deepest_floor / milestone back to enter_dungeon!
+    exp_c = np.zeros(bmap_start.shape, dtype=bool)
+    exp_c[0, 20:28, 20:28] = True
+    game.achievements = []
+    obs_c = brief.extract_code_board_obs(game, exp_c)
+    brief.apply_code_board_updates(bf, obs_list=[obs_c], limits=brief.BoardLimits(max_landmarks=8, max_lessons=8), node="n3")
+    b3 = brief.board_of(bf.read())
+    assert b3["milestone"].startswith("enter_vault (F4 Vaults):")
+
+    # 3. End-to-end CraftaxEnv: LESSON: none skips LLM board judge while STILL updating code milestone + landmarks!
+    board_calls = []
+
+    async def fail_board_judge(self, *a, **kw):
+        board_calls.append(1)
+        raise AssertionError("Board judge must not be called when all branches answer LESSON: none")
+
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fail_board_judge)
+    task, env = make(
+        tmp_path / "env_cml",
+        segment_turns=2, code_facts=True, notes_findings=False, notes_state=True,
+        notes_judge="code", judge=CrafterJudgeConfig(model="stub"), judge_mode="group", judge_group_size=1,
+        trajectory_weight=0.0, world_brief=True, world_brief_mode="board",
+        world_board_judge=True, world_board_code_ml=True,
+        world_board_max_landmarks=24, world_board_max_lessons=12,
+        memory_writer="policy", write_weight=0.25, write_penalty=0.25, write_repeat_penalty=0.05,
+        plan_brief=True, plan_next=True,
+    )
+    seed = int(task.data.info["seed"])
+    p_none = BoardWritingPlayer("<memory>\nLESSON: none\n</memory>")
+    out = asyncio.run(env.play_segment(task, p_none))
+    assert "MILESTONE and LANDMARKS are maintained automatically" in p_none.received[-1]
+    assert "code_board_obs" in out
+    asyncio.run(env.finalize(task, SimpleNamespace(traces=[out["trace"]])))
+    assert len(board_calls) == 0
+    b_env = brief.board_of(brief.open_briefs(env.config.state_dir, seed).read())
+    assert b_env["milestone"].startswith("enter_dungeon (F1 Dungeon):")
+    assert out["trace"].rewards["write"] == 0.0

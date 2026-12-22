@@ -383,6 +383,39 @@ BOARD_WRITE_RETRY = """\
 MEMORY, still: the game could not read your memory reply ({why}). Write your reply inside <memory>...</memory> \
 using the headers MILESTONE:, LANDMARK:, and LESSON: ("keep" and "none" are allowed). No <action> tag."""
 
+BOARD_EXAMPLE_LESSON_F0 = (
+    "LESSON: zombies near F0 (27,15) killed me at night when unarmed; craft a sword before fighting."
+)
+BOARD_EXAMPLE_LESSON_BELOW = (
+    "LESSON: orcs on F1 hit hard; engage only with a stone sword and HP>=6, and drink first."
+)
+BOARD_WRITE_PROMPT_LESSONS_ONLY = """\
+MEMORY. One more reply before the next segment, and again not a game turn: no action will be played. Your notes \
+serve only your own next segment; what you write here updates this world's SHARED WORLD MEMORY, which every later \
+try on THIS map reads at its start. MILESTONE and LANDMARKS are maintained automatically by the game — do NOT write \
+them here. A reviewer who sees the whole map scores your LESSON (0-3) and only grounded, new, useful lessons enter \
+the shared memory. Answering "none" is normal and costs nothing; invented places, false claims, or repeating existing \
+lessons count against you.
+
+Write at most ONE line for LESSON with what THIS segment newly learned (do NOT repeat anything already in WORLD MEMORY below):
+LESSON: at most ONE concise world/floor lesson learned from what actually happened in this segment (a hazard, \
+combat/survival lesson, blocked route or lava/water barrier workaround, or what worked here), or "none". Do NOT \
+repeat basic game rules already in CONFIRMED RULES, general filler, or invented turn counts.
+
+WORLD MEMORY now:
+{board}
+
+An example from a different game (do not copy its places or facts):
+<memory>
+{example}
+</memory>
+
+Reply with <memory>...</memory> only, no <action> tag."""
+
+BOARD_WRITE_RETRY_LESSONS_ONLY = """\
+MEMORY, still: the game could not read your memory reply ({why}). Write your reply inside <memory>...</memory> \
+using the header LESSON: ("none" is allowed). No <action> tag."""
+
 
 def board_write_request(
     board_text: str,
@@ -390,8 +423,14 @@ def board_write_request(
     has_milestone: bool,
     next_floor: str | None = None,
     open_tools: list[str] | tuple[str, ...] | None = None,
+    code_ml: bool = False,
 ) -> str:
     """The per-segment single-world memory update request (`world_brief_mode = "board"`)."""
+    if code_ml:
+        return BOARD_WRITE_PROMPT_LESSONS_ONLY.format(
+            board=board_text.strip() if board_text and board_text.strip() else "(none yet)",
+            example=BOARD_EXAMPLE_LESSON_F0 if next_floor == "enter_dungeon" else BOARD_EXAMPLE_LESSON_BELOW,
+        )
     if open_tools is None:
         tools = ", or of a main tool not unlocked yet"
     elif open_tools:
@@ -407,9 +446,15 @@ def board_write_request(
     )
 
 
-def read_board_write(content: str | None, reasoning: str | None = None) -> dict[str, str | None] | None:
+def read_board_write(
+    content: str | None,
+    reasoning: str | None = None,
+    *,
+    lessons_only: bool = False,
+) -> dict[str, str | None] | None:
     """Parse `<memory>` delta reply -> {"milestone": str, "landmark": str, "lesson": str} ("" for keep/none),
-    or None if no recognized slot header appeared at all (unreadable)."""
+    or None if no recognized slot header appeared at all (unreadable). With `lessons_only=True`, only LESSON is
+    required (MILESTONE/LANDMARK lines, if still emitted by a resumed checkpoint, are ignored)."""
     text = content or ""
     if not text.strip() and reasoning:
         text = reasoning
@@ -434,6 +479,11 @@ def read_board_write(content: str | None, reasoning: str | None = None) -> dict[
                 out[key] = val
         elif current is not None and not out[current]:
             out[current] = line.lstrip("-* ").strip()
+    if lessons_only:
+        if out["lesson"] is None:
+            return None
+        v = out["lesson"].strip()
+        return {"milestone": "", "landmark": "", "lesson": "" if (not v or _NONE.match(v)) else v}
     if all(v is None for v in out.values()):
         return None
     cleaned: dict[str, str | None] = {}

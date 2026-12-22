@@ -65,7 +65,10 @@ from craftax_env.segments import (
     read_write,
     BOARD_EXAMPLE_BELOW,
     BOARD_EXAMPLE_F0,
+    BOARD_EXAMPLE_LESSON_BELOW,
+    BOARD_EXAMPLE_LESSON_F0,
     BOARD_WRITE_RETRY,
+    BOARD_WRITE_RETRY_LESSONS_ONLY,
     board_write_request,
     WRITE_EXAMPLE_BRIEF,
     WRITE_EXAMPLE_RULE,
@@ -457,6 +460,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_judge: bool = True
     """world_brief_mode = "board": call the LLM judge (`check_board`) to filter proposed updates; when False,
     admit candidates that pass deterministic `brief.py` checks without any LLM judge call (autonomous eval mode)."""
+    world_board_code_ml: bool = False
+    """world_brief_mode = "board": code deterministically maintains MILESTONE and LANDMARKS from all branches' seen
+    maps (`brief.apply_code_board_updates`), while the policy writes LESSONS only."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -795,6 +801,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("notes_state needs code_facts")
         if self.world_brief_mode == "board" and not self.world_brief:
             raise ValueError('world_brief_mode = "board" needs world_brief')
+        if self.world_board_code_ml and not (self.world_brief and self.world_brief_mode == "board"):
+            raise ValueError('world_board_code_ml needs world_brief and world_brief_mode = "board"')
         if self.trajectory_plan_choice and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_plan_choice needs trajectory_weight > 0")
         if self.trajectory_notes_grade and (self.trajectory_weight <= 0) and not self.trajectory_keep:
@@ -1294,15 +1302,20 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         ])
         furthest = max(writes, key=lambda w: (int(w.get("floor") or 0), len(w.get("achievements") or [])))
         reached = set(furthest.get("achievements") or [])
-        sample_places = set(brief._PLACE.findall(BOARD_EXAMPLE_F0)) | set(brief._PLACE.findall(BOARD_EXAMPLE_BELOW))
+        sample_examples = (
+            (BOARD_EXAMPLE_LESSON_F0, BOARD_EXAMPLE_LESSON_BELOW) if cfg.world_board_code_ml
+            else (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+        )
+        sample_places = set().union(*(set(brief._PLACE.findall(ex)) for ex in sample_examples))
         sample_ms = tuple(
-            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            v for ex in sample_examples
             if (v := brief._line(ex, "MILESTONE").strip()) and v.lower() not in ("keep", "none")
         )
         sample_ls = tuple(
-            v for ex in (BOARD_EXAMPLE_F0, BOARD_EXAMPLE_BELOW)
+            v for ex in sample_examples
             if (v := brief._line(ex, "LESSON").strip()) and v.lower() not in ("keep", "none")
         )
+        code_obs_list = [o for i in infos if isinstance((o := i.get("code_board_obs")), dict)] if cfg.world_board_code_ml else []
         seen_places = set(brief._PLACE.findall(seen))
         played = max(int(i.get("turns_lost_of") or 0) for i in infos) or 10 ** 6
         game_text = "\n".join([
@@ -1314,6 +1327,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         ask_items: list[tuple[str, int, str, str]] = []
         counts = {"milestone": 0, "landmark": 0, "lesson": 0}
         prefix = {"milestone": "M", "landmark": "L", "lesson": "S"}
+        active_kinds = ("lesson",) if cfg.world_board_code_ml else ("milestone", "landmark", "lesson")
         for b, w in enumerate(writes):
             if not w or w.get("mode") != "board":
                 out.append({"mode": "board", "slots": {}, "score": 0.0})
@@ -1326,6 +1340,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             slots_out: dict[str, dict[str, Any]] = {}
             branch_floor = int(w.get("floor") or 0)
             for kind in ("milestone", "landmark", "lesson"):
+                if kind not in active_kinds:
+                    slots_out[kind] = {"state": "keep" if kind == "milestone" else "none", "score": 0}
+                    continue
                 r = slots_in.get(kind) or {"state": "keep" if kind == "milestone" else "none", "score": 0}
                 res = {k: r.get(k) for k in ("state", "score", "why", "text") if r.get(k) is not None}
                 if r.get("state") == "candidate":
@@ -1353,12 +1370,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 slots_out[kind] = res
             out.append({"mode": "board", "slots": slots_out, "score": 0.0})
 
+        win_ms: str | None = None
+        win_lms: list[str] = []
+        win_lss: list[str] = []
         if ask_items:
             if not cfg.world_board_judge:
-                win_ms: str | None = None
                 win_ms_id: str | None = None
-                win_lms: list[str] = []
-                win_lss: list[str] = []
                 entered_ids: set[str] = set()
                 for iid, _, kind, clean in ask_items:
                     if kind == "milestone" and win_ms is None:
@@ -1392,12 +1409,6 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         state="code_admitted", score=0.5, entered=entered, passes=True,
                         why="admitted by deterministic code checks (world_board_judge=false)",
                     )
-                if win_ms or win_lms or win_lss:
-                    await asyncio.to_thread(
-                        brief.apply_board_updates, briefs_file,
-                        milestone=win_ms, landmarks=win_lms, lessons=win_lss,
-                        reached=reached, names=names, limits=limits, node=node,
-                    )
             else:
                 checked = await check_board(judge, infos, ask_items, cur_text, min_score=cfg.world_board_min_score,
                                             gate=gate, price=price, costs=costs, effort=effort)
@@ -1406,9 +1417,6 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         out[b]["slots"][kind].update(state="unjudged", score=0.0, why="the judge's check failed")
                 else:
                     by_id, best_ms_id = checked
-                    win_ms = None
-                    win_lms = []
-                    win_lss = []
                     # Select highest-quality distinct landmarks/lessons to persist (at most 2 per kind per group call so
                     # one step of similar sibling branches cannot flood all 6 slots at once). All passing siblings still
                     # receive their full order-invariant reward below.
@@ -1450,12 +1458,19 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             res.update(state="judged", score=-float(cfg.write_penalty), entered=False, **v)
                         else:
                             res.update(state="judged", score=-float(cfg.write_repeat_penalty), entered=False, **v)
-                    if win_ms or win_lms or win_lss:
-                        await asyncio.to_thread(
-                            brief.apply_board_updates, briefs_file,
-                            milestone=win_ms, landmarks=win_lms, lessons=win_lss,
-                            reached=reached, names=names, limits=limits, node=node,
-                        )
+
+        if cfg.world_board_code_ml:
+            if code_obs_list or win_lss:
+                await asyncio.to_thread(
+                    brief.apply_code_board_updates, briefs_file,
+                    obs_list=code_obs_list, lessons=win_lss, limits=limits, node=node,
+                )
+        elif win_ms or win_lms or win_lss:
+            await asyncio.to_thread(
+                brief.apply_board_updates, briefs_file,
+                milestone=win_ms, landmarks=win_lms, lessons=win_lss,
+                reached=reached, names=names, limits=limits, node=node,
+            )
 
         for row in out:
             if (row.get("board") or {}).get("state") == "unreadable":
@@ -1474,7 +1489,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
         cfg, shared = self.config, infos[0]["trajectory"]
         writes = [i.get("write") or {} for i in infos]
-        if not any(writes):
+        if not any(writes) and not (cfg.world_board_code_ml and any(i.get("code_board_obs") for i in infos)):
             return None
         if cfg.world_brief and cfg.world_brief_mode == "board" and "brief" in shared and not cfg.rule_book:
             return await self._check_board_writes(infos, writes, gate=gate, price=price, costs=costs)
@@ -2020,11 +2035,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{note}")
         # world_brief: this world's long-term goal / collaborative board, the same text for every branch of its tree
         brief_start = None
+        map_start = item_map_start = None
         if segmented and cfg.world_brief:
             brief_start = await asyncio.to_thread(brief.open_briefs(cfg.state_dir, seed).read)
             if brief_start["text"]:
-                tpl = brief.BOARD_BLOCK if cfg.world_brief_mode == "board" else brief.BLOCK
+                tpl = (brief.BOARD_BLOCK_CODE_ML if cfg.world_board_code_ml else brief.BOARD_BLOCK) if cfg.world_brief_mode == "board" else brief.BLOCK
                 task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{tpl.format(text=brief_start['text'])}")
+            if cfg.world_brief_mode == "board" and cfg.world_board_code_ml:
+                map_start = np.array(game.state.map, copy=True)
+                item_map_start = np.array(game.state.item_map, copy=True)
 
         def rules_fire(reply: int) -> list[str]:
             """rule_book: the rules whose trigger just became true and that this branch is shown, added to the
@@ -2489,6 +2508,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         has_milestone=bool(cur_board["milestone"]),
                         next_floor=next((a for a in FLOOR_ENTRY[1:] if a not in game.achievements), None),
                         open_tools=brief.open_main_steps(game.achievements),
+                        code_ml=cfg.world_board_code_ml,
                     )
                     limit = cfg.player.max_total_tokens
                     room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
@@ -2504,12 +2524,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                 notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
 
                             def parse_board(content: str | None, thinking: str | None) -> dict[str, Any]:
-                                got = read_board_write(content, thinking)
+                                got = read_board_write(content, thinking, lessons_only=cfg.world_board_code_ml)
                                 base = {"mode": "board", "asked": {"board": True}, "raw": (content or "")[:2000],
                                         "from": sampled_before_write}
                                 if got is None:
-                                    return {**base, "board": {"state": "unreadable", "score": -1,
-                                                              "why": "no MILESTONE, LANDMARK, or LESSON header"},
+                                    why = "no LESSON header" if cfg.world_board_code_ml else "no MILESTONE, LANDMARK, or LESSON header"
+                                    return {**base, "board": {"state": "unreadable", "score": -1, "why": why},
                                             "slots": {}}
                                 slots = {}
                                 for k in ("milestone", "landmark", "lesson"):
@@ -2524,7 +2544,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             limit = cfg.player.max_total_tokens
                             room = None if limit is None else limit - interaction.trace.num_total_tokens - 512
                             if cfg.write_retry and write_info["board"].get("state") == "unreadable" and (room is None or room >= 256):
-                                again = BOARD_WRITE_RETRY.format(why=write_info["board"]["why"])
+                                retry_tpl = BOARD_WRITE_RETRY_LESSONS_ONLY if cfg.world_board_code_ml else BOARD_WRITE_RETRY
+                                again = retry_tpl.format(why=write_info["board"]["why"])
                                 async with _turn_sampling(interaction, cfg.write_max_tokens if room is None else min(cfg.write_max_tokens, room)):
                                     reply = await interaction.turn(again)
                                 if reply.terminated:
@@ -2775,9 +2796,15 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if write_info is not None:
             # places: the KNOWN PLACES and event log its notes turn showed (what a brief of this branch may name)
             write_info.update(facts=seg_facts, achievements=sorted(game.achievements), floor=int(game.floor), places=facts or "")
+        code_board_obs = (
+            brief.extract_code_board_obs(game, explored, map_before=map_start, item_map_before=item_map_start)
+            if (segmented and self.board_writes_on() and cfg.world_board_code_ml and explored is not None)
+            else None
+        )
         info = {
             **({"rules": rules_done} if rules_done is not None else {}),
             **({"write": write_info} if write_info is not None else {}),
+            **({"code_board_obs": code_board_obs} if code_board_obs is not None else {}),
             "achievements": achievements,
             "unlocked_at": unlocked_at,
             "turns": turns,
