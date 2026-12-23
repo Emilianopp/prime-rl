@@ -358,16 +358,41 @@ def ladder_kills(game: Any) -> list[int]:
     return [0] + [min(k, need) for k in killed[1:]]
 
 
+def open_seen_ladder_dist(game: Any, explored: np.ndarray, floor: int) -> int | None:
+    """Manhattan distance from the player to an OPEN, SEEN down-ladder on `floor` (None if on another floor,
+    locked, or unseen). Used by `depth_ladder_points` so moving toward an open ladder is paid deterministically."""
+    import craftax.craftax.constants as C
+
+    if int(game.floor) != int(floor) or floor < 0 or floor >= len(explored) - 1:
+        return None
+    if floor >= 1 and int(np.asarray(game.state.monsters_killed[floor])) < int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL):
+        return None
+    items = np.asarray(game.state.item_map[floor])
+    mask = (items == C.ItemType.LADDER_DOWN.value) & np.asarray(explored[floor], dtype=bool)
+    pts = np.argwhere(mask)
+    if len(pts) == 0:
+        return None
+    pr, pc = map(int, game.position)
+    return int(min(abs(int(r) - pr) + abs(int(c) - pc) for r, c in pts))
+
+
 def depth_points(kills_start: list[int], kills_end: list[int], floor_start: int, floor_end: int, max_floor: int,
-                 descent_points: float = 4.0, reach_points: float = 2.0) -> tuple[float, dict[str, float]]:
+                 descent_points: float = 4.0, reach_points: float = 2.0,
+                 ladder_delta: float = 0.0, ladder_points: float = 0.0) -> tuple[float, dict[str, float]]:
     """(points, parts) of one segment's steps toward the next floor, from the game's state (the `depth` term):
     `kills` = the rise of every floor's ladder count (ladder_kills), `ended_deeper` = floors it ends below where it
-    started, `reached_deeper` = floors it reached below its start but does not end on (it died or climbed back)."""
+    started, `reached_deeper` = floors it reached below its start but does not end on (it died or climbed back),
+    plus optional `ladder_approach` (when `ladder_points > 0` and still on the same floor)."""
     kills = sum(max(b - a, 0) for a, b in zip(kills_start, kills_end))
     ended = max(int(floor_end) - int(floor_start), 0)
     reached = max(int(max_floor) - int(floor_start), 0) - ended
     parts = {"kills": float(kills), "ended_deeper": float(ended), "reached_deeper": float(max(reached, 0))}
-    return parts["kills"] + descent_points * parts["ended_deeper"] + reach_points * parts["reached_deeper"], parts
+    total = parts["kills"] + descent_points * parts["ended_deeper"] + reach_points * parts["reached_deeper"]
+    if ladder_points > 0.0:
+        approach = min(1.0, max(0.0, float(ladder_delta) / 10.0)) if (ended == 0 and reached == 0 and int(floor_end) == int(floor_start)) else 0.0
+        parts["ladder_approach"] = round(approach, 4)
+        total += ladder_points * approach
+    return total, parts
 
 
 def standing_depth(game: Any) -> float:

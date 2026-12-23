@@ -256,6 +256,7 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         world_board_max_lessons=args.max_lessons,
         world_board_judge=bool(args.world_board_judge),
         world_board_code_ml=bool(getattr(args, "world_board_code_ml", 0)),
+        world_board_freeze_lessons=bool(getattr(args, "freeze_lessons", 0)),
         memory_writer="policy" if args.world_brief else "judge",
         write_weight=0.5 if args.world_brief else 0.0,
         write_penalty=0.25,
@@ -401,10 +402,34 @@ def summarize(all_rows: list[dict[str, Any]], attempts: int) -> dict[str, Any]:
     }
 
 
+def seed_oracle_lessons(state_dir: str, seeds: list[int], lessons: list[str]) -> int:
+    """Pre-seed every world's board with oracle `lessons` before attempt 1 (no-op if the board file already exists)."""
+    seeded = [str(x).strip() for x in lessons if str(x).strip()]
+    count = 0
+    for seed in seeds:
+        bf = brief.open_briefs(state_dir, int(seed))
+        if not os.path.exists(bf.path):
+            board = {"milestone": "", "landmarks": [], "lessons": list(seeded)}
+            text = brief.render_board(board)
+
+            def _init(doc: dict[str, Any], b: dict[str, Any] = board, t: str = text) -> tuple[bool, list[dict[str, Any]]]:
+                doc.update(version=1, board=b, text=t, at=time.time())
+                return True, [{"event": "seed_oracle", "lessons": len(b["lessons"]), "text": t}]
+
+            bf.update(_init)
+            count += 1
+    return count
+
+
 async def main_async(args: argparse.Namespace) -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     env = build_env(args, args.out_dir)
     tasks = list(CraftaxTaskset(env.config.taskset).load())
+    if args.world_brief and getattr(args, "seed_lessons_file", ""):
+        with open(args.seed_lessons_file) as f:
+            seeded = json.load(f)
+        n_seeded = seed_oracle_lessons(env.config.state_dir, [int(t.data.info["seed"]) for t in tasks], seeded)
+        print(f"[eval_linear] pre-seeded {len(seeded)} oracle lessons for {n_seeded}/{len(tasks)} worlds from {args.seed_lessons_file}", flush=True)
     attempts_log = os.path.join(args.out_dir, "attempts.jsonl")
     sem = asyncio.Semaphore(args.concurrency)
     limits = httpx.Limits(max_connections=max(64, args.concurrency * 2), max_keepalive_connections=args.concurrency)
@@ -447,6 +472,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--world-brief", type=int, choices=(0, 1), default=1, help="1=WORLD MEMORY board, 0=notes only")
     p.add_argument("--world-board-judge", type=int, choices=(0, 1), default=0, help="0=code-only board, 1=LLM judge")
     p.add_argument("--world-board-code-ml", type=int, choices=(0, 1), default=0, help="1=code writes MILESTONE+LANDMARKS, policy writes LESSONS")
+    p.add_argument("--freeze-lessons", type=int, choices=(0, 1), default=0, help="1=skip policy lesson writes and keep LESSONS frozen (with code-ml or oracle seed)")
+    p.add_argument("--seed-lessons-file", default="", help="JSON list of oracle lesson strings pre-seeded on every world board before attempt 1")
     p.add_argument("--max-landmarks", type=int, default=16)
     p.add_argument("--max-lessons", type=int, default=12)
     p.add_argument("--segment-turns", type=int, default=40)

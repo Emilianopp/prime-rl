@@ -352,6 +352,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     inventory: a second death penalty at weight 1 (2026-12-23 review: death explained 31-51% of the advantage
     variance inside sibling groups, the progress counts 11-22%, and a branch that made a kill and died ranked
     below an idle survivor in 88-91% of F1 pairs). True: on F1+ a death is counted once, by ``death_weight``."""
+    state_value_delta: bool = False
+    """Segments: pay the ``state`` term on positive tool/station upgrades (`max(0, state_end - state_start)`) rather
+    than absolute end state, so dying and losing existing tools never acts as a second death penalty on any floor."""
     depth_weight: float = Field(0.0, ge=0.0)
     """Segments: weight of a ``depth`` reward term counted by the game (world.depth_points): the kills this segment
     that raised a floor's count toward its down-ladder (floors 1+, up to the 8 that open it; they stay after a
@@ -362,6 +365,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     kill in a group of 8 is then +1.75). 0: off."""
     depth_descent_points: float = Field(4.0, ge=0.0)
     depth_reach_points: float = Field(2.0, ge=0.0)
+    depth_ladder_points: float = Field(0.0, ge=0.0)
+    """Segments: optional bonus (up to this many depth points, scaled by `min(1, delta_dist / 10)`) for ending closer
+    to an open, seen down-ladder on `floor_start` when still alive on that floor. 0: off."""
     vitals_info: bool = False
     """The game says what an empty vital costs, in the feedback the player already reads (2026-12-02, fir 7438337:
     at HP <= 3 with a vital at 0 the replies named the risk in 4% of turns, and a health loss from thirst read
@@ -479,6 +485,9 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_code_ml: bool = False
     """world_brief_mode = "board": code deterministically maintains MILESTONE and LANDMARKS from all branches' seen
     maps (`brief.apply_code_board_updates`), while the policy writes LESSONS only."""
+    world_board_freeze_lessons: bool = False
+    """world_brief_mode = "board": skip the policy's board-write turn and leave LESSONS untouched (useful with
+    `world_board_code_ml=True` for code-landmarks-only or pre-seeded oracle-lesson reader ceiling evals)."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -2089,6 +2098,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
         first_turn, floor_start, first_death = game.turn, game.floor, None
         kills_start = world.ladder_kills(game)  # depth_weight: each floor's kills toward its down-ladder at the start
+        state_before = world.state_value(game, explored, cfg.state_any_floor)[0] if segmented else 0.0
+        ladder_dist_start = world.open_seen_ladder_dist(game, explored, floor_start) if segmented else None
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
                                     first_turn=first_turn, deaths=[], death_inventory=cfg.death_inventory, previous=False) if segmented else None
         score_before = game.achievement_score
@@ -2519,6 +2530,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             notes = again or notes
                 if reply.terminated:
                     end = "terminated_at_summary"
+                elif cfg.world_board_freeze_lessons and cfg.world_brief and cfg.world_brief_mode == "board" and not cfg.rule_book:
+                    pass  # lessons frozen (e.g., code-landmarks-only or oracle-board eval); skip policy write turn
                 elif cfg.memory_writer == "policy" and cfg.world_brief and cfg.world_brief_mode == "board" and brief_start is not None and not cfg.rule_book:
                     # additive single-world collaborative board: asked at EVERY segment end
                     cur_board = brief.board_of(brief_start)
@@ -2730,14 +2743,21 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         ended_dead = segmented and end == "died"
         if ended_dead:
             state_points, state_parts = 0.0, {k: 0.0 for k in state_parts}
+        state_reward = max(0.0, state_points - state_before) if cfg.state_value_delta else state_points
+        ladder_delta = 0.0
+        if segmented and not ended_dead and cfg.depth_ladder_points > 0.0 and ladder_dist_start is not None:
+            ladder_dist_end = world.open_seen_ladder_dist(game, explored, floor_start)
+            if ladder_dist_end is not None:
+                ladder_delta = float(ladder_dist_start - ladder_dist_end)
         depth_points, depth_parts = (world.depth_points(kills_start, world.ladder_kills(game), floor_start, game.floor, max_floor,
-                                                        cfg.depth_descent_points, cfg.depth_reach_points)
+                                                        cfg.depth_descent_points, cfg.depth_reach_points,
+                                                        ladder_delta=ladder_delta, ladder_points=cfg.depth_ladder_points)
                                      if segmented else (0.0, {}))
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
             if cfg.state_weight > 0 and not (cfg.state_surface_only and floor_start > 0):
-                trace.record_reward("state", state_points, cfg.state_weight)
+                trace.record_reward("state", state_reward, cfg.state_weight)
             if cfg.depth_weight > 0:
                 trace.record_reward("depth", depth_points, cfg.depth_weight)
             if cfg.death_weight > 0:
