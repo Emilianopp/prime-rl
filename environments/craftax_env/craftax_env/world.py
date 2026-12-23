@@ -348,6 +348,28 @@ def depth_progress(game: Any, explored: np.ndarray) -> float:
     return deepest + min(killed, need) / (need + 1)
 
 
+def ladder_kills(game: Any) -> list[int]:
+    """Per floor, the kills that count toward its down-ladder: the game's count capped at the 8 that open it, and 0
+    for the Overworld (its ladder is open from the start). They stay in the world after a death."""
+    import craftax.craftax.constants as C
+
+    need = int(C.MONSTERS_KILLED_TO_CLEAR_LEVEL)
+    killed = [int(k) for k in np.asarray(game.state.monsters_killed)]
+    return [0] + [min(k, need) for k in killed[1:]]
+
+
+def depth_points(kills_start: list[int], kills_end: list[int], floor_start: int, floor_end: int, max_floor: int,
+                 descent_points: float = 4.0, reach_points: float = 2.0) -> tuple[float, dict[str, float]]:
+    """(points, parts) of one segment's steps toward the next floor, from the game's state (the `depth` term):
+    `kills` = the rise of every floor's ladder count (ladder_kills), `ended_deeper` = floors it ends below where it
+    started, `reached_deeper` = floors it reached below its start but does not end on (it died or climbed back)."""
+    kills = sum(max(b - a, 0) for a, b in zip(kills_start, kills_end))
+    ended = max(int(floor_end) - int(floor_start), 0)
+    reached = max(int(max_floor) - int(floor_start), 0) - ended
+    parts = {"kills": float(kills), "ended_deeper": float(ended), "reached_deeper": float(max(reached, 0))}
+    return parts["kills"] + descent_points * parts["ended_deeper"] + reach_points * parts["reached_deeper"], parts
+
+
 def standing_depth(game: Any) -> float:
     """How far down the game stands now: the floor it is on, plus under one for the kills toward that
     floor's ladder. A game that died and came back on floor 0 has none, whatever it had seen

@@ -346,6 +346,22 @@ class CraftaxEnvConfig(vf.EnvConfig):
     lost (the ``state`` term only sees those). 0.25 makes one death cost a quarter of a tier-1
     achievement in the trace reward, upstream main's 0.05 on its points/5 scale. 0: off
     (``death_penalty`` is not used in segments)."""
+    state_surface_only: bool = False
+    """Segments: record the ``state`` term (the tools held at the cut) only for a segment that STARTS on floor 0.
+    Below the Overworld nothing can be crafted, so among siblings the term only tells who died and lost the
+    inventory: a second death penalty at weight 1 (2026-12-23 review: death explained 31-51% of the advantage
+    variance inside sibling groups, the progress counts 11-22%, and a branch that made a kill and died ranked
+    below an idle survivor in 88-91% of F1 pairs). True: on F1+ a death is counted once, by ``death_weight``."""
+    depth_weight: float = Field(0.0, ge=0.0)
+    """Segments: weight of a ``depth`` reward term counted by the game (world.depth_points): the kills this segment
+    that raised a floor's count toward its down-ladder (floors 1+, up to the 8 that open it; they stay after a
+    death), plus ``depth_descent_points`` per floor the segment ENDS below its start floor, plus
+    ``depth_reach_points`` per floor it reached below its start but did not end on (it died or climbed back).
+    So the small steps toward the next floor are paid whatever the judge reads, and going down is not a net loss
+    when the new floor kills the branch. In RL (``advantage_mode = "per_term"``) give it a std floor (0.5: one
+    kill in a group of 8 is then +1.75). 0: off."""
+    depth_descent_points: float = Field(4.0, ge=0.0)
+    depth_reach_points: float = Field(2.0, ge=0.0)
     vitals_info: bool = False
     """The game says what an empty vital costs, in the feedback the player already reads (2026-12-02, fir 7438337:
     at HP <= 3 with a vital at 0 the replies named the risk in 4% of turns, and a health loss from thirst read
@@ -785,6 +801,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_weight > 0 needs a judge")
         if self.light_weight > 0 and self.segment_turns is None and self.segment_tokens is None:
             raise ValueError("light_weight needs segments: set segment_turns and/or segment_tokens")
+        if self.depth_weight > 0 and self.segment_turns is None and self.segment_tokens is None:
+            raise ValueError("depth_weight needs segments: set segment_turns and/or segment_tokens")
         if self.trajectory_light and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_light needs trajectory_weight > 0")
         if self.trajectory_full and (self.trajectory_weight <= 0) and not self.trajectory_keep:
@@ -2070,6 +2088,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return "\n\n".join(b for b in blocks if b) or None
 
         first_turn, floor_start, first_death = game.turn, game.floor, None
+        kills_start = world.ladder_kills(game)  # depth_weight: each floor's kills toward its down-ladder at the start
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
                                     first_turn=first_turn, deaths=[], death_inventory=cfg.death_inventory, previous=False) if segmented else None
         score_before = game.achievement_score
@@ -2711,11 +2730,16 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         ended_dead = segmented and end == "died"
         if ended_dead:
             state_points, state_parts = 0.0, {k: 0.0 for k in state_parts}
+        depth_points, depth_parts = (world.depth_points(kills_start, world.ladder_kills(game), floor_start, game.floor, max_floor,
+                                                        cfg.depth_descent_points, cfg.depth_reach_points)
+                                     if segmented else (0.0, {}))
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
-            if cfg.state_weight > 0:
+            if cfg.state_weight > 0 and not (cfg.state_surface_only and floor_start > 0):
                 trace.record_reward("state", state_points, cfg.state_weight)
+            if cfg.depth_weight > 0:
+                trace.record_reward("depth", depth_points, cfg.depth_weight)
             if cfg.death_weight > 0:
                 trace.record_reward("deaths", -float(len(deaths) + ended_dead), cfg.death_weight)
             if cfg.light_weight > 0:
@@ -2832,6 +2856,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "first_turn": first_turn, "achievements_before": achievements_before,
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
+                "depth_points": float(depth_points), "depth_parts": depth_parts,
                 "search_value": search_code + cfg.judge_search_weight * PROSPECT_NEUTRAL,
                 "search_value_code": search_code,
                 "explored_below": world.explored_below(explored, game.floor),
@@ -2923,7 +2948,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "parent_plan_score", "code_facts", "facts", "plan_feasible", "plan_on_path", "plan_on_track",
                     "plan_on_goal", "plan_goal", "plan_vital_first", "plan_next", "plan_next_kind", "plan_next_why",
                     "plan_target", "critical_path", "plan_check", "findings_count", "turns_lost", "turns_lost_total",
-                    "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "target_progress", "attempt", "start_floor",
+                    "turns_lost_of", "achievement_score_before", "state_value", "state_parts", "depth_points", "depth_parts", "target_progress", "attempt", "start_floor",
                     "search_value_code", "notes_written", "plan_places_fixed",
                     "tries_shown", "lesson_before") if k in info}
                     | {"state_bytes": state_bytes, "explored_cells": int(explored.sum()),
