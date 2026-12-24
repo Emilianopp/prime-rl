@@ -114,8 +114,10 @@ from craftax_env.judge import (
     skip_verdict,
     code_only_verdict,
 )
+from craftax_env import bird
 from craftax_env.trajectory import (
     PROSPECT_NEUTRAL,
+    CraftaxBirdTrajectoryJudge,
     CraftaxLessonWriter,
     CraftaxMemoryWriter,
     CraftaxTrajectoryJudge,
@@ -744,6 +746,26 @@ class CraftaxEnvConfig(vf.EnvConfig):
     trajectory_waste_cap: int | None = Field(None, ge=1, le=3)
     """Cap the `waste` grade at this level before scoring (e.g. 1: `waste` separates stuck branches `0` from `>=1`
     without rewarding cautious `2`/`3` play over combat/exploration). Needs `trajectory_weight` > 0."""
+    bird_code_weight: float = Field(0.0, ge=0.0)
+    """BIRD modular SPSA-aligned code progress reward term (`bird.bird_code_score`): combines achievements,
+    permanent floor kills, descent, ladder discovery/approach, floor-gated exploration/vitals/kit, and
+    failure-cascade death/climb-up penalties in one calibrated unit. 0: off."""
+    bird_code_include_ach: bool = True
+    """Include achievement score delta inside `bird_code` so it never conflicts with `progress` when a branch
+    unlocks an achievement instead of exploring."""
+    bird_code_weights: dict[str, float] | None = None
+    """Optional override for `bird.BIRD_CODE_WEIGHTS`."""
+    trajectory_bird: bool = False
+    """Use the BIRD-adapted focused continuous [0.0, 1.0] trajectory judge (`CraftaxBirdTrajectoryJudge`):
+    shows authoritative game-counted facts, masks post-leave upper-floor turns on F1+, scores 3 orthogonal
+    continuous grades (`progress`, `tactical`, `prospect`), and applies code failure-cascade caps."""
+    trajectory_bird_mask_leave: bool = True
+    """With `trajectory_bird`: mask post-leave upper-floor turn log lines when a branch starting on F1+ died
+    or climbed up, preventing the judge from crediting F0 respawn/retreat grinding."""
+    trajectory_bird_caps: bool = True
+    """With `trajectory_bird`: apply deterministic post-parse failure-cascade caps (`bird.apply_bird_cascade_caps`)."""
+    trajectory_repeats: int = Field(1, ge=1, le=4)
+    """Number of independent trajectory judge calls to average per sibling group (BIRD ERA-U `repeats: 2`)."""
     judge_search_weight: float = Field(0.0, ge=0.0)
     """`trajectory_full`: the search value (`puct`) of a branch is its code value plus this weight x the judge's
     `prospect` grade, so the judge takes part in picking which saved game is played next and which branches of an
@@ -820,8 +842,12 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("trajectory_guide needs trajectory_full")
         if self.trajectory_guide_strict and not self.trajectory_guide:
             raise ValueError("trajectory_guide_strict needs trajectory_guide")
-        if self.judge_search_weight > 0 and not self.trajectory_full:
-            raise ValueError("judge_search_weight > 0 needs trajectory_full (the prospect grade)")
+        if self.judge_search_weight > 0 and not (self.trajectory_full or self.trajectory_bird):
+            raise ValueError("judge_search_weight > 0 needs trajectory_full or trajectory_bird (the prospect grade)")
+        if self.bird_code_weight > 0 and self.segment_turns is None and self.segment_tokens is None:
+            raise ValueError("bird_code_weight needs segments: set segment_turns and/or segment_tokens")
+        if self.trajectory_bird and (self.trajectory_weight <= 0) and not self.trajectory_keep:
+            raise ValueError("trajectory_bird needs trajectory_weight > 0")
         if self.rule_book and not (self.state_dir and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("rule_book needs segments and state_dir (the book is a file under it)")
         if self.notes_state and not self.code_facts:
@@ -1165,7 +1191,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             return
         if info.get("trajectory") is None or "trajectory_judge" in info:
             return
-        await judge_trajectory_group(self._trajectory_rendezvous(), CraftaxTrajectoryJudge(cfg.judge), trace,
+        traj_judge = CraftaxBirdTrajectoryJudge(cfg.judge) if cfg.trajectory_bird else CraftaxTrajectoryJudge(cfg.judge)
+        await judge_trajectory_group(self._trajectory_rendezvous(), traj_judge, trace,
                                      weight=cfg.trajectory_weight, gate=self._judge_gate(), episode_log=cfg.episode_log,
                                      price=cfg.judge_price, lesson=CraftaxLessonWriter(cfg.judge) if cfg.lesson else None,
                                      lesson_max_chars=cfg.lesson_max_chars, condition_weight=cfg.trajectory_condition,
@@ -1176,7 +1203,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      write_wanted=self._write_wanted, writes=self._judge_writes,
                                      writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
                                      written=self._check_writes if cfg.memory_writer == "policy" else None,
-                                     notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
+                                     notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0,
+                                     repeats=cfg.trajectory_repeats)
         self._pay_write(trace)
 
     async def _finalize_board_only(self, trace: Any) -> None:
@@ -1816,9 +1844,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             skip_trajectory(graded[0]["trace"], reason="no sibling to compare with", episode_log=cfg.episode_log)
             return
         costs: list = []
+        traj_judge = CraftaxBirdTrajectoryJudge(cfg.judge) if cfg.trajectory_bird else CraftaxTrajectoryJudge(cfg.judge)
         verdicts, call_s, error = await group_trajectory_verdicts(
-            CraftaxTrajectoryJudge(cfg.judge), [r["trace"].info["craftax"] for r in graded], gate=self._judge_gate(),
-            price=cfg.judge_price, costs=costs)
+            traj_judge, [r["trace"].info["craftax"] for r in graded], gate=self._judge_gate(),
+            price=cfg.judge_price, costs=costs, repeats=cfg.trajectory_repeats)
         share = scale_cost(costs[0], 1.0 / len(graded)) if costs else usage_cost(None, cfg.judge.model)
         timing = {"call_s": call_s, "group_size": float(len(graded))}
         for i, r in enumerate(graded):
@@ -2098,6 +2127,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
         first_turn, floor_start, first_death = game.turn, game.floor, None
         kills_start = world.ladder_kills(game)  # depth_weight: each floor's kills toward its down-ladder at the start
+        bird_start = bird.bird_state_summary(game, explored) if (segmented and (cfg.bird_code_weight > 0 or cfg.trajectory_bird)) else None
         state_before = world.state_value(game, explored, cfg.state_any_floor)[0] if segmented else 0.0
         ladder_dist_start = world.open_seen_ladder_dist(game, explored, floor_start) if segmented else None
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
@@ -2749,13 +2779,32 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             ladder_dist_end = world.open_seen_ladder_dist(game, explored, floor_start)
             if ladder_dist_end is not None:
                 ladder_delta = float(ladder_dist_start - ladder_dist_end)
-        depth_points, depth_parts = (world.depth_points(kills_start, world.ladder_kills(game), floor_start, game.floor, max_floor,
+        kills_end = world.ladder_kills(game)
+        depth_points, depth_parts = (world.depth_points(kills_start, kills_end, floor_start, game.floor, max_floor,
                                                         cfg.depth_descent_points, cfg.depth_reach_points,
                                                         ladder_delta=ladder_delta, ladder_points=cfg.depth_ladder_points)
                                      if segmented else (0.0, {}))
+        bird_facts: dict[str, Any] | None = None
+        bird_code_val: float = 0.0
+        bird_code_parts: dict[str, float] = {}
+        if segmented and bird_start is not None:
+            bird_end = bird.bird_state_summary(game, explored)
+            f0_kills_added = (max(0, int(kills_end[floor_start]) - int(kills_start[floor_start]))
+                              if 0 < floor_start < len(kills_end) else 0)
+            f0_exp_end = int(np.asarray(explored[floor_start]).sum()) if 0 <= floor_start < len(explored) else None
+            bird_facts = bird.bird_code_facts(
+                bird_start, bird_end, ach_delta=float(delta), kills_added=f0_kills_added,
+                max_floor=max_floor, deaths=len(deaths) + int(ended_dead),
+                dark_uncovered=dark_uncovered, explored_f0_end=f0_exp_end,
+            )
+            bird_code_val, bird_code_parts = bird.bird_code_score(
+                bird_facts, weights=cfg.bird_code_weights, include_ach=cfg.bird_code_include_ach,
+            )
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
+            if cfg.bird_code_weight > 0 and bird_facts is not None:
+                trace.record_reward("bird_code", bird_code_val, cfg.bird_code_weight)
             if cfg.state_weight > 0 and not (cfg.state_surface_only and floor_start > 0):
                 trace.record_reward("state", state_reward, cfg.state_weight)
             if cfg.depth_weight > 0:
@@ -2831,6 +2880,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     "explored_cells": float(explored.sum()),
                     "lit_new_below": float(int(explored[1:].sum()) - lit_below_start),
                     "dark_uncovered": float(dark_uncovered),
+                    **({"bird_code_score": float(bird_code_val),
+                        **{f"bird_code_{k}": float(v) for k, v in bird_code_parts.items()}}
+                       if bird_facts is not None else {}),
                     "map_check": float(judge_inputs.get("map_check", 0.0)),
                     "map_claims_correct": float(judge_inputs["map_claim_counts"]["correct"]),
                     "map_claims_invented": float(judge_inputs["map_claim_counts"]["invented"]),
@@ -2877,6 +2929,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "achievement_reward_delta": delta, "achievement_score_before": float(score_before),
                 "state_value": float(state_points), "state_parts": state_parts,
                 "depth_points": float(depth_points), "depth_parts": depth_parts,
+                **({"bird_code_score": float(bird_code_val), "bird_code_parts": bird_code_parts,
+                    "bird_facts": bird_facts} if bird_facts is not None else {}),
                 "search_value": search_code + cfg.judge_search_weight * PROSPECT_NEUTRAL,
                 "search_value_code": search_code,
                 "explored_below": world.explored_below(explored, game.floor),
@@ -2925,6 +2979,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         info["trajectory"]["notes_cap"] = cap
                     if warn:
                         info["trajectory"]["notes_warn"] = warn
+                if cfg.trajectory_bird and bird_facts is not None:
+                    info["trajectory"]["bird_mode"] = True
+                    info["trajectory"]["bird_facts"] = bird_facts
+                    info["trajectory"]["bird_mask_leave"] = cfg.trajectory_bird_mask_leave
+                    info["trajectory"]["bird_caps"] = cfg.trajectory_bird_caps
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {

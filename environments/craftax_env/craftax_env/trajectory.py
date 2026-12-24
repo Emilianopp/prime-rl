@@ -51,6 +51,18 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from crafter_env.judge import JUDGE_BACKEND_USED, GroupRendezvous, _CrafterJudge, _null, usage_cost
+from craftax_env.bird import (
+    BIRD_BRANCH_BLOCK,
+    BIRD_LLM_GRADES,
+    BIRD_TRAJECTORY_PROMPT,
+    BirdGroupVerdict,
+    apply_bird_cascade_caps,
+    bird_end_warning,
+    bird_facts_line,
+    bird_llm_score,
+    classify_judge_failure,
+    mask_post_leave_turn_log,
+)
 from craftax_env.judge import CF_GUIDE, GROUP_JUDGE_RETRIES, _log
 from craftax_env.rulebook import CONDITION_HELP
 
@@ -731,6 +743,78 @@ class CraftaxTrajectoryJudge(_CrafterJudge[GroupTrajectoryVerdict]):
         return GroupTrajectoryVerdict.model_validate_json(text)
 
 
+class CraftaxBirdTrajectoryJudge(_CrafterJudge[BirdGroupVerdict]):
+    """BIRD-adapted focused continuous [0.0, 1.0] trajectory judge with post-leave floor masking
+    and explicit game-counted facts (`env.trajectory_bird`)."""
+
+    prompt = BIRD_TRAJECTORY_PROMPT
+
+    def build_messages(self, *, infos: list[dict[str, Any]], **_: Any) -> str:
+        shared = infos[0]["trajectory"]
+        depth, table = shared.get("depth"), shared.get("table")
+        guided = bool(shared.get("guide"))
+        ruled, briefed = "rules" in shared, "brief" in shared
+        brief_tpl = BOARD_START if briefed and shared["brief"].get("mode") == "board" else BRIEF_START
+        plan_choice = shared.get("plan_choice")
+        plan_check_start = f"\n-- {plan_choice['line']} --" if plan_choice else ""
+        include_notes = any("notes_end" in (i.get("trajectory") or {}) for i in infos)
+        mask_leave = bool(shared.get("bird_mask_leave", True))
+        light = _light_shown(infos)
+        blocks = []
+        for label, info in zip(LABELS, infos):
+            t = info["trajectory"]
+            facts = t.get("bird_facts") or {}
+            tlog = t.get("turn_log") or "(no turn was played)"
+            if mask_leave and facts:
+                tlog = mask_post_leave_turn_log(tlog, int(facts["f0"]), int(facts["f1"]), bool(facts["died"]))
+            events = [e for e in (info.get("events") or []) if any(w in e for w in _EVENT_WORDS)]
+            warn = bird_end_warning(facts) if facts else ""
+            blocks.append(BIRD_BRANCH_BLOCK.format(
+                label=label,
+                bird_facts=bird_facts_line(facts) if facts else "(no game-counted facts)",
+                turns=info.get("turns", "?"),
+                turn_log=tlog,
+                events="\n".join(events) or "(none)",
+                lost=info.get("turns_lost_total", 0),
+                steps=info.get("turns_lost_of") or "?",
+                lost_kinds=_lost_kinds(info.get("turns_lost") or {}),
+                status=(info.get("adherence_digest") or {}).get("subgoal_status") or "(no plan to check)",
+                end_warning=(warn + "\n") if warn else "",
+                record_end=t["record_end"],
+                depth_end=DEPTH_END.format(depth=t["depth_end"]) if t.get("depth_end") else "",
+                light_end=_light_end(t) if light else "",
+                around_end=_around_end(t),
+                notes_end=_notes_end(t) if include_notes else "",
+            ))
+        answer_keys = '"progress": 0.50, "tactical": 0.50, "prospect": 0.50'
+        if include_notes:
+            answer_keys += ', "notes": 2'
+        return super().build_messages(
+            n=len(infos),
+            guide=CF_GUIDE_TOLD + FULL_GUIDE_TOLD if guided else CF_GUIDE + (FULL_GUIDE if table else ""),
+            record_before=infos[0].get("record_before") or "(not recorded)",
+            plan=shared["plan"],
+            plan_check_start=plan_check_start,
+            survival=shared["survival"],
+            places=shared["places"],
+            next_step=shared["next_step"],
+            depth_start=DEPTH_START.format(depth=depth) if depth else "",
+            table_start=TABLE_START.format(table=table) if table else "",
+            guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
+            rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "",
+            brief_start=brief_tpl.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
+            plan_choice_rules=PLAN_CHOICE_RULES if plan_choice else "",
+            notes_grade_rules=NOTES_GRADE_RULES if include_notes else "",
+            answer_keys=answer_keys,
+            branches="\n\n".join(blocks),
+        ).replace(*_notes_label(shared), 1)
+
+    def parse(self, response: Any) -> BirdGroupVerdict:
+        found = re.search(r"\{.*\}", response.text, re.S)
+        text = _BARE_WORK.sub(r'\1"worked_on":\2', found.group(0) if found else response.text)
+        return BirdGroupVerdict.model_validate_json(text)
+
+
 def _branch_blocks(infos: list[dict[str, Any]], *, include_notes: bool = False) -> list[str]:
     """What each branch did, as the trajectory judge and the memory writer read it."""
     light, guided, ruled = _light_shown(infos), "guide" in judge_grades(infos), "rules" in infos[0]["trajectory"]
@@ -1204,7 +1288,7 @@ async def write_memory(writer: CraftaxMemoryWriter, infos: list[dict[str, Any]],
     return {k: v for k in ("rule", "brief") if (v := getattr(response.parsed, k, None)) is not None}
 
 
-async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict[str, Any]], *,
+async def _group_trajectory_once(judge: CraftaxTrajectoryJudge | CraftaxBirdTrajectoryJudge, infos: list[dict[str, Any]], *,
                                  gate: asyncio.Semaphore | None, price: tuple[float, float, float] | None,
                                  costs: list | None) -> list[dict[str, Any]]:
     async with gate or _null():
@@ -1218,6 +1302,19 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
         raise RuntimeError(f"trajectory verdict covers branches {sorted(by_label)}, expected {labels}")
     used = JUDGE_BACKEND_USED.get()
     fell_back = used is not None and used != f"{getattr(judge.config, 'backend', 'openai')}:{judge.config.model}"
+    if isinstance(judge, CraftaxBirdTrajectoryJudge):
+        include_notes = any("notes_end" in (i.get("trajectory") or {}) for i in infos)
+        out = []
+        for label in labels:
+            v = by_label[label]
+            got: dict[str, Any] = {g: float(getattr(v, g)) for g in BIRD_LLM_GRADES}
+            if include_notes:
+                if v.notes is None:
+                    raise RuntimeError(f"trajectory verdict for branch {label} lacks ['notes']")
+                got["notes"] = int(v.notes)
+            out.append({"score": bird_llm_score(got), **got, "worked_on": v.worked_on, "bird_mode": True,
+                        "branch": label, "failed": False, "judge_backend": used, "judge_fallback": fell_back})
+        return out
     grades = judge_grades(infos)
     out = []
     for label in labels:
@@ -1230,23 +1327,48 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge, infos: list[dict
     return out
 
 
-async def group_trajectory_verdicts(
-    judge: CraftaxTrajectoryJudge,
+def _merge_repeat_verdicts(passes: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Average verdicts across `repeats` independent judge passes (BIRD ERA-U `repeats: 2`)."""
+    if len(passes) == 1:
+        return [{**v, "repeats": 1} for v in passes[0]]
+    n_branches = len(passes[0])
+    merged: list[dict[str, Any]] = []
+    is_bird = bool(passes[0][0].get("bird_mode"))
+    avg_keys = BIRD_LLM_GRADES if is_bird else tuple(k for k in passes[0][0] if k in GRADE_MAX)
+    for i in range(n_branches):
+        vs = [p[i] for p in passes]
+        base = dict(vs[0])
+        for k in avg_keys:
+            vals = [float(v[k]) for v in vs if v.get(k) is not None]
+            if vals:
+                base[k] = round(sum(vals) / len(vals), 4)
+        if "notes" in base and base["notes"] is not None:
+            nvals = [int(v["notes"]) for v in vs if v.get("notes") is not None]
+            if nvals:
+                base["notes"] = int(round(sum(nvals) / len(nvals)))
+        base["score"] = (bird_llm_score(base) if is_bird
+                         else trajectory_score([base[g] for g in reward_grades(base)]))
+        base["repeats"] = len(passes)
+        base["judge_fallback"] = any(bool(v.get("judge_fallback")) for v in vs)
+        merged.append(base)
+    return merged
+
+
+async def _single_trajectory_call_with_retries(
+    judge: CraftaxTrajectoryJudge | CraftaxBirdTrajectoryJudge,
     infos: list[dict[str, Any]],
     *,
     gate: asyncio.Semaphore | None = None,
     price: tuple[float, float, float] | None = None,
     costs: list | None = None,
-) -> tuple[list[dict[str, Any]] | None, float, str | None]:
-    """One comparative call over the branches of one node: a verdict per branch in order (None when
-    the call still fails after GROUP_JUDGE_RETRIES more tries), the latency and the error."""
+) -> tuple[list[dict[str, Any]] | None, str | None]:
     t0 = time.time()
     error = ""
     for attempt in range(GROUP_JUDGE_RETRIES + 1):
         if attempt:
             await asyncio.sleep(2.0 * attempt)
         try:
-            return await _group_trajectory_once(judge, infos, gate=gate, price=price, costs=costs), time.time() - t0, None
+            return await _group_trajectory_once(judge, infos, gate=gate, price=price, costs=costs), None
         except Exception as exc:  # a segment is minutes of sampling: never fail it on the judge
             error = str(exc)
             logger.warning("trajectory judge failed (%s), attempt %d of %d", exc, attempt + 1, GROUP_JUDGE_RETRIES + 1)
@@ -1258,14 +1380,43 @@ async def group_trajectory_verdicts(
         try:
             out = await _group_trajectory_once(judge, infos, gate=gate, price=price, costs=costs)
             logger.warning("trajectory judge back after %.0f s (%d waits)", time.time() - t0, k)
-            return out, time.time() - t0, None
+            return out, None
         except Exception as exc:
             error = str(exc)
             if not _judge_down(error):
                 break
             logger.warning("trajectory judge still failing after %.0f s, waiting (%s)", time.time() - t0, exc)
         pause = min(600.0, pause * 2)
-    return None, time.time() - t0, error
+    return None, error
+
+
+async def group_trajectory_verdicts(
+    judge: CraftaxTrajectoryJudge | CraftaxBirdTrajectoryJudge,
+    infos: list[dict[str, Any]],
+    *,
+    gate: asyncio.Semaphore | None = None,
+    price: tuple[float, float, float] | None = None,
+    costs: list | None = None,
+    repeats: int = 1,
+) -> tuple[list[dict[str, Any]] | None, float, str | None]:
+    """One comparative call (or `repeats` parallel calls averaged) over the branches of one node: a verdict per
+    branch in order (None when every pass fails), the latency and the error."""
+    t0 = time.time()
+    n_rep = max(1, int(repeats))
+    if n_rep == 1:
+        out, err = await _single_trajectory_call_with_retries(judge, infos, gate=gate, price=price, costs=costs)
+        if out is None:
+            return None, time.time() - t0, err
+        return [{**v, "repeats": 1} for v in out], time.time() - t0, None
+    results = await asyncio.gather(*(
+        _single_trajectory_call_with_retries(judge, infos, gate=gate, price=price, costs=costs)
+        for _ in range(n_rep)
+    ))
+    good = [out for out, _ in results if out is not None]
+    if not good:
+        errs = [err for _, err in results if err]
+        return None, time.time() - t0, errs[0] if errs else "all repeat passes failed"
+    return _merge_repeat_verdicts(good), time.time() - t0, None
 
 
 _JUDGE_DOWN = re.compile(r"limit|quota|429|rate.?limit|timed out|timeout|connection|unavailable|overloaded|\b50[0-4]\b|temporar|network", re.I)
@@ -1284,7 +1435,7 @@ def _judge_wait_cap() -> float | None:
 
 async def judge_trajectory_group(
     rendezvous: GroupRendezvous,
-    judge: CraftaxTrajectoryJudge,
+    judge: CraftaxTrajectoryJudge | CraftaxBirdTrajectoryJudge,
     trace: Any,
     *,
     weight: float,
@@ -1305,6 +1456,7 @@ async def judge_trajectory_group(
     writer_effort: str | None = None,
     written: Callable[..., Any] | None = None,
     notes_weight: float = 0.0,
+    repeats: int = 1,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
     one comparative call; no term when no sibling arrived or the call failed. With `lesson`, the branches of
@@ -1316,7 +1468,7 @@ async def judge_trajectory_group(
 
     async def call(infos):
         costs: list = []
-        out, call_s, err = await group_trajectory_verdicts(judge, infos, gate=gate, price=price, costs=costs)
+        out, call_s, err = await group_trajectory_verdicts(judge, infos, gate=gate, price=price, costs=costs, repeats=repeats)
         if out is not None and lesson is not None and int(infos[0].get("depth") or 0) > 1:
             text = await write_lesson(lesson, infos, gate=gate, price=price, costs=costs, max_chars=lesson_max_chars)
             if text:
@@ -1379,31 +1531,55 @@ def apply_trajectory(
     `waste_cap`: caps `waste` at this value (e.g. 1 = anti-stuck guard only). Without `grade_weights`, falls back
     to `choice_weight` on `choice` and 1 on the other reward grades."""
     info = trace.info.get("craftax") or {}
-    names = reward_grades(verdict)
-    grades = [g for g in dict.fromkeys(GRADES + GUIDE_GRADES) if g in verdict]
-    condition = (info.get("trajectory") or {}).get("condition") if condition_weight > 0 else None
-    if grade_weights is not None or waste_cap is not None:
-        eff_weights = (dict(grade_weights) if grade_weights is not None
-                       else {g: (choice_weight if g == "choice" else 1.0) for g in names})
-        grades_score = weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap)
-        score = (weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap,
-                                           condition=condition["grade"], condition_weight=condition_weight)
-                 if condition else grades_score)
+    traj_info = info.get("trajectory") or {}
+    is_bird = bool(verdict.get("bird_mode")) or ("tactical" in verdict and "advance" not in verdict)
+    extra: dict[str, Any] = {}
+    if is_bird:
+        grades = [g for g in BIRD_LLM_GRADES if g in verdict]
+        bird_raw = {g: float(verdict[g]) for g in grades}
+        if traj_info.get("bird_caps", True) and traj_info.get("bird_facts"):
+            verdict, caps_fired = apply_bird_cascade_caps(verdict, traj_info.get("bird_facts"))
+        else:
+            caps_fired = []
+        score = bird_llm_score(verdict, grade_weights=grade_weights)
+        grades_score = score
+        condition = None
+        if "prospect" in verdict and "search_value_code" in info:
+            info["search_value"] = info["search_value_code"] + search_weight * (PROSPECT_MAX * float(verdict["prospect"]))
+        extra.update({
+            "bird_mode": True,
+            "bird_raw": bird_raw,
+            "bird_caps": caps_fired,
+            "repeats": int(verdict.get("repeats", 1)),
+        })
+        if grade_weights is not None:
+            extra["grade_weights"] = dict(grade_weights)
     else:
-        weights = [choice_weight if g == "choice" else 1.0 for g in names]
-        grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
-        score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
-                 if condition else grades_score)
-    if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
-        info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])
-    extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
-              "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
-    if choice_weight != 1.0 and grade_weights is None:
-        extra["choice_weight"] = choice_weight
-    if grade_weights is not None:
-        extra["grade_weights"] = dict(grade_weights)
-    if waste_cap is not None:
-        extra["waste_cap"] = int(waste_cap)
+        names = reward_grades(verdict)
+        grades = [g for g in dict.fromkeys(GRADES + GUIDE_GRADES) if g in verdict]
+        condition = traj_info.get("condition") if condition_weight > 0 else None
+        if grade_weights is not None or waste_cap is not None:
+            eff_weights = (dict(grade_weights) if grade_weights is not None
+                           else {g: (choice_weight if g == "choice" else 1.0) for g in names})
+            grades_score = weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap)
+            score = (weighted_trajectory_score(verdict, eff_weights, waste_cap=waste_cap,
+                                               condition=condition["grade"], condition_weight=condition_weight)
+                     if condition else grades_score)
+        else:
+            weights = [choice_weight if g == "choice" else 1.0 for g in names]
+            grades_score = trajectory_score([verdict[g] for g in names], weights=weights)  # the judge's reward grades alone
+            score = (trajectory_score([verdict[g] for g in names], condition["grade"], condition_weight, weights)
+                     if condition else grades_score)
+        if "prospect" in verdict and "search_value_code" in info:  # what the tree sampler reads when it observes the group
+            info["search_value"] = info["search_value_code"] + search_weight * float(verdict["prospect"])
+        extra = ({"condition": condition["grade"], "condition_weight": condition_weight, "grades_score": grades_score,
+                  "condition_state": {k: condition[k] for k in ("health", *CONDITION_VITALS, "deaths")}} if condition else {})
+        if choice_weight != 1.0 and grade_weights is None:
+            extra["choice_weight"] = choice_weight
+        if grade_weights is not None:
+            extra["grade_weights"] = dict(grade_weights)
+        if waste_cap is not None:
+            extra["waste_cap"] = int(waste_cap)
     trace.record_reward("trajectory", score, weight)
     notes_metrics: dict[str, float] = {}
     if "notes" in verdict and verdict["notes"] is not None:
@@ -1428,6 +1604,8 @@ def apply_trajectory(
     trace.record_metrics({
         "trajectory_score": score, "trajectory_failed": 0.0,
         **({"trajectory_condition": float(condition["grade"]), "trajectory_grades_score": grades_score} if condition else {}),
+        **({"trajectory_bird_caps": float(len(extra.get("bird_caps") or ())),
+            "trajectory_repeats": float(extra.get("repeats", 1))} if is_bird else {}),
         "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
         **{f"trajectory_{g}": float(verdict[g]) for g in grades},
         **notes_metrics,
@@ -1468,12 +1646,13 @@ def skip_trajectory(
     """No verdict for this branch: no ``trajectory`` reward term (not a neutral score), logged as failed."""
     info = trace.info.get("craftax") or {}
     timing = timing or {}
+    failure_kind = classify_judge_failure(reason)
     trace.record_metrics({"trajectory_failed": 1.0,
                           **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
                           **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()}})
-    info["trajectory_judge"] = {"failed": True, "skipped": reason, **timing, **(cost or {})}
+    info["trajectory_judge"] = {"failed": True, "skipped": reason, "failure_kind": failure_kind, **timing, **(cost or {})}
     trace.info["craftax"] = info
     if episode_log:
         _log(episode_log, {"task": "craftax-trajectory", "node_id": info.get("node_id"), "parent": info.get("parent"),
                            "depth": info.get("depth"), "seed": info.get("seed"), "judge_failed": True, "skipped": reason,
-                           "at": time.time(), **timing, **(cost or {})})
+                           "failure_kind": failure_kind, "at": time.time(), **timing, **(cost or {})})
