@@ -766,6 +766,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     """With `trajectory_bird`: apply deterministic post-parse failure-cascade caps (`bird.apply_bird_cascade_caps`)."""
     trajectory_repeats: int = Field(1, ge=1, le=4)
     """Number of independent trajectory judge calls to average per sibling group (BIRD ERA-U `repeats: 2`)."""
+    bird_mem_use_weight: float = Field(0.0, ge=0.0)
+    """Code-verifiable memory-utilization reward (`bird_mem_use`): pays action tokens for uncovering/reaching
+    or navigating >=5 cells closer to memory-only WORLD MEMORY landmarks (absent from KNOWN PLACES at segment start).
+    Skipped (None) when no unseen landmarks exist on `floor_start`. 0: off."""
+    trajectory_bird_mem_use: bool = False
+    """With `trajectory_bird` + `world_brief`: show code-checked memory-utilization facts per branch and grade
+    continuous `[0.0, 1.0]` `mem_use` (acting on WORLD MEMORY landmarks & lessons) when WORLD MEMORY is non-empty."""
+    trajectory_mem_use_weight: float = Field(0.0, ge=0.0)
+    """Action-token RL weight for the BIRD LLM judge's `mem_use` grade (only recorded when WORLD MEMORY is non-empty)."""
     judge_search_weight: float = Field(0.0, ge=0.0)
     """`trajectory_full`: the search value (`puct`) of a branch is its code value plus this weight x the judge's
     `prospect` grade, so the judge takes part in picking which saved game is played next and which branches of an
@@ -848,6 +857,10 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError("bird_code_weight needs segments: set segment_turns and/or segment_tokens")
         if self.trajectory_bird and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_bird needs trajectory_weight > 0")
+        if self.bird_mem_use_weight > 0 and not self.world_brief:
+            raise ValueError("bird_mem_use_weight > 0 needs world_brief")
+        if self.trajectory_bird_mem_use and not (self.trajectory_bird and self.world_brief):
+            raise ValueError("trajectory_bird_mem_use needs trajectory_bird and world_brief")
         if self.rule_book and not (self.state_dir and (self.segment_turns is not None or self.segment_tokens is not None)):
             raise ValueError("rule_book needs segments and state_dir (the book is a file under it)")
         if self.notes_state and not self.code_facts:
@@ -1204,6 +1217,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                      writer_words=cfg.world_brief_words, writer_effort=cfg.judge_write_effort or None,
                                      written=self._check_writes if cfg.memory_writer == "policy" else None,
                                      notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0,
+                                     mem_use_weight=cfg.trajectory_mem_use_weight if cfg.trajectory_bird_mem_use else 0.0,
                                      repeats=cfg.trajectory_repeats)
         self._pay_write(trace)
 
@@ -1858,7 +1872,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                  episode_log=cfg.episode_log, cost=share, condition_weight=cfg.trajectory_condition,
                                  search_weight=cfg.judge_search_weight, choice_weight=cfg.trajectory_choice_weight,
                                  grade_weights=cfg.trajectory_grade_weights, waste_cap=cfg.trajectory_waste_cap,
-                                 notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0)
+                                 notes_weight=cfg.notes_weight if cfg.trajectory_notes_grade else 0.0,
+                                 mem_use_weight=cfg.trajectory_mem_use_weight if cfg.trajectory_bird_mem_use else 0.0)
 
     # --- one episode -------------------------------------------------------------
     async def run(self, task, agents):
@@ -2128,6 +2143,11 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         first_turn, floor_start, first_death = game.turn, game.floor, None
         kills_start = world.ladder_kills(game)  # depth_weight: each floor's kills toward its down-ladder at the start
         bird_start = bird.bird_state_summary(game, explored) if (segmented and (cfg.bird_code_weight > 0 or cfg.trajectory_bird)) else None
+        bird_mem_start = (
+            bird.bird_mem_start_state(game, explored, brief_start)
+            if (segmented and brief_start is not None and (cfg.bird_mem_use_weight > 0 or cfg.trajectory_bird_mem_use))
+            else None
+        )
         state_before = world.state_value(game, explored, cfg.state_any_floor)[0] if segmented else 0.0
         ladder_dist_start = world.open_seen_ladder_dist(game, explored, floor_start) if segmented else None
         record_before = game_record(game, stations=stations, record_stations=cfg.record_stations, depth=int(node.get("depth", 0)),
@@ -2800,11 +2820,18 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             bird_code_val, bird_code_parts = bird.bird_code_score(
                 bird_facts, weights=cfg.bird_code_weights, include_ach=cfg.bird_code_include_ach,
             )
+        bird_mem_facts = (
+            bird.bird_mem_end_facts(bird_mem_start, game, explored, died=bool(deaths) or ended_dead)
+            if (segmented and bird_mem_start is not None)
+            else None
+        )
         if segmented:
             reward = delta
             trace.record_reward("progress", reward, cfg.progress_weight)
             if cfg.bird_code_weight > 0 and bird_facts is not None:
                 trace.record_reward("bird_code", bird_code_val, cfg.bird_code_weight)
+            if cfg.bird_mem_use_weight > 0 and bird_mem_facts is not None and bird_mem_facts["code_score"] is not None:
+                trace.record_reward("bird_mem_use", float(bird_mem_facts["code_score"]), cfg.bird_mem_use_weight)
             if cfg.state_weight > 0 and not (cfg.state_surface_only and floor_start > 0):
                 trace.record_reward("state", state_reward, cfg.state_weight)
             if cfg.depth_weight > 0:
@@ -2883,6 +2910,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     **({"bird_code_score": float(bird_code_val),
                         **{f"bird_code_{k}": float(v) for k, v in bird_code_parts.items()}}
                        if bird_facts is not None else {}),
+                    **({"bird_mem_unseen": float(bird_mem_facts["unseen_count"]),
+                        "bird_mem_reached": float(len(bird_mem_facts["reached_high"]) + len(bird_mem_facts["reached_useful"])),
+                        "bird_mem_approached": float(len(bird_mem_facts["approached"])),
+                        **({"bird_mem_code_score": float(bird_mem_facts["code_score"])}
+                           if bird_mem_facts["code_score"] is not None else {})}
+                       if bird_mem_facts is not None else {}),
                     "map_check": float(judge_inputs.get("map_check", 0.0)),
                     "map_claims_correct": float(judge_inputs["map_claim_counts"]["correct"]),
                     "map_claims_invented": float(judge_inputs["map_claim_counts"]["invented"]),
@@ -2931,6 +2964,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 "depth_points": float(depth_points), "depth_parts": depth_parts,
                 **({"bird_code_score": float(bird_code_val), "bird_code_parts": bird_code_parts,
                     "bird_facts": bird_facts} if bird_facts is not None else {}),
+                **({"bird_mem_facts": bird_mem_facts} if bird_mem_facts is not None else {}),
                 "search_value": search_code + cfg.judge_search_weight * PROSPECT_NEUTRAL,
                 "search_value_code": search_code,
                 "explored_below": world.explored_below(explored, game.floor),
@@ -2984,6 +3018,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     info["trajectory"]["bird_facts"] = bird_facts
                     info["trajectory"]["bird_mask_leave"] = cfg.trajectory_bird_mask_leave
                     info["trajectory"]["bird_caps"] = cfg.trajectory_bird_caps
+                    if cfg.trajectory_bird_mem_use and bird_mem_facts is not None and bird_mem_facts.get("has_content"):
+                        info["trajectory"]["bird_mem_use"] = True
+                        info["trajectory"]["bird_mem_facts"] = bird_mem_facts
         trace.info["craftax"] = info
         if cfg.episode_log:
             line = {

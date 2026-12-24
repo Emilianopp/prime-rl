@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, Field
 
-from craftax_env import world
+from craftax_env import brief, world
 
 # Default component weights from offline BIRD SPSA Bradley-Terry alignment on 36,303 segments
 # across 44 Craftax worlds (70/30 train/val split; jobs/birdjudge-1223/align_code_reward.py).
@@ -361,6 +361,7 @@ class BirdBranchVerdict(BaseModel):
     progress: float = Field(ge=0.0, le=1.0)
     tactical: float = Field(ge=0.0, le=1.0)
     prospect: float = Field(ge=0.0, le=1.0)
+    mem_use: float | None = Field(None, ge=0.0, le=1.0)
     notes: int | None = Field(None, ge=0, le=3)
 
 
@@ -464,10 +465,233 @@ def classify_judge_failure(error: str) -> str:
     return "backend_error"
 
 
+# --- BIRD Memory-Utilization Reward (code landmark-use + LLM lesson-following) ----------------
+_MEM_FLOOR_COORD = re.compile(r"\bF\s*(\d)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
+_MEM_FLOOR_TAG = re.compile(r"\bF(\d)\b", re.IGNORECASE)
+_MEM_SKIP_LM = re.compile(r"\b(?:lava|ladder\s*up|up[- ]?ladder)\b", re.IGNORECASE)
+_MEM_DOWN_LADDER = re.compile(r"\b(?:ladder\s*down|down[- ]?ladder)\b", re.IGNORECASE)
+_MEM_HIGH_LM = re.compile(
+    r"\b(?:ladder\s*down|down[- ]?ladder|chest|fountain|enchant(?:ment|ing)?\s+table|diamond|sapphire|ruby)\b",
+    re.IGNORECASE,
+)
+_MEM_USEFUL_LM = re.compile(r"\b(?:iron|coal|water)\b", re.IGNORECASE)
+
+
+def _landmark_tier(text: str) -> str | None:
+    if _MEM_SKIP_LM.search(text or ""):
+        return None
+    if _MEM_HIGH_LM.search(text or ""):
+        return "high"
+    if _MEM_USEFUL_LM.search(text or ""):
+        return "useful"
+    return None
+
+
+def bird_mem_start_state(
+    game: Any,
+    explored: np.ndarray,
+    brief_doc: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Snapshot memory-only landmarks on `game.floor` and applicable lessons at segment start.
+
+    A landmark is *memory-only* when its coordinate `(r, c)` on `floor_start` has NOT yet been seen
+    in this attempt's `explored` mask (so it is absent from `KNOWN PLACES` and can only be known by
+    reading `WORLD MEMORY`).
+    """
+    if not brief_doc:
+        return None
+    board = brief.board_of(brief_doc)
+    landmarks = list(board.get("landmarks") or [])
+    lessons = list(board.get("lessons") or [])
+    milestone = str(board.get("milestone") or "").strip()
+    if not (landmarks or lessons or milestone):
+        return None
+
+    f0 = int(game.floor)
+    pr0, pc0 = map(int, game.position)
+    exp = np.asarray(explored, dtype=bool)
+    unseen: list[dict[str, Any]] = []
+    seen_coords: set[tuple[int, int]] = set()
+    for lm in landmarks:
+        tier = _landmark_tier(lm)
+        if tier is None:
+            continue
+        m = _MEM_FLOOR_COORD.search(lm)
+        if not m:
+            continue
+        lf, r, c = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if lf != f0 or not (0 <= f0 < exp.shape[0] and 0 <= r < exp.shape[1] and 0 <= c < exp.shape[2]):
+            continue
+        if (r, c) in seen_coords or bool(exp[f0, r, c]):
+            continue
+        seen_coords.add((r, c))
+        unseen.append({
+            "floor": f0,
+            "row": r,
+            "col": c,
+            "text": lm,
+            "tier": tier,
+            "is_down_ladder": bool(_MEM_DOWN_LADDER.search(lm)),
+            "start_dist": int(max(abs(r - pr0), abs(c - pc0))),
+        })
+
+    applicable_lessons: list[str] = []
+    for ls in lessons:
+        tags = {int(x) for x in _MEM_FLOOR_TAG.findall(ls)}
+        if not tags or f0 in tags:
+            applicable_lessons.append(ls)
+
+    return {
+        "has_content": bool(landmarks or lessons),
+        "floor_start": f0,
+        "unseen_landmarks": unseen,
+        "n_landmarks": len(landmarks),
+        "n_lessons": len(lessons),
+        "applicable_lessons": applicable_lessons[:6],
+    }
+
+
+def bird_mem_end_facts(
+    mem_start: dict[str, Any] | None,
+    game: Any,
+    explored: np.ndarray,
+    *,
+    died: bool,
+) -> dict[str, Any] | None:
+    """Measure verifiable utilization of memory-only landmarks at segment end."""
+    if not mem_start:
+        return None
+    f0 = int(mem_start["floor_start"])
+    f1 = int(game.floor)
+    pr1, pc1 = map(int, game.position)
+    exp = np.asarray(explored, dtype=bool)
+    unseen = list(mem_start.get("unseen_landmarks") or [])
+    on_floor = (not died) and (f1 >= f0)
+
+    reached_high: list[str] = []
+    reached_useful: list[str] = []
+    approached: list[dict[str, Any]] = []
+    best_approach_score = 0.0
+
+    if on_floor:
+        for lm in unseen:
+            r, c = int(lm["row"]), int(lm["col"])
+            reached = bool(exp[f0, r, c]) or (bool(lm["is_down_ladder"]) and f1 > f0)
+            if reached:
+                tag = f"{lm['text']} (+descended)" if (lm["is_down_ladder"] and f1 > f0) else lm["text"]
+                if lm["tier"] == "high":
+                    reached_high.append(tag)
+                else:
+                    reached_useful.append(tag)
+            elif f1 == f0:
+                end_dist = int(max(abs(r - pr1), abs(c - pc1)))
+                closer = int(lm["start_dist"]) - end_dist
+                if closer >= 5:
+                    approached.append({"text": lm["text"], "tier": lm["tier"], "closer": closer, "end_dist": end_dist})
+                    scale = 0.50 if lm["tier"] == "high" else 0.35
+                    best_approach_score = max(best_approach_score, min(scale, scale * (closer / 10.0)))
+
+    code_score: float | None
+    if not unseen:
+        code_score = None
+    elif not on_floor:
+        code_score = 0.0
+    elif reached_high:
+        code_score = 1.0
+    elif reached_useful:
+        code_score = 0.75
+    else:
+        code_score = round(best_approach_score, 4)
+
+    return {
+        "has_content": bool(mem_start.get("has_content")),
+        "floor_start": f0,
+        "unseen_count": len(unseen),
+        "unseen_preview": [f"{lm['text']} [start dist {lm['start_dist']}]" for lm in unseen[:4]],
+        "reached_high": reached_high,
+        "reached_useful": reached_useful,
+        "approached": approached[:3],
+        "applicable_lessons": list(mem_start.get("applicable_lessons") or []),
+        "n_landmarks": int(mem_start.get("n_landmarks", 0)),
+        "n_lessons": int(mem_start.get("n_lessons", 0)),
+        "code_score": code_score,
+    }
+
+
+def bird_mem_facts_line(mem_facts: dict[str, Any] | None) -> str:
+    """Compact code-checked memory-utilization summary shown inside each branch block."""
+    if not mem_facts or not mem_facts.get("has_content"):
+        return ""
+    f0 = int(mem_facts["floor_start"])
+    if mem_facts["unseen_count"] > 0:
+        unseen_txt = "; ".join(mem_facts["unseen_preview"])
+        outcome_parts: list[str] = []
+        if mem_facts["reached_high"] or mem_facts["reached_useful"]:
+            outcome_parts.append("REACHED: " + "; ".join([*mem_facts["reached_high"], *mem_facts["reached_useful"]]))
+        if mem_facts["approached"]:
+            outcome_parts.append("APPROACHED: " + "; ".join(
+                f"{a['text']} (+{a['closer']} tiles closer, now dist {a['end_dist']})" for a in mem_facts["approached"]
+            ))
+        outcome = " | ".join(outcome_parts) if outcome_parts else "did not reach or close >=5 tiles toward any memory-only landmark"
+        lm_line = f"memory-only F{f0} landmarks at start: {unseen_txt}\nthis branch: {outcome}"
+    else:
+        lm_line = f"memory-only F{f0} landmarks at start: none (all board landmarks on F{f0} already seen or on other floors)"
+    les = mem_facts.get("applicable_lessons") or []
+    les_line = f"applicable WORLD MEMORY lessons for F{f0}: {len(les)}"
+    return f"\n-- memory utilization (code-checked) --\n{lm_line}\n{les_line}"
+
+
+def apply_bird_mem_caps(
+    verdict: dict[str, Any],
+    facts: dict[str, Any] | None,
+    mem_facts: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Apply deterministic code anchors/caps to the BIRD judge's `mem_use` grade."""
+    out = dict(verdict)
+    caps: list[str] = []
+    if "mem_use" not in out or out["mem_use"] is None:
+        return out, caps
+    val = float(out["mem_use"])
+    reached_high = bool(mem_facts and mem_facts.get("reached_high"))
+    reached_useful = bool(mem_facts and mem_facts.get("reached_useful"))
+    died = bool(facts and facts.get("died"))
+    kills = int(facts.get("kills", 0)) if facts else 0
+    climbed = bool(facts and facts.get("climbed_up"))
+    excused = bool(facts and facts.get("climb_excuse"))
+
+    if reached_high and val < 0.80:
+        out["mem_use"] = 0.80
+        caps.append("floor_mem_reached_high")
+    elif reached_useful and val < 0.70:
+        out["mem_use"] = 0.70
+        caps.append("floor_mem_reached_useful")
+    elif died and kills == 0 and not (reached_high or reached_useful) and val > 0.35:
+        out["mem_use"] = 0.35
+        caps.append("cap_mem_died_nokill")
+    elif climbed and not excused and kills == 0 and not (reached_high or reached_useful) and val > 0.30:
+        out["mem_use"] = 0.30
+        caps.append("cap_mem_unexc_climb")
+    return out, caps
+
+
+BIRD_MEM_USE_RULES = """
+- mem_use (0.00-1.00): How effectively this branch ACTED ON the shared WORLD MEMORY (MILESTONE, LANDMARKS, LESSONS) \
+during its gameplay turns (do NOT reward merely repeating memory in notes without acting on it):
+  * 0.00-0.20: Repeated a mistake explicitly warned against in WORLD MEMORY LESSONS, walked into a documented hazard/dead-end, \
+or wandered aimlessly while ignoring an immediately actionable memory-only LANDMARK (not in KNOWN PLACES).
+  * 0.35-0.55: Neutral — played reasonably, or no WORLD MEMORY landmark or lesson applied to what happened in this branch \
+(give ~0.50 to all siblings when nothing in WORLD MEMORY was relevant to their situation so zero spurious noise is added).
+  * 0.65-0.85: Actively navigated toward a memory-only LANDMARK (see "-- memory utilization (code-checked) --") OR visibly \
+applied a relevant WORLD MEMORY LESSON on the start floor (e.g. crafted/brought gear/torches/vitals warned in LESSONS, \
+avoided a documented trap, or directly executed a lesson-guided combat/navigation tactic).
+  * 0.90-1.00: Reached/used a high-value memory-only LANDMARK (down-ladder, chest, fountain, ore) OR executed a decisive \
+lesson-guided tactic that directly prevented a documented failure or unlocked major floor progress."""
+
+
 BIRD_BRANCH_BLOCK = """\
 == Branch {label} ==
 -- game-counted facts (AUTHORITATIVE — trust these numbers over any ambiguity in text) --
-{bird_facts}
+{bird_facts}{bird_mem_facts}
 -- turn log ({turns} turns) --
 {turn_log}
 -- other events --
@@ -541,6 +765,6 @@ Anchors:
   * 0.05-0.25: Died (respawned naked on F0 — reset 9/9 vitals do NOT make this promising!) or climbed up unexcused.
   * 0.30-0.50: Alive on start floor but in vital crisis (HP<=3 or vital 0), missing core tools, or far from goals.
   * 0.55-0.75: Alive on start floor with healthy vitals & adequate gear, making progress toward ladder/achievements.
-  * 0.80-1.00: Standing on a deeper floor (or next to an open ladder ready to descend) with strong weapon/armour/torches and healthy vitals.{plan_choice_rules}{notes_grade_rules}
+  * 0.80-1.00: Standing on a deeper floor (or next to an open ladder ready to descend) with strong weapon/armour/torches and healthy vitals.{mem_use_rules}{plan_choice_rules}{notes_grade_rules}
 
 Answer with JSON only: {{"verdicts": [{{"branch": "A", "worked_on": "...", {answer_keys}}}, ...]}}"""

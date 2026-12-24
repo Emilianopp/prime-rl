@@ -54,12 +54,15 @@ from crafter_env.judge import JUDGE_BACKEND_USED, GroupRendezvous, _CrafterJudge
 from craftax_env.bird import (
     BIRD_BRANCH_BLOCK,
     BIRD_LLM_GRADES,
+    BIRD_MEM_USE_RULES,
     BIRD_TRAJECTORY_PROMPT,
     BirdGroupVerdict,
     apply_bird_cascade_caps,
+    apply_bird_mem_caps,
     bird_end_warning,
     bird_facts_line,
     bird_llm_score,
+    bird_mem_facts_line,
     classify_judge_failure,
     mask_post_leave_turn_log,
 )
@@ -758,12 +761,14 @@ class CraftaxBirdTrajectoryJudge(_CrafterJudge[BirdGroupVerdict]):
         plan_choice = shared.get("plan_choice")
         plan_check_start = f"\n-- {plan_choice['line']} --" if plan_choice else ""
         include_notes = any("notes_end" in (i.get("trajectory") or {}) for i in infos)
+        include_mem_use = any((i.get("trajectory") or {}).get("bird_mem_use") for i in infos)
         mask_leave = bool(shared.get("bird_mask_leave", True))
         light = _light_shown(infos)
         blocks = []
         for label, info in zip(LABELS, infos):
             t = info["trajectory"]
             facts = t.get("bird_facts") or {}
+            mem_facts = t.get("bird_mem_facts")
             tlog = t.get("turn_log") or "(no turn was played)"
             if mask_leave and facts:
                 tlog = mask_post_leave_turn_log(tlog, int(facts["f0"]), int(facts["f1"]), bool(facts["died"]))
@@ -772,6 +777,7 @@ class CraftaxBirdTrajectoryJudge(_CrafterJudge[BirdGroupVerdict]):
             blocks.append(BIRD_BRANCH_BLOCK.format(
                 label=label,
                 bird_facts=bird_facts_line(facts) if facts else "(no game-counted facts)",
+                bird_mem_facts=bird_mem_facts_line(mem_facts) if include_mem_use else "",
                 turns=info.get("turns", "?"),
                 turn_log=tlog,
                 events="\n".join(events) or "(none)",
@@ -787,6 +793,8 @@ class CraftaxBirdTrajectoryJudge(_CrafterJudge[BirdGroupVerdict]):
                 notes_end=_notes_end(t) if include_notes else "",
             ))
         answer_keys = '"progress": 0.50, "tactical": 0.50, "prospect": 0.50'
+        if include_mem_use:
+            answer_keys += ', "mem_use": 0.50'
         if include_notes:
             answer_keys += ', "notes": 2'
         return super().build_messages(
@@ -803,6 +811,7 @@ class CraftaxBirdTrajectoryJudge(_CrafterJudge[BirdGroupVerdict]):
             guide_start=GUIDE_START.format(guide=shared["guide"]) if guided else "",
             rules_start=RULES_START.format(rules=shared["rules"]) if ruled else "",
             brief_start=brief_tpl.format(brief=shared["brief"]["text"] or "(none yet)") if briefed else "",
+            mem_use_rules=BIRD_MEM_USE_RULES if include_mem_use else "",
             plan_choice_rules=PLAN_CHOICE_RULES if plan_choice else "",
             notes_grade_rules=NOTES_GRADE_RULES if include_notes else "",
             answer_keys=answer_keys,
@@ -1304,10 +1313,15 @@ async def _group_trajectory_once(judge: CraftaxTrajectoryJudge | CraftaxBirdTraj
     fell_back = used is not None and used != f"{getattr(judge.config, 'backend', 'openai')}:{judge.config.model}"
     if isinstance(judge, CraftaxBirdTrajectoryJudge):
         include_notes = any("notes_end" in (i.get("trajectory") or {}) for i in infos)
+        include_mem_use = any((i.get("trajectory") or {}).get("bird_mem_use") for i in infos)
         out = []
         for label in labels:
             v = by_label[label]
             got: dict[str, Any] = {g: float(getattr(v, g)) for g in BIRD_LLM_GRADES}
+            if include_mem_use:
+                if v.mem_use is None:
+                    raise RuntimeError(f"trajectory verdict for branch {label} lacks ['mem_use']")
+                got["mem_use"] = float(v.mem_use)
             if include_notes:
                 if v.notes is None:
                     raise RuntimeError(f"trajectory verdict for branch {label} lacks ['notes']")
@@ -1334,7 +1348,7 @@ def _merge_repeat_verdicts(passes: list[list[dict[str, Any]]]) -> list[dict[str,
     n_branches = len(passes[0])
     merged: list[dict[str, Any]] = []
     is_bird = bool(passes[0][0].get("bird_mode"))
-    avg_keys = BIRD_LLM_GRADES if is_bird else tuple(k for k in passes[0][0] if k in GRADE_MAX)
+    avg_keys = ((*BIRD_LLM_GRADES, "mem_use") if is_bird else tuple(k for k in passes[0][0] if k in GRADE_MAX))
     for i in range(n_branches):
         vs = [p[i] for p in passes]
         base = dict(vs[0])
@@ -1456,6 +1470,7 @@ async def judge_trajectory_group(
     writer_effort: str | None = None,
     written: Callable[..., Any] | None = None,
     notes_weight: float = 0.0,
+    mem_use_weight: float = 0.0,
     repeats: int = 1,
 ) -> float | None:
     """The RL pipeline: meet the node's other branches on disk and take this branch's verdict from the
@@ -1505,7 +1520,8 @@ async def judge_trajectory_group(
         return None
     return apply_trajectory(trace, verdict, weight=weight, timing=timing, episode_log=episode_log, cost=cost,
                             condition_weight=condition_weight, search_weight=search_weight, choice_weight=choice_weight,
-                            grade_weights=grade_weights, waste_cap=waste_cap, notes_weight=notes_weight)
+                            grade_weights=grade_weights, waste_cap=waste_cap, notes_weight=notes_weight,
+                            mem_use_weight=mem_use_weight)
 
 
 def apply_trajectory(
@@ -1522,6 +1538,7 @@ def apply_trajectory(
     grade_weights: dict[str, float] | None = None,
     waste_cap: int | None = None,
     notes_weight: float = 0.0,
+    mem_use_weight: float = 0.0,
 ) -> float:
     """Record a verdict as the ``trajectory`` reward, its grades as metrics, and a
     ``craftax-trajectory`` line in the episode log. With `condition_weight` > 0 the branch's own condition grade
@@ -1534,13 +1551,24 @@ def apply_trajectory(
     traj_info = info.get("trajectory") or {}
     is_bird = bool(verdict.get("bird_mode")) or ("tactical" in verdict and "advance" not in verdict)
     extra: dict[str, Any] = {}
+    mem_metrics: dict[str, float] = {}
     if is_bird:
         grades = [g for g in BIRD_LLM_GRADES if g in verdict]
         bird_raw = {g: float(verdict[g]) for g in grades}
+        if "mem_use" in verdict and verdict["mem_use"] is not None:
+            bird_raw["mem_use"] = float(verdict["mem_use"])
+        caps_fired: list[str] = []
         if traj_info.get("bird_caps", True) and traj_info.get("bird_facts"):
             verdict, caps_fired = apply_bird_cascade_caps(verdict, traj_info.get("bird_facts"))
-        else:
-            caps_fired = []
+        if "mem_use" in verdict and verdict["mem_use"] is not None:
+            if traj_info.get("bird_caps", True):
+                verdict, mem_caps = apply_bird_mem_caps(verdict, traj_info.get("bird_facts"), traj_info.get("bird_mem_facts"))
+                caps_fired = [*caps_fired, *mem_caps]
+            mem_sc = float(verdict["mem_use"])
+            mem_metrics = {"trajectory_mem_use": mem_sc, "trajectory_mem_use_raw": float(bird_raw["mem_use"])}
+            extra["mem_use"] = mem_sc
+            if mem_use_weight > 0:
+                trace.record_reward("mem_use", mem_sc, mem_use_weight)
         score = bird_llm_score(verdict, grade_weights=grade_weights)
         grades_score = score
         condition = None
@@ -1608,6 +1636,7 @@ def apply_trajectory(
             "trajectory_repeats": float(extra.get("repeats", 1))} if is_bird else {}),
         "trajectory_judge_fallback": float(bool(verdict.get("judge_fallback"))),
         **{f"trajectory_{g}": float(verdict[g]) for g in grades},
+        **mem_metrics,
         **notes_metrics,
         **{f"trajectory_judge_{k}": float(v) for k, v in timing.items()},
         **{f"trajectory_judge_{k}": float(v) for k, v in (cost or {}).items()},
