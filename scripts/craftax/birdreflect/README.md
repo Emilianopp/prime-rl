@@ -21,3 +21,18 @@ ACCOUNT=<your_tamia_account> bash "$SCRATCH/factory/agent-rl/wt-roots-$SHA/scrip
 Optional environment overrides (none hardcoded):
 - `CLAUDE_JUDGE_TOKEN_FILE` / `CLAUDE_JUDGE_CONFIG_DIR` (defaults to `~/.claude_judge_token` and `~/.claude-judge`)
 - `REPO` (auto-detects `$SCRATCH/factory/agent-rl/prime-rl` or `prime-rl-cx`)
+
+## Launch on Lynx (4x B200)
+
+```bash
+cd "$SCRATCH/factory/agent-rl/prime-rl"
+git fetch origin craftax-4b-bird-reflect
+SHA=$(git rev-parse --short=9 origin/craftax-4b-bird-reflect)
+git worktree add --detach "$SCRATCH/factory/agent-rl/wt-roots-$SHA" origin/craftax-4b-bird-reflect
+
+# Launch global scope (or pass 'world' as first arg):
+bash "$SCRATCH/factory/agent-rl/wt-roots-$SHA/scripts/craftax/birdreflect/submit_lynx.sh" global 4 200 5:59:00
+```
+
+Optional environment overrides (none hardcoded):
+- `ACCOUNT` (defaults to `mila`), `CLAUDE_JUDGE_TOKEN_FILE` / `CLAUDE_JUDGE_CONFIG_DIR`, `CLAUDE_JUDGE_BIN` / `CODEX_JUDGE_BIN` (auto-detected under `$SCRATCH/factory/judge-bin/`), `EXCLUDE`, `SGL_ATTN` (defaults to `flashinfer`).
