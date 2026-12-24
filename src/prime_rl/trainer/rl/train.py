@@ -109,7 +109,7 @@ def train(config: TrainerConfig):
     # Set precision
     setup_torch_distributed(
         timeout=timedelta(seconds=config.dist_timeout_seconds),
-        enable_gloo=config.model.offload == "full",
+        enable_gloo=(config.model.offload == "full") or (float(getattr(config.loss, "kl_coef", 0.0) or 0.0) > 0),
     )
     if config.model.offload == "full":
         setup_full_cpu_optimizer_offload()
