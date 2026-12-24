@@ -3007,7 +3007,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         game, guide_track["floor"], guide_track["start"], guide_check.state(game), guide_track["descents"],
                         guide_track["sleeps"], len(deaths) + ended_dead)
                 if cfg.trajectory_notes_grade:
-                    cap, warn = notes_crisis_cap(notes, sections["PLAN"], game.snapshot()["vitals"], glyph.achievement_names())
+                    cap, warn = notes_crisis_cap(
+                        notes, sections["PLAN"], game.snapshot()["vitals"], glyph.achievement_names(),
+                        achievements=set(achievements), cap_vital_topping=cfg.trajectory_bird,
+                    )
                     info["trajectory"]["notes_end"] = (notes or "").strip()[:900]
                     if cap is not None:
                         info["trajectory"]["notes_cap"] = cap

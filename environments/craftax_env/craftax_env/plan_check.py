@@ -535,15 +535,27 @@ _URGENT_HP_FIX = re.compile(
 )
 
 
+_NON_VITAL_PROGRESS = re.compile(
+    r"\b(?:ladder|descend|enter_|kill|orc|zombie|skeleton|gnome|mob|monster|iron|coal|diamond|sapphire|ruby|"
+    r"sword|pickaxe|table|furnace|torch|chest|armour|armor|bow|arrow|enchant)\b",
+    re.IGNORECASE,
+)
+
+
 def notes_crisis_cap(
     notes: str | None,
     plan_lines: list[str],
     vitals: dict[str, Any],
     names: list[str],
+    *,
+    achievements: set[str] | None = None,
+    cap_vital_topping: bool = False,
 ) -> tuple[int | None, str]:
     """Deterministic hard guard for `env.trajectory_notes_grade`: returns (cap, warn).
     Caps the trajectory judge's `notes` grade at 0 when notes/PLAN are empty, or when the branch ends alive
-    in an urgent crisis (food/drink/energy <= URGENT or HP <= 3) and subgoal 1 ignores it."""
+    in an urgent crisis (food/drink/energy <= URGENT or HP <= 3) and subgoal 1 ignores it.
+    With `cap_vital_topping=True` (BIRD Judge Iteration 2), also caps `notes` at 1 when HP >= 6 and subgoal 1
+    is purely topping off a vital that is already >= 5 (and not an unlocked-yet achievement)."""
     if not (notes or "").strip() or not plan_lines:
         return 0, "empty or missing PLAN in notes"
     hp = int(vitals.get("health", 9))
@@ -551,10 +563,24 @@ def notes_crisis_cap(
         return None, ""
     food, drink, energy = int(vitals.get("food", 9)), int(vitals.get("drink", 9)), int(vitals.get("energy", 9))
     urgent = [v for v in ("drink", "food", "energy") if int(vitals.get(v, 9)) <= URGENT]
-    if not urgent and hp > 3:
-        return None, ""
     subgoals = parse_plan(plan_lines, names)
     first_text = subgoals[0].goal if subgoals else next((ln.strip() for ln in plan_lines if ln.strip()), "")
+    if not urgent and hp > 3:
+        if cap_vital_topping and hp >= 6 and first_text and not _NON_VITAL_PROGRESS.search(first_text):
+            have = achievements or set()
+            first_ach = subgoals[0].achievement if subgoals else None
+            for v in ("food", "drink", "energy"):
+                val = int(vitals.get(v, 9))
+                if val < 5:
+                    continue
+                is_v = _restores(subgoals[0], v) if subgoals else bool(re.search(_VITAL_FIX[v][1], first_text, re.IGNORECASE))
+                if not is_v:
+                    continue
+                # Allow if this vital action is still an uncompleted achievement (e.g., first eat_cow / collect_drink)
+                if first_ach and first_ach in _VITAL_FIX[v][0] and first_ach not in have:
+                    return None, ""
+                return 1, f"vital-topping detour: subgoal 1 tops off {v} ({val}/9) when HP {hp}/9 and {v} >= 5 (no crisis)"
+        return None, ""
     fixes_vital = (
         any((_restores(subgoals[0], v) if subgoals else bool(re.search(_VITAL_FIX[v][1], first_text, re.IGNORECASE)))
             for v in urgent)

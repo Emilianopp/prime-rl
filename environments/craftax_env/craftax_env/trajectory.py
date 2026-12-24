@@ -488,8 +488,9 @@ and the missing-achievements table):
   0 = empty/unreadable, ignores an urgent end-state crisis (HP <= 3 or food/drink/energy <= 2 not handled in \
 subgoal 1), asks for something impossible/already done, or fabricates places/items;
   1 = generic, vague, or collapsed plan — e.g. just says "enter_<floor> / go down the ladder" when the floor's \
-ladder is still LOCKED (needs kills < 8) or UNSEEN without saying how to get the kills or where to search, or \
-picks a poor/unhelpful detour when a clear next step is at hand;
+ladder is still LOCKED (needs kills < 8) or UNSEEN without saying how to get the kills or where to search, \
+wastes subgoal 1 topping off food/drink/energy when that vital is already >= 5 (with HP >= 6 and not a missing \
+achievement) instead of advancing an open goal or down-ladder, or picks a poor/unhelpful detour when a clear next step is at hand;
   2 = sensible, actionable subgoal 1 grounded in the end state (concrete next prerequisite, killing remaining \
 mobs toward 8/8, searching an unexplored direction / lighting dark ground, rebuilding lost tools, or descending \
 an OPEN seen ladder), with adequate PLAN + STATE;

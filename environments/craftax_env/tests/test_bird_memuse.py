@@ -195,3 +195,45 @@ def test_bird_memuse_config_validation():
         CraftaxEnvConfig(segment_turns=40, bird_mem_use_weight=0.5)
     with pytest.raises(ValueError, match="trajectory_bird_mem_use"):
         CraftaxEnvConfig(segment_turns=40, state_dir="/tmp/st", world_brief=True, trajectory_weight=1.0, trajectory_bird_mem_use=True, judge=CrafterJudgeConfig(model="stub"))
+
+
+def test_notes_vital_topping_cap():
+    from craftax_env.plan_check import notes_crisis_cap
+
+    names = ["eat_cow", "collect_drink", "wake_up", "enter_dungeon", "make_iron_sword"]
+    # Already unlocked eat_cow + food=6 + HP=8 -> capped at 1
+    cap, warn = notes_crisis_cap(
+        "PLAN:\n1. eat_cow at F0 (27,13) - done when Food:9\nSTATE:\nok",
+        ["1. eat_cow at F0 (27,13) - done when Food:9"],
+        {"health": 8, "food": 6, "drink": 7, "energy": 7},
+        names,
+        achievements={"eat_cow", "collect_drink"},
+        cap_vital_topping=True,
+    )
+    assert cap == 1 and "vital-topping" in warn
+
+    # eat_cow NOT unlocked yet -> allowed (still a valid achievement!)
+    cap_new, _ = notes_crisis_cap(
+        "PLAN:\n1. eat_cow at F0 (27,13)\nSTATE:\nok",
+        ["1. eat_cow at F0 (27,13)"],
+        {"health": 8, "food": 6, "drink": 7, "energy": 7},
+        names,
+        achievements=set(),
+        cap_vital_topping=True,
+    )
+    assert cap_new is None
+
+    # food=4 (<5) or HP=4 (<6) -> allowed
+    assert notes_crisis_cap("PLAN:\n1. eat cow\nSTATE:\nok", ["1. eat cow"], {"health": 8, "food": 4, "drink": 7, "energy": 7}, names, achievements={"eat_cow"}, cap_vital_topping=True)[0] is None
+    assert notes_crisis_cap("PLAN:\n1. eat cow\nSTATE:\nok", ["1. eat cow"], {"health": 4, "food": 6, "drink": 7, "energy": 7}, names, achievements={"eat_cow"}, cap_vital_topping=True)[0] is None
+
+    # Real vital crisis ignored -> still hard-capped at 0
+    cap0, warn0 = notes_crisis_cap(
+        "PLAN:\n1. enter_dungeon\nSTATE:\nok",
+        ["1. enter_dungeon"],
+        {"health": 8, "food": 6, "drink": 1, "energy": 7},
+        names,
+        achievements={"eat_cow", "collect_drink"},
+        cap_vital_topping=True,
+    )
+    assert cap0 == 0 and "URGENT" in warn0
