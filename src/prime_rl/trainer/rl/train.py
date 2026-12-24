@@ -176,11 +176,12 @@ def train(config: TrainerConfig):
                 "lora": None,
             }
         )
+        ref_cpu_offload = config.model.offload == "full"
         logger.info(
-            f"Initializing frozen base reference model for KL penalty (kl_coef={base_kl_coef}, base={ref_cfg.name}, cpu_offload=True)"
+            f"Initializing frozen base reference model for KL penalty (kl_coef={base_kl_coef}, base={ref_cfg.name}, cpu_offload={ref_cpu_offload})"
         )
         t_ref = time.perf_counter()
-        ref_model = setup_model(ref_cfg, parallel_dims, loading_from_checkpoint_later=False, cpu_offload=True)
+        ref_model = setup_model(ref_cfg, parallel_dims, loading_from_checkpoint_later=False, cpu_offload=ref_cpu_offload)
         ref_model.eval()
         ref_model.requires_grad_(False)
         logger.info(f"Initialized base reference model in {format_time(time.perf_counter() - t_ref)}")

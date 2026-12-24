@@ -94,8 +94,8 @@ class Qwen3_5VisionAttention(nn.Module):
             self.qkv(hidden_states).view(sequence_length, 3, self.num_heads, self.head_dim).unbind(dim=1)
         )
         cos, sin = position_embeddings
-        cos = cos.unsqueeze(1).float()
-        sin = sin.unsqueeze(1).float()
+        cos = cos.to(query.device).unsqueeze(1).float()
+        sin = sin.to(query.device).unsqueeze(1).float()
         query_dtype = query.dtype
         query = ((query.float() * cos) + (rotate_half(query.float()) * sin)).to(query_dtype)
         key = ((key.float() * cos) + (rotate_half(key.float()) * sin)).to(query_dtype)
