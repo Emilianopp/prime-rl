@@ -491,18 +491,21 @@ def bird_mem_start_state(
     game: Any,
     explored: np.ndarray,
     brief_doc: dict[str, Any] | None,
+    *,
+    strategy_rules: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Snapshot memory-only landmarks on `game.floor` and applicable lessons at segment start.
+    """Snapshot memory-only landmarks on `game.floor` and applicable lessons/strategy rules at segment start.
 
     A landmark is *memory-only* when its coordinate `(r, c)` on `floor_start` has NOT yet been seen
     in this attempt's `explored` mask (so it is absent from `KNOWN PLACES` and can only be known by
     reading `WORLD MEMORY`).
     """
-    if not brief_doc:
+    extra_rules = [str(x).strip() for x in (strategy_rules or []) if str(x).strip()]
+    if not brief_doc and not extra_rules:
         return None
-    board = brief.board_of(brief_doc)
+    board = brief.board_of(brief_doc) if brief_doc else {"milestone": "", "landmarks": [], "lessons": []}
     landmarks = list(board.get("landmarks") or [])
-    lessons = list(board.get("lessons") or [])
+    lessons = list(board.get("lessons") or []) + extra_rules
     milestone = str(board.get("milestone") or "").strip()
     if not (landmarks or lessons or milestone):
         return None

@@ -88,7 +88,7 @@ from craftax_env.segments import (
     with_memory_request,
     with_notes_protocol,
 )
-from craftax_env import brief, guide, guide_check, rulebook, turn_log, world
+from craftax_env import brief, guide, guide_check, rulebook, strategy, turn_log, world
 from craftax_env.adherence import FLOOR_ENTRY, AdherenceTracker, parse_plan
 from craftax_env.navigation import ExplorationTracker, exploration_aid, observe_game
 from craftax_env.plan_check import check_plan, fix_plan_places, notes_crisis_cap
@@ -490,6 +490,15 @@ class CraftaxEnvConfig(vf.EnvConfig):
     world_board_freeze_lessons: bool = False
     """world_brief_mode = "board": skip the policy's board-write turn and leave LESSONS untouched (useful with
     `world_board_code_ml=True` for code-landmarks-only or pre-seeded oracle-lesson reader ceiling evals)."""
+    strategy_reflect: bool = False
+    """Coordinated Contrastive Reflection (strategy.py): replaces uncoordinated per-segment board lesson pushing
+    with a group-level zero-leak Contrastive Digest reflected on by all siblings (`CATEGORY + TIP`), graded by
+    a 1-call BIRD Reflection Judge (3-level accuracy 0/1/2, group-relative GRPO, top accuracy==2 winner commits)."""
+    strategy_scope: Literal["world", "global"] = "world"
+    """strategy_reflect: 'world' keeps Strategy Guide per seed (<state_dir>/world_strategy/<seed>.json);
+    'global' shares one cross-world Strategy Guide (<state_dir>/world_strategy/global.json)."""
+    strategy_commit_threshold: float = Field(0.78, ge=0.0, le=1.0)
+    """strategy_reflect: minimum BIRD Reflection Judge score (with accuracy==2, novel, category_ok) to commit."""
     trajectory_plan_choice: bool = False
     """trajectory judge: show whether the parent plan's subgoal 1 was valid at segment start (`plan_next`), and
     calibrate the `choice` rubric to reward following a valid plan (and acting on WORLD MEMORY) rather than overriding
@@ -869,6 +878,8 @@ class CraftaxEnvConfig(vf.EnvConfig):
             raise ValueError('world_brief_mode = "board" needs world_brief')
         if self.world_board_code_ml and not (self.world_brief and self.world_brief_mode == "board"):
             raise ValueError('world_board_code_ml needs world_brief and world_brief_mode = "board"')
+        if self.strategy_reflect and not (self.world_brief and self.world_brief_mode == "board" and self.memory_writer == "policy" and not self.rule_book):
+            raise ValueError('strategy_reflect needs world_brief, world_brief_mode = "board", memory_writer = "policy", and rule_book = False')
         if self.trajectory_plan_choice and (self.trajectory_weight <= 0) and not self.trajectory_keep:
             raise ValueError("trajectory_plan_choice needs trajectory_weight > 0")
         if self.trajectory_notes_grade and (self.trajectory_weight <= 0) and not self.trajectory_keep:
@@ -1116,6 +1127,19 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 self.config.judge_group_timeout_s)
         return rv
 
+    def _reflect_rendezvous(self) -> GroupRendezvous:
+        rv = self.__dict__.get("_reflect_rendezvous_obj")
+        if rv is None:
+            if not self.config.state_dir:
+                raise ValueError("strategy_reflect needs state_dir (the branches meet on disk)")
+            rv = self.__dict__["_reflect_rendezvous_obj"] = GroupRendezvous(
+                os.path.join(self.config.state_dir, "reflect_groups"),
+                self.config.judge_group_size,
+                min(float(self.config.judge_group_timeout_s), 120.0),
+                poll_s=0.25,
+            )
+        return rv
+
     def _plan_score_path(self, node_id: str | None) -> str | None:
         if not self.config.state_dir or not node_id:
             return None
@@ -1265,6 +1289,29 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         info = trace.info.get("craftax") or {}
         wrote, verdict = info.get("write"), (info.get("trajectory_judge") or {}).get("written")
         if cfg.memory_writer != "policy" or not wrote or "write_score" in info:
+            return
+        if wrote.get("mode") == "strategy_reflect":
+            if not verdict:
+                verdict = {"mode": "strategy_reflect", "score": 0.0, "pass": False, "entered": False, "unjudged": True}
+            score = float(verdict.get("score") or 0.0)
+            info["write_score"] = score
+            info["written"] = verdict
+            trace.record_reward("write", score, cfg.write_weight)
+            if wrote.get("nodes"):
+                request_term_routing(trace, {"write": list(wrote["nodes"])})
+            acc = verdict.get("accuracy")
+            trace.record_metrics({
+                "write_score": score,
+                "write_reflect_pass": float(bool(verdict.get("pass"))),
+                "write_reflect_entered": float(bool(verdict.get("entered"))),
+                "write_reflect_none": float(bool(verdict.get("is_none"))),
+                "write_reflect_parse_fail": float(verdict.get("cap") == "parse_fail"),
+                "write_reflect_acc0": float(acc == 0),
+                "write_reflect_acc1": float(acc == 1),
+                "write_reflect_acc2": float(acc == 2),
+                "strategy_rules_count": float(verdict.get("strategy_rules_count") or 0),
+            })
+            trace.info["craftax"] = info
             return
         if wrote.get("mode") == "board":
             if not verdict:  # no group verdict (lone branch / failed call): score only unreadable or local checks
@@ -1549,6 +1596,137 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             row["score"] = float(max(-2.0 * cfg.write_penalty, min(1.0, raw_sum)))
         return out
 
+    async def _check_strategy_writes(
+        self,
+        infos: list[dict[str, Any]],
+        writes: list[dict[str, Any]],
+        *,
+        gate: Any,
+        price: Any,
+        costs: list | None,
+    ) -> list[dict[str, Any]]:
+        """strategy_reflect: update code MILESTONE/LANDMARKS (if world_board_code_ml), grade all K sibling
+        Strategy Guide reflection candidates in ONE BIRD Reflection Judge call (or deterministic code check when
+        world_board_judge=False), and commit ONLY the single highest-scoring accuracy==2 winner."""
+        from craftax_env.trajectory import CF_GUIDE
+
+        cfg, shared = self.config, infos[0]["trajectory"]
+        seed = int(shared["seed"])
+        node = str(infos[0].get("node_id") or "")
+
+        # 1. Maintain deterministic code MILESTONE + LANDMARKS in world_brief/<seed>.json
+        if cfg.world_board_code_ml:
+            code_obs_list = [o for i in infos if isinstance((o := i.get("code_board_obs")), dict)]
+            if code_obs_list:
+                briefs_file = brief.open_briefs(cfg.state_dir, seed)
+                limits_b = brief.BoardLimits(max_landmarks=cfg.world_board_max_landmarks, max_lessons=cfg.world_board_max_lessons)
+                await asyncio.to_thread(
+                    brief.apply_code_board_updates, briefs_file, obs_list=code_obs_list, lessons=[], limits=limits_b, node=node,
+                )
+
+        # 2. Collect Strategy Guide reflection candidates
+        store = strategy.open_strategy(cfg.state_dir, seed, scope=cfg.strategy_scope)
+        live_doc = await asyncio.to_thread(store.read)
+        cur_strategy = strategy.strategy_of(live_doc)
+        total_rules = sum(len(v) for v in cur_strategy.values())
+
+        cand_indices = [i for i, w in enumerate(writes) if w and w.get("mode") == "strategy_reflect"]
+        out: list[dict[str, Any]] = [
+            {"mode": "strategy_reflect", "score": 0.0, "pass": False, "entered": False, "strategy_rules_count": total_rules}
+            for _ in infos
+        ]
+        if not cand_indices:
+            return out
+
+        candidates = [{"raw": str(writes[i].get("raw") or ""), "parsed": writes[i].get("parsed") or {"ok": False, "why": "missing"}} for i in cand_indices]
+        digest = next((str(writes[i].get("digest") or "") for i in cand_indices if writes[i].get("digest")), "")
+        if not digest:
+            items = [
+                strategy.branch_digest_item(
+                    node_id=str(inf.get("node_id") or idx),
+                    start_floor=int(inf.get("start_floor") or 0),
+                    end_floor=int(inf.get("floor") or 0),
+                    max_floor=int(inf.get("max_floor") or 0),
+                    achievements_before=inf.get("achievements_before") or [],
+                    achievements_after=inf.get("achievements") or [],
+                    kills=int((inf.get("depth_parts") or {}).get("kills") or 0),
+                    died=bool(inf.get("deaths")),
+                    turns_lost_total=int(inf.get("turns_lost_total") or 0),
+                    turns_lost=inf.get("turns_lost") or {},
+                    events=inf.get("events") or [],
+                    record_before=str(inf.get("record_before") or ""),
+                    record_end=str(inf.get("record") or ""),
+                )
+                for idx, inf in enumerate(infos)
+            ]
+            digest = strategy.build_contrastive_digest(items)
+
+        judge = CraftaxMemoryWriter(self._board_judge_config()) if (cfg.world_board_judge and cfg.judge is not None) else None
+        effort = cfg.judge_write_effort or None
+
+        scored: list[dict[str, Any]] | None = None
+        winner_local: int | None = None
+        if judge is not None:
+            graded = await strategy.grade_strategy_candidates(
+                judge,
+                guide=CF_GUIDE,
+                current_strategy=cur_strategy,
+                digest=digest,
+                candidates=candidates,
+                gate=gate,
+                price=price,
+                costs=costs,
+                effort=effort,
+                commit_threshold=cfg.strategy_commit_threshold,
+            )
+            if graded is not None:
+                scored, winner_local = graded
+        else:
+            scored = []
+            for idx_c, c in enumerate(candidates):
+                ok_c, sc_c, why_c = strategy.code_only_strategy_check(c["parsed"], cur_strategy)
+                p = c["parsed"]
+                scored.append({
+                    "id": f"C{idx_c + 1}",
+                    "score": sc_c,
+                    "pass": ok_c,
+                    "is_none": bool(p.get("is_none")),
+                    "accuracy": 2 if ok_c else 0,
+                    "cap": "" if ok_c else why_c,
+                    "why": why_c,
+                    "category": p.get("category") or "",
+                    "tip": p.get("tip") or "",
+                })
+                if ok_c and winner_local is None:
+                    winner_local = idx_c
+
+        if scored is None:
+            for i in cand_indices:
+                out[i].update(unjudged=True, cap="judge_failed")
+            return out
+
+        committed = False
+        if winner_local is not None:
+            w_row = scored[winner_local]
+            committed, updated_board = await asyncio.to_thread(
+                strategy.apply_strategy_tip,
+                store,
+                category=str(w_row.get("category") or ""),
+                tip=str(w_row.get("tip") or ""),
+                node=node,
+            )
+            total_rules = sum(len(v) for v in updated_board.values())
+
+        for local_i, b_idx in enumerate(cand_indices):
+            s = scored[local_i]
+            out[b_idx] = {
+                "mode": "strategy_reflect",
+                **s,
+                "entered": bool(committed and local_i == winner_local),
+                "strategy_rules_count": total_rules,
+            }
+        return out
+
     async def _check_writes(self, infos: list[dict[str, Any]], *, gate: Any, price: Any, costs: list | None
                             ) -> list[dict[str, Any]] | None:
         """memory_writer = "policy": the leader of a sibling-group call scores what each branch wrote. Per branch
@@ -1560,6 +1738,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         writes = [i.get("write") or {} for i in infos]
         if not any(writes) and not (cfg.world_board_code_ml and any(i.get("code_board_obs") for i in infos)):
             return None
+        if cfg.strategy_reflect and cfg.world_brief and cfg.world_brief_mode == "board" and not cfg.rule_book:
+            return await self._check_strategy_writes(infos, writes, gate=gate, price=price, costs=costs)
         if cfg.world_brief and cfg.world_brief_mode == "board" and "brief" in shared and not cfg.rule_book:
             return await self._check_board_writes(infos, writes, gate=gate, price=price, costs=costs)
         judge, limits, node = CraftaxMemoryWriter(cfg.judge), rulebook.Limits(), str(infos[0].get("node_id"))
@@ -1755,6 +1935,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     self._adherence_rendezvous().mark_gone(key, member)
             if (self.trajectory_on() or self.board_writes_on()) and cfg.state_dir and cfg.tree_depth == 0:
                 self._trajectory_rendezvous().mark_gone(key, member)
+            if cfg.strategy_reflect and cfg.state_dir and cfg.tree_depth == 0:
+                self._reflect_rendezvous().mark_gone(key, member)
         except OSError as exc:
             logger.warning("could not mark branch %s of node %s gone: %s", member, key, exc)
 
@@ -2106,6 +2288,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{note}")
         # world_brief: this world's long-term goal / collaborative board, the same text for every branch of its tree
         brief_start = None
+        strategy_start: dict[str, list[str]] | None = None
+        strategy_start_rules: list[str] = []
         map_start = item_map_start = None
         if segmented and cfg.world_brief:
             brief_start = await asyncio.to_thread(brief.open_briefs(cfg.state_dir, seed).read)
@@ -2115,6 +2299,13 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if cfg.world_brief_mode == "board" and cfg.world_board_code_ml:
                 map_start = np.array(game.state.map, copy=True)
                 item_map_start = np.array(game.state.item_map, copy=True)
+            if cfg.strategy_reflect:
+                strategy_doc = await asyncio.to_thread(strategy.open_strategy(cfg.state_dir, seed, scope=cfg.strategy_scope).read)
+                strategy_start = strategy.strategy_of(strategy_doc)
+                strategy_start_rules = [x for xs in strategy_start.values() for x in xs]
+                sec = strategy.strategy_prompt_section(strategy_start)
+                if sec:
+                    task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{sec}")
 
         def rules_fire(reply: int) -> list[str]:
             """rule_book: the rules whose trigger just became true and that this branch is shown, added to the
@@ -2144,8 +2335,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         kills_start = world.ladder_kills(game)  # depth_weight: each floor's kills toward its down-ladder at the start
         bird_start = bird.bird_state_summary(game, explored) if (segmented and (cfg.bird_code_weight > 0 or cfg.trajectory_bird)) else None
         bird_mem_start = (
-            bird.bird_mem_start_state(game, explored, brief_start)
-            if (segmented and brief_start is not None and (cfg.bird_mem_use_weight > 0 or cfg.trajectory_bird_mem_use))
+            bird.bird_mem_start_state(game, explored, brief_start, strategy_rules=strategy_start_rules)
+            if (segmented and (brief_start is not None or strategy_start_rules) and (cfg.bird_mem_use_weight > 0 or cfg.trajectory_bird_mem_use))
             else None
         )
         state_before = world.state_value(game, explored, cfg.state_any_floor)[0] if segmented else 0.0
@@ -2194,7 +2385,12 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 traj_start["rules"] = "\n".join(rulebook.rule_row(r) for r in rules_start
                                                 if r.get("floor") in (None, game.floor)) or "(none yet)"
             if brief_start is not None:
-                traj_start["brief"] = {"text": brief_start["text"], "version": int(brief_start["version"]),
+                b_txt = brief_start["text"]
+                if strategy_start is not None:
+                    sec = strategy.strategy_prompt_section(strategy_start)
+                    if sec:
+                        b_txt = f"{b_txt}\n\n{sec}" if b_txt else sec
+                traj_start["brief"] = {"text": b_txt, "version": int(brief_start["version"]),
                                        "mode": cfg.world_brief_mode}
             if cfg.trajectory_plan_choice:
                 if parent_notes["PLAN"]:
@@ -2252,6 +2448,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         turn_rows: list[dict[str, Any]] = []  # turn_log: one row per model turn
         notes_rows: list[dict[str, Any]] = []  # turn_log: the notes request(s) and reply(ies)
         start_hash = turn_log.state_hash(game) if logging_turns else None
+        reflect_met = False
         async with agent.interaction(task, **({"memory": memory} if memory is not None else {})) as interaction:
             segment = await interaction.turn(opening)
             # segment_tokens_play: what the first prompt took (the first call's input) is not play
@@ -2581,7 +2778,94 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 if reply.terminated:
                     end = "terminated_at_summary"
                 elif cfg.world_board_freeze_lessons and cfg.world_brief and cfg.world_brief_mode == "board" and not cfg.rule_book:
-                    pass  # lessons frozen (e.g., code-landmarks-only or oracle-board eval); skip policy write turn
+                    pass  # lessons frozen (e.g., code-landmarks-only or eval attempt-end reflection); skip per-segment write turn
+                elif cfg.strategy_reflect and cfg.memory_writer == "policy" and cfg.world_brief and cfg.world_brief_mode == "board" and not cfg.rule_book:
+                    # Coordinated Contrastive Reflection: siblings meet to build ONE shared zero-leak Contrastive Digest,
+                    # then each sibling samples one Style A `<memory>CATEGORY/TIP</memory>` reflection for K-way GRPO!
+                    gkey_r = group_key(node)
+                    end_rec_r = game_record(
+                        game, stations=stations, record_stations=cfg.record_stations, depth=depth + 1,
+                        first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory,
+                        previous=False,
+                    )
+                    kills_end_r = world.ladder_kills(game)
+                    kills_delta_r = max(0, int(kills_end_r.get(floor_start, 0)) - int(kills_start.get(floor_start, 0)))
+                    digest_item = strategy.branch_digest_item(
+                        node_id=trace_id,
+                        start_floor=floor_start,
+                        end_floor=game.floor,
+                        max_floor=max_floor,
+                        achievements_before=achievements_before,
+                        achievements_after=sorted(game.achievements),
+                        kills=kills_delta_r,
+                        died=bool(deaths) or (end == "died"),
+                        turns_lost_total=int(wasted.total) if wasted is not None else 0,
+                        turns_lost=dict(wasted.lost_by_kind) if wasted is not None else {},
+                        events=timeline.lines(),
+                        record_before=record_before or "",
+                        record_end=end_rec_r,
+                    )
+                    cur_strat_r = strategy_start if strategy_start is not None else strategy.empty_strategy()
+                    shared_digest = ""
+                    if gkey_r and cfg.state_dir and cfg.tree_depth == 0 and cfg.judge_group_size > 1:
+                        async def _build_group_digest(items_list: list[dict[str, Any]]):
+                            t_d = time.monotonic()
+                            d_txt = strategy.build_contrastive_digest(items_list)
+                            live_s = strategy.strategy_of(
+                                await asyncio.to_thread(strategy.open_strategy(cfg.state_dir, seed, scope=cfg.strategy_scope).read)
+                            )
+                            payload = {"digest": d_txt, "strategy": live_s}
+                            return [payload for _ in items_list], time.monotonic() - t_d, None, None
+
+                        reflect_met = True
+                        met_payload, _ = await self._reflect_rendezvous().meet(gkey_r, trace_id, digest_item, _build_group_digest)
+                        if isinstance(met_payload, dict) and met_payload.get("digest"):
+                            shared_digest = str(met_payload["digest"])
+                            cur_strat_r = met_payload.get("strategy") or cur_strat_r
+                    if not shared_digest:
+                        shared_digest = strategy.build_contrastive_digest([digest_item])
+                    request = strategy.strategy_reflect_prompt(cur_strat_r, shared_digest)
+                    limit = cfg.player.max_total_tokens
+                    room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
+                    if room is None or room >= 128:
+                        sampled_before_write = last_sampled()
+                        cap_w = min(cfg.write_max_tokens, 256) if room is None else min(cfg.write_max_tokens, 256, room)
+                        async with _turn_sampling(interaction, max(64, cap_w)):
+                            reply = await interaction.turn(request)
+                        if reply.terminated:
+                            end = "terminated_at_summary"
+                        else:
+                            content, thinking, _ = reply_parts(reply, interaction.trace)
+                            if logging_turns:
+                                notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
+                            parsed_r = strategy.parse_strategy_reply(content, thinking)
+                            write_info = {
+                                "mode": "strategy_reflect",
+                                "raw": (content or "")[:1000],
+                                "parsed": parsed_r,
+                                "digest": shared_digest,
+                                "from": sampled_before_write,
+                            }
+                            limit = cfg.player.max_total_tokens
+                            room = None if limit is None else limit - interaction.trace.num_total_tokens - 256
+                            if cfg.write_retry and not parsed_r.get("ok") and (room is None or room >= 128):
+                                again = strategy.STRATEGY_REFLECT_RETRY.format(why=parsed_r.get("why", "unreadable"))
+                                async with _turn_sampling(interaction, max(64, min(256, room) if room is not None else 256)):
+                                    reply = await interaction.turn(again)
+                                if reply.terminated:
+                                    end = "terminated_at_summary"
+                                else:
+                                    content, thinking, _ = reply_parts(reply, interaction.trace)
+                                    if logging_turns:
+                                        notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
+                                    parsed_again = strategy.parse_strategy_reply(content, thinking)
+                                    write_info = {
+                                        **write_info,
+                                        "raw": (content or "")[:1000],
+                                        "parsed": parsed_again,
+                                        "retried": [parsed_r.get("why", "unreadable")],
+                                        "first": write_info["raw"][:400],
+                                    }
                 elif cfg.memory_writer == "policy" and cfg.world_brief and cfg.world_brief_mode == "board" and brief_start is not None and not cfg.rule_book:
                     # additive single-world collaborative board: asked at EVERY segment end
                     cur_board = brief.board_of(brief_start)
@@ -2699,6 +2983,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                                 again_info[k] = write_info[k]
                                         write_info = {**again_info, "retried": [u[1] for u in unread], "first": write_info["raw"][:600]}
         trace = interaction.trace
+        if cfg.strategy_reflect and not reflect_met and cfg.state_dir and cfg.tree_depth == 0 and cfg.judge_group_size > 1:
+            gkey_miss = group_key(node)
+            if gkey_miss:
+                self._reflect_rendezvous().mark_gone(gkey_miss, trace_id)
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle
             await asyncio.to_thread(self._rule_book().update,

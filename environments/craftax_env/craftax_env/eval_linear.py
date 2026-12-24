@@ -28,7 +28,7 @@ from typing import Any
 
 import httpx
 
-from craftax_env import brief, glyph
+from craftax_env import brief, glyph, strategy
 from craftax_env.taskset import CraftaxConfig, CraftaxEnv, CraftaxEnvConfig, CraftaxTaskset, child_task
 from crafter_env.capi import CrafterJudgeConfig
 
@@ -256,7 +256,9 @@ def build_env(args: argparse.Namespace, out_dir: str) -> CraftaxEnv:
         world_board_max_lessons=args.max_lessons,
         world_board_judge=bool(args.world_board_judge),
         world_board_code_ml=bool(getattr(args, "world_board_code_ml", 0)),
-        world_board_freeze_lessons=bool(getattr(args, "freeze_lessons", 0)),
+        world_board_freeze_lessons=bool(getattr(args, "freeze_lessons", 0)) or bool(getattr(args, "strategy_reflect", 0)),
+        strategy_reflect=bool(getattr(args, "strategy_reflect", 0)),
+        strategy_scope=str(getattr(args, "strategy_scope", "world")),
         memory_writer="policy" if args.world_brief else "judge",
         write_weight=0.5 if args.world_brief else 0.0,
         write_penalty=0.25,
@@ -294,6 +296,7 @@ async def run_world(
             ended_by = "max_segments"
             segs_done = 0
             unlocked: set[str] = set()
+            attempt_digest_items: list[dict[str, Any]] = []
 
             for seg in range(1, args.max_segments + 1):
                 node = {
@@ -319,12 +322,68 @@ async def run_world(
                 total_turns += int(info.get("turns", 0))
                 total_deaths += len(info.get("deaths") or [])
                 ended_by = str(info.get("ended_by") or "")
+                if getattr(args, "strategy_reflect", 0):
+                    attempt_digest_items.append(strategy.branch_digest_item(
+                        node_id=str(info.get("node_id") or node["id"]),
+                        start_floor=int(info.get("start_floor") or 0),
+                        end_floor=int(info.get("floor") or 0),
+                        max_floor=int(info.get("max_floor") or 0),
+                        achievements_before=info.get("achievements_before") or [],
+                        achievements_after=achs,
+                        kills=int((info.get("depth_parts") or {}).get("kills") or 0),
+                        died=bool(info.get("deaths")) or (ended_by == "died"),
+                        turns_lost_total=int(info.get("turns_lost_total") or 0),
+                        turns_lost=info.get("turns_lost") or {},
+                        events=info.get("events") or [],
+                        record_before=str(info.get("record_before") or ""),
+                        record_end=str(info.get("record") or ""),
+                    ))
                 if not info.get("continues"):
                     break
                 parent_id = info.get("node_id")
                 state_path = info.get("state_path")
                 state_sha = info.get("state_sha256")
                 summary = info.get("summary")
+
+            # Attempt-end zero-judge Strategy Guide Reflection (matches training Style A format 1:1)
+            strat_rules_n = 0
+            if getattr(args, "strategy_reflect", 0) and attempt_digest_items and not getattr(args, "freeze_strategy", 0):
+                s_scope = str(getattr(args, "strategy_scope", "world"))
+                s_store = strategy.open_strategy(env.config.state_dir, seed, scope=s_scope)
+                cur_s = strategy.strategy_of(await asyncio.to_thread(s_store.read))
+                a_digest = strategy.build_attempt_digest(attempt_digest_items)
+                r_prompt = strategy.strategy_reflect_prompt(cur_s, a_digest)
+                try:
+                    resp = await player.client.post(
+                        player.url,
+                        json={
+                            "model": player.model,
+                            "messages": [{"role": "user", "content": r_prompt}],
+                            "temperature": 0.3,
+                            "max_tokens": 200,
+                            "chat_template_kwargs": {"enable_thinking": player.enable_thinking},
+                        },
+                        timeout=player.timeout_s,
+                    )
+                    if resp.status_code == 200:
+                        raw_r = (((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                        parsed_r = strategy.parse_strategy_reply(raw_r)
+                        ok_r, _, _ = strategy.code_only_strategy_check(parsed_r, cur_s)
+                        if ok_r:
+                            _, cur_s = await asyncio.to_thread(
+                                strategy.apply_strategy_tip,
+                                s_store,
+                                category=str(parsed_r["category"]),
+                                tip=str(parsed_r["tip"]),
+                                node=f"s{seed}-a{attempt}",
+                            )
+                except Exception as exc:
+                    print(f"[eval_linear] strategy reflect failed for s{seed}-a{attempt}: {exc}", file=sys.stderr, flush=True)
+                strat_rules_n = sum(len(v) for v in cur_s.values())
+            elif getattr(args, "strategy_reflect", 0):
+                s_store = strategy.open_strategy(env.config.state_dir, seed, scope=str(getattr(args, "strategy_scope", "world")))
+                cur_s = strategy.strategy_of(await asyncio.to_thread(s_store.read))
+                strat_rules_n = sum(len(v) for v in cur_s.values())
 
             board_doc = brief.open_briefs(env.config.state_dir, seed).read() if args.world_brief else {}
             board = brief.board_of(board_doc) if args.world_brief else {"landmarks": [], "lessons": [], "milestone": ""}
@@ -343,6 +402,7 @@ async def run_world(
                 "board_version": int(board_doc.get("version", 0)) if args.world_brief else 0,
                 "board_landmarks": len(board["landmarks"]),
                 "board_lessons": len(board["lessons"]),
+                **({"strategy_rules": strat_rules_n} if getattr(args, "strategy_reflect", 0) else {}),
             }
             rows.append(row)
             with open(attempts_log, "a") as f:
@@ -430,6 +490,17 @@ async def main_async(args: argparse.Namespace) -> None:
             seeded = json.load(f)
         n_seeded = seed_oracle_lessons(env.config.state_dir, [int(t.data.info["seed"]) for t in tasks], seeded)
         print(f"[eval_linear] pre-seeded {len(seeded)} oracle lessons for {n_seeded}/{len(tasks)} worlds from {args.seed_lessons_file}", flush=True)
+    if getattr(args, "strategy_reflect", 0) and getattr(args, "seed_strategy_file", ""):
+        with open(args.seed_strategy_file) as f:
+            seeded_s = strategy.strategy_of(json.load(f))
+        s_scope = str(getattr(args, "strategy_scope", "world"))
+        targets = [int(tasks[0].data.info["seed"])] if s_scope == "global" else [int(t.data.info["seed"]) for t in tasks]
+        for sd in targets:
+            st = strategy.open_strategy(env.config.state_dir, sd, scope=s_scope)
+            for bk, items in seeded_s.items():
+                for tip in items:
+                    strategy.apply_strategy_tip(st, category=bk, tip=tip, node="seed_strategy")
+        print(f"[eval_linear] pre-seeded strategy ({sum(len(v) for v in seeded_s.values())} rules, scope={s_scope}) from {args.seed_strategy_file}", flush=True)
     attempts_log = os.path.join(args.out_dir, "attempts.jsonl")
     sem = asyncio.Semaphore(args.concurrency)
     limits = httpx.Limits(max_connections=max(64, args.concurrency * 2), max_keepalive_connections=args.concurrency)
@@ -474,6 +545,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--world-board-code-ml", type=int, choices=(0, 1), default=0, help="1=code writes MILESTONE+LANDMARKS, policy writes LESSONS")
     p.add_argument("--freeze-lessons", type=int, choices=(0, 1), default=0, help="1=skip policy lesson writes and keep LESSONS frozen (with code-ml or oracle seed)")
     p.add_argument("--seed-lessons-file", default="", help="JSON list of oracle lesson strings pre-seeded on every world board before attempt 1")
+    p.add_argument("--strategy-reflect", type=int, choices=(0, 1), default=0, help="1=Coordinated Contrastive Reflection (attempt-end Style A Strategy Guide)")
+    p.add_argument("--strategy-scope", choices=("world", "global"), default="world", help="Strategy Guide scope: per-world or shared global")
+    p.add_argument("--freeze-strategy", type=int, choices=(0, 1), default=0, help="1=freeze pre-seeded Strategy Guide during eval (transfer ceiling test)")
+    p.add_argument("--seed-strategy-file", default="", help="JSON strategy file (e.g. trained global.json) to pre-seed before attempt 1")
     p.add_argument("--max-landmarks", type=int, default=16)
     p.add_argument("--max-lessons", type=int, default=12)
     p.add_argument("--segment-turns", type=int, default=40)
