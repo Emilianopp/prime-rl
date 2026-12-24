@@ -47,7 +47,12 @@ class StrategyLimits:
         }.get(category.upper(), 2)
 
 
-_COORD_RE = re.compile(r"(?:\bF\d+\s*)?\(\s*\d+\s*,\s*\d+\s*\)", re.IGNORECASE)
+_COORD_RE = re.compile(
+    r"(?:\bF\d+\s*)?\(\s*\d+\s*,\s*\d+\s*\)"
+    r"|\brow\s*=?\s*\d+[\s,]+col(?:umn)?\s*=?\s*\d+\b"
+    r"|\b(?:r|x)\s*=\s*\d+[\s,]+(?:c|y)\s*=\s*\d+\b",
+    re.IGNORECASE,
+)
 _MEM_RE = re.compile(r"<memory>(.*?)</memory>", re.DOTALL | re.IGNORECASE)
 _FILLER_RE = re.compile(
     r"\b(?:none confirmed|plan remains|nothing new|no new|no change|branch [a-h])\b",
@@ -65,6 +70,22 @@ _SURVIVAL_TOPIC = re.compile(
     r"\b(?:hp|health|food|drink|energy|sleep|rest|fountain|potion|heal|eat|cow|plant|starv|thirst|vital)\b",
     re.IGNORECASE,
 )
+_FLOOR_LIGHT_TOPIC = re.compile(
+    r"\b(?:torch|torches|dark|darkness|illuminat|lit|light|ladder|descend|stalagmite|bridge)\b",
+    re.IGNORECASE,
+)
+_COMBAT_TOPIC = re.compile(
+    r"\b(?:fight|combat|kill|defeat|attack|enemy|enemies|mob|mobs|monster|zombie|skeleton|orc|goblin|gnome|"
+    r"troll|lizard|kobold|knight|archer|necromancer|pigman|elemental|wraith|boss|sword|bow|arrow|armour|armor|"
+    r"spell|fireball|iceball|mana|damage|kite|melee|ranged)\b",
+    re.IGNORECASE,
+)
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "onto", "only", "must", "can", "cannot",
+    "not", "are", "was", "were", "will", "should", "when", "while", "before", "after", "near", "around",
+    "your", "you", "they", "them", "their", "its", "use", "using", "avoid", "never", "always", "make",
+    "keep", "need", "needs", "tiles", "tile", "blocks", "block", "such", "than", "then", "also", "more",
+})
 
 
 def strip_coords(text: str) -> str:
@@ -73,6 +94,8 @@ def strip_coords(text: str) -> str:
     s = re.sub(r"\s+to\s+F\d+\s*\(\s*\d+\s*,\s*\d+\s*\)", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\bF(\d+)\s*\(\s*\d+\s*,\s*\d+\s*\)", r"F\1", s, flags=re.IGNORECASE)
     s = re.sub(r"\(\s*\d+\s*,\s*\d+\s*\)", "", s)
+    s = re.sub(r"\brow\s*=?\s*\d+[\s,]+col(?:umn)?\s*=?\s*\d+\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:r|x)\s*=\s*\d+[\s,]+(?:c|y)\s*=\s*\d+\b", "", s, flags=re.IGNORECASE)
     return re.sub(r"  +", " ", s).strip()
 
 
@@ -80,9 +103,30 @@ def _norm_tokens(s: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9_]+", s.lower()) if len(w) >= 3}
 
 
+def _content_tokens(s: str) -> set[str]:
+    return {w for w in _norm_tokens(s) if w not in _STOPWORDS}
+
+
 def jaccard_overlap(a: str, b: str) -> float:
     ta, tb = _norm_tokens(a), _norm_tokens(b)
     return (len(ta & tb) / float(len(ta | tb))) if (ta and tb) else 0.0
+
+
+def is_near_duplicate(
+    a: str,
+    b: str,
+    *,
+    jaccard_thresh: float = 0.40,
+    contain_thresh: float = 0.60,
+) -> bool:
+    """Domain-agnostic paraphrase/subset duplicate check using stopword-stripped Jaccard + containment."""
+    ta, tb = _content_tokens(a), _content_tokens(b)
+    if not ta or not tb:
+        return False
+    inter = len(ta & tb)
+    jacc = inter / float(len(ta | tb))
+    cont = inter / float(min(len(ta), len(tb)))
+    return jacc >= jaccard_thresh or cont >= contain_thresh
 
 
 def empty_strategy() -> dict[str, list[str]]:
@@ -162,7 +206,10 @@ def apply_strategy_tip(
     def _mutate(doc: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
         cur = strategy_of(doc)
         all_existing = [x for xs in cur.values() for x in xs]
-        if any(jaccard_overlap(clean, ex) >= dup_threshold for ex in all_existing):
+        if any(
+            jaccard_overlap(clean, ex) >= dup_threshold or is_near_duplicate(clean, ex)
+            for ex in all_existing
+        ):
             latest[0] = cur
             return False, []
         lst = cur[cat]
@@ -403,8 +450,10 @@ def parse_strategy_reply(content: str | None, reasoning: str | None = None) -> d
 
 
 def _deterministic_category_ok(cat: str, tip: str) -> bool:
-    """Hard deterministic guardrail preventing non-survival rules (ladders/DESCEND/tools) from entering SURVIVAL."""
+    """Hard deterministic guardrails preventing obvious category smuggling (e.g., ladders/tools in SURVIVAL or pure torch/floor lighting in COMBAT)."""
     if cat == "SURVIVAL" and _NON_SURVIVAL_TOPIC.search(tip) and not _SURVIVAL_TOPIC.search(tip):
+        return False
+    if cat == "COMBAT" and _FLOOR_LIGHT_TOPIC.search(tip) and not _COMBAT_TOPIC.search(tip):
         return False
     return True
 
@@ -430,7 +479,7 @@ def code_only_strategy_check(
     if not _deterministic_category_ok(cat, tip):
         return False, 0.40, "wrong_category"
     all_ex = [x for xs in board.values() for x in xs]
-    if any(jaccard_overlap(tip, ex) >= dup_threshold for ex in all_ex):
+    if any(jaccard_overlap(tip, ex) >= dup_threshold or is_near_duplicate(tip, ex) for ex in all_ex):
         return False, 0.10, "dup_existing"
     return True, 0.85, "code_admitted"
 
@@ -470,13 +519,13 @@ Additional key Craftax mechanics to fact-check against:
 
 === GRADING RUBRIC (for each candidate Ci) ===
 - "accuracy" (integer 0, 1, or 2):
-  * 0 = FALSE / HALLUCINATED / HARMFUL core claim (e.g. "craft a bow", "potions revive allies", "shoot arrows facing a wall", "fountains heal HP/energy", "casting unlearned spell drains HP/causes death"), unsupported coordinate/turn-log recap, or nonsense.
+  * 0 = FALSE / HALLUCINATED / HARMFUL core claim (e.g. "craft a bow", "potions revive allies", "shoot arrows facing a wall", "fountains heal HP/energy", "casting unlearned spell drains HP/causes death"), universalizing randomized per-game mechanics as fixed rules (e.g. claiming a specific potion color always heals or always harms), spurious causal correlation, unsupported coordinate/turn-log recap, or nonsense.
   * 1 = PARTIALLY ACCURATE: the core actionable rule is genuinely true, helpful, and supported by the Digest, EXCEPT for a minor imprecise secondary detail (e.g. claiming an unlearned spell wastes turns AND energy when it only wastes a turn, or saying torches prevent "getting lost").
   * 2 = FULLY ACCURATE & GROUNDED: every factual claim and causal link in the tip is 100% accurate Craftax mechanics AND directly supported by events/outcomes in the Digest above. (For `[NONE] none`, set accuracy=2.)
-- "novel" (bool): true ONLY if the tip adds a genuinely new or meaningfully sharper rule NOT already covered (even as a paraphrase!) in the CURRENT STRATEGY GUIDE above. (For `[NONE] none`, set novel=false.)
+- "novel" (bool): true ONLY if the tip adds a genuinely new or meaningfully sharper rule NOT already covered (even as a paraphrase or logical negation!) in the CURRENT STRATEGY GUIDE above. If the guide already says "place X only on A/B/C", then "avoid placing X on D/E; only place on walkable ground" is a redundant negation restatement — set novel=false! (For `[NONE] none`, set novel=false.)
 - "category_ok" (bool): true ONLY if the chosen bucket strictly matches the tip:
   * PROGRESSION = gathering order, crafting/stations/recipes/tools/XP/books
-  * COMBAT = weapons, bow/arrows, armour, spells/mana, fighting enemies
+  * COMBAT = weapons, bow/arrows, armour, spells/mana, fighting enemies ONLY (NOT torch placement/darkness lighting or exploration)
   * SURVIVAL = HP/food/drink/energy, fountains, sleeping, potions, healing ONLY (NOT ladders/DESCEND, NOT crafting tools, NOT torches)
   * FLOOR = floor-specific hazards, darkness/torches, ladders/DESCEND, terrain traversal/blocking
   (For `[NONE] none`, set category_ok=true.)

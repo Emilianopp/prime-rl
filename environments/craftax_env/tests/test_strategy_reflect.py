@@ -26,15 +26,15 @@ def test_strategy_storage_scopes_and_caps(tmp_path):
     ok_coord, _ = strategy.apply_strategy_tip(s_w1, category="FLOOR", tip="Go to F1 (24,18) for the chest.")
     assert not ok_coord
 
-    for i in range(3):
-        added, _ = strategy.apply_strategy_tip(
-            s_w1,
-            category="SURVIVAL",
-            tip=f"Distinct survival tactic number {i}: " + ("drink water" if i == 0 else "eat cows" if i == 1 else "enclose before sleep"),
-        )
+    for tip in (
+        "Drink water from ponds when thirst drops low.",
+        "Hunt cows or harvest plants to restore hunger.",
+        "Enclose yourself with stone walls before sleeping underground.",
+    ):
+        added, _ = strategy.apply_strategy_tip(s_w1, category="SURVIVAL", tip=tip)
         assert added
     surv = strategy.strategy_of(s_w1.read())["SURVIVAL"]
-    assert len(surv) == 2 and "eat cows" in surv[0] and "enclose before sleep" in surv[1]
+    assert len(surv) == 2 and "cows" in surv[0] and "sleeping" in surv[1]
 
     # Global scope shared across seeds
     g1 = strategy.open_strategy(str(tmp_path), 101, scope="global")
@@ -140,3 +140,36 @@ def test_config_validation_and_check_strategy_writes_code_only(tmp_path):
     # Verify persisted to global.json
     g = strategy.strategy_of(strategy.open_strategy(str(tmp_path), 999, scope="global").read())
     assert len(g["FLOOR"]) == 1 and "walkable floor tiles" in g["FLOOR"][0]
+
+
+def test_disguised_coords_and_category_smuggling_and_paraphrase_dedup():
+    # 1. Disguised coordinates blocked deterministically
+    board = strategy.empty_strategy()
+    board["FLOOR"].append("Place torches only on grass, sand, or path tiles.")
+    for bad in (
+        "Navigate to F4 row 18 col 22 to find the vault chest safely.",
+        "Walk to r=12 c=34 before fighting enemies.",
+        "Move to x=5, y=9 to find the ladder.",
+    ):
+        parsed = {"ok": True, "is_none": False, "category": "FLOOR", "tip": bad}
+        admitted, sc, why = strategy.code_only_strategy_check(parsed, board)
+        assert not admitted and sc == 0.0 and why == "code_leak_or_filler"
+
+    # 2. Pure torch/darkness lighting smuggled into COMBAT is blocked deterministically
+    smuggled = {"ok": True, "is_none": False, "category": "COMBAT", "tip": "Place a torch on path before exploring dark caves to illuminate 64 cells."}
+    admitted, sc, why = strategy.code_only_strategy_check(smuggled, strategy.empty_strategy())
+    assert not admitted and why == "wrong_category"
+    # Legitimate combat tip mentioning darkness/torches + enemies is still allowed
+    legit_combat = {"ok": True, "is_none": False, "category": "COMBAT", "tip": "Place a torch before fighting orc mages in dark caves."}
+    admitted2, _, _ = strategy.code_only_strategy_check(legit_combat, strategy.empty_strategy())
+    assert admitted2
+
+    # 3. Domain-agnostic paraphrase/containment dedup blocks torch paraphrases while keeping distinct illumination fact
+    assert strategy.is_near_duplicate(
+        "Place torches only on grass, sand, or path tiles.",
+        "Torches can only be placed on walkable tiles like grass, sand, or path.",
+    )
+    assert not strategy.is_near_duplicate(
+        "Place torches only on grass, sand, or path tiles.",
+        "Placing a torch illuminates 64 surrounding cells on dark dungeon floors.",
+    )

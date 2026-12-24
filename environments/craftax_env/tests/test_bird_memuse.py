@@ -237,3 +237,44 @@ def test_notes_vital_topping_cap():
         cap_vital_topping=True,
     )
     assert cap0 == 0 and "URGENT" in warn0
+
+    # Mixed progress + vital plans & deep-floor spell/mana/bat plans must NOT be falsely capped
+    for mixed in (
+        "1. Collect wood and eat cow",
+        "1. Explore east and drink water",
+        "1. Mine stone and rest",
+        "1. Learn fireball from book and restore mana at fountain",
+        "1. Defeat bat and explore cave",
+    ):
+        cap_m, _ = notes_crisis_cap(
+            f"PLAN:\n{mixed}\nSTATE:\nok",
+            [mixed],
+            {"health": 8, "food": 6, "drink": 6, "energy": 6},
+            names,
+            achievements={"eat_cow", "collect_drink", "wake_up"},
+            cap_vital_topping=True,
+        )
+        assert cap_m is None, f"Falsely capped mixed plan: {mixed}"
+
+
+def test_f2_plus_floor_range_tags_and_diamond_kit_score():
+    from craftax_env.bird import bird_kit_score, bird_mem_start_state
+
+    exp = np.zeros((9, 48, 48), dtype=bool)
+    rules = [
+        "[FLOOR] Place torches on grass or sand on F2+.",
+        "[COMBAT] Use fireball on F6-F8.",
+        "[PROGRESSION] Collect wood on F0.",
+    ]
+    ms_f3 = bird_mem_start_state(SimpleNamespace(floor=3, position=(20, 20)), exp, None, strategy_rules=rules)
+    assert ms_f3 is not None
+    assert len(ms_f3["applicable_lessons"]) == 1 and "F2+" in ms_f3["applicable_lessons"][0]
+
+    ms_f7 = bird_mem_start_state(SimpleNamespace(floor=7, position=(20, 20)), exp, None, strategy_rules=rules)
+    assert ms_f7 is not None
+    assert len(ms_f7["applicable_lessons"]) == 2  # both F2+ and F6-F8 apply on F7!
+
+    # Diamond pick/sword (tier 4) must strictly outscore iron (tier 3) on deep floors
+    assert bird_kit_score(4, 4, 2, 1, 5, 4, floor=5) > bird_kit_score(3, 3, 2, 1, 5, 4, floor=5)
+    # Tiers 0-3 remain unchanged on F0-F3
+    assert abs(bird_kit_score(3, 3, 1, 1, 1, 4, floor=1) - 1.0) < 1e-6

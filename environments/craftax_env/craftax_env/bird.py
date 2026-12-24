@@ -72,9 +72,9 @@ def bird_vitals_level(hp: int, food: int, drink: int, energy: int) -> float:
 
 
 def bird_kit_score(pick: int, sword: int, torches: int, bow: int, arrows: int, armour: int, floor: int) -> float:
-    """Normalized [0.0, 1.0] equipment readiness for `floor`."""
-    p_pick = min(max(int(pick), 0), 3) / 3.0
-    p_sword = min(max(int(sword), 0), 3) / 3.0
+    """Normalized equipment readiness for `floor` (tiers 0-3 match F0-F3 SPSA scale; tier 4 diamond adds +0.20)."""
+    p_pick = min(max(int(pick), 0), 3) / 3.0 + (0.20 if int(pick) >= 4 else 0.0)
+    p_sword = min(max(int(sword), 0), 3) / 3.0 + (0.20 if int(sword) >= 4 else 0.0)
     p_torch = 1.0 if int(torches) > 0 else 0.0
     p_bow = 1.0 if (int(bow) > 0 and int(arrows) > 0) else 0.0
     p_armour = min(max(int(armour), 0), 4) / 4.0
@@ -467,7 +467,7 @@ def classify_judge_failure(error: str) -> str:
 
 # --- BIRD Memory-Utilization Reward (code landmark-use + LLM lesson-following) ----------------
 _MEM_FLOOR_COORD = re.compile(r"\bF\s*(\d)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
-_MEM_FLOOR_TAG = re.compile(r"\bF(\d)\b", re.IGNORECASE)
+_MEM_FLOOR_RANGE = re.compile(r"\bF(\d)\s*(?:[-–]\s*F?(\d)|(\+))?", re.IGNORECASE)
 _MEM_SKIP_LM = re.compile(r"\b(?:lava|ladder\s*up|up[- ]?ladder)\b", re.IGNORECASE)
 _MEM_DOWN_LADDER = re.compile(r"\b(?:ladder\s*down|down[- ]?ladder)\b", re.IGNORECASE)
 _MEM_HIGH_LM = re.compile(
@@ -540,8 +540,23 @@ def bird_mem_start_state(
 
     applicable_lessons: list[str] = []
     for ls in lessons:
-        tags = {int(x) for x in _MEM_FLOOR_TAG.findall(ls)}
-        if not tags or f0 in tags:
+        matches = list(_MEM_FLOOR_RANGE.finditer(ls))
+        if not matches:
+            applicable_lessons.append(ls)
+            continue
+        applies = False
+        for m in matches:
+            lo = int(m.group(1))
+            if m.group(3) == "+":
+                if f0 >= lo:
+                    applies = True
+            elif m.group(2) is not None:
+                hi = int(m.group(2))
+                if lo <= f0 <= hi:
+                    applies = True
+            elif f0 == lo:
+                applies = True
+        if applies:
             applicable_lessons.append(ls)
 
     return {
@@ -640,7 +655,7 @@ def bird_mem_facts_line(mem_facts: dict[str, Any] | None) -> str:
     else:
         lm_line = f"memory-only F{f0} landmarks at start: none (all board landmarks on F{f0} already seen or on other floors)"
     les = mem_facts.get("applicable_lessons") or []
-    les_line = f"applicable WORLD MEMORY lessons for F{f0}: {len(les)}"
+    les_line = f"applicable WORLD MEMORY / STRATEGY GUIDE rules for F{f0}: {len(les)}"
     return f"\n-- memory utilization (code-checked) --\n{lm_line}\n{les_line}"
 
 
@@ -679,16 +694,16 @@ def apply_bird_mem_caps(
 
 BIRD_MEM_USE_RULES = """
 - mem_use (0.00-1.00): How effectively this branch ACTED ON the shared WORLD MEMORY (MILESTONE, LANDMARKS, LESSONS) \
-during its gameplay turns (do NOT reward merely repeating memory in notes without acting on it):
-  * 0.00-0.20: Repeated a mistake explicitly warned against in WORLD MEMORY LESSONS, walked into a documented hazard/dead-end, \
-or wandered aimlessly while ignoring an immediately actionable memory-only LANDMARK (not in KNOWN PLACES).
-  * 0.35-0.55: Neutral — played reasonably, or no WORLD MEMORY landmark or lesson applied to what happened in this branch \
-(give ~0.50 to all siblings when nothing in WORLD MEMORY was relevant to their situation so zero spurious noise is added).
+and STRATEGY GUIDE rules during its gameplay turns (do NOT reward merely repeating memory in notes without acting on it):
+  * 0.00-0.20: Repeated a mistake explicitly warned against in WORLD MEMORY LESSONS or STRATEGY GUIDE, walked into a documented hazard/dead-end, \
+or wandered aimlessly while ignoring an immediately actionable memory-only LANDMARK (not in KNOWN PLACES) or relevant STRATEGY GUIDE rule.
+  * 0.35-0.55: Neutral — played reasonably, or no WORLD MEMORY landmark, lesson, or STRATEGY GUIDE rule applied to what happened in this branch \
+(give ~0.50 to all siblings when nothing in WORLD MEMORY or STRATEGY GUIDE was relevant to their situation so zero spurious noise is added).
   * 0.65-0.85: Actively navigated toward a memory-only LANDMARK (see "-- memory utilization (code-checked) --") OR visibly \
-applied a relevant WORLD MEMORY LESSON on the start floor (e.g. crafted/brought gear/torches/vitals warned in LESSONS, \
-avoided a documented trap, or directly executed a lesson-guided combat/navigation tactic).
+applied a relevant WORLD MEMORY LESSON or STRATEGY GUIDE rule on the start floor (e.g. placing torches in dark caves, crafting/bringing gear/vitals warned in rules, \
+avoiding a documented trap, or directly executing a rule-guided combat/navigation tactic).
   * 0.90-1.00: Reached/used a high-value memory-only LANDMARK (down-ladder, chest, fountain, ore) OR executed a decisive \
-lesson-guided tactic that directly prevented a documented failure or unlocked major floor progress."""
+rule-guided tactic that directly prevented a documented failure or unlocked major floor progress."""
 
 
 BIRD_BRANCH_BLOCK = """\

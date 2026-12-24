@@ -536,8 +536,11 @@ _URGENT_HP_FIX = re.compile(
 
 
 _NON_VITAL_PROGRESS = re.compile(
-    r"\b(?:ladder|descend|enter_|kill|orc|zombie|skeleton|gnome|mob|monster|iron|coal|diamond|sapphire|ruby|"
-    r"sword|pickaxe|table|furnace|torch|chest|armour|armor|bow|arrow|enchant)\b",
+    r"\b(?:ladder|descend|enter_|kill|defeat|fight|orc|zombie|skeleton|gnome|goblin|troll|lizard|kobold|"
+    r"knight|archer|necromancer|pigman|elemental|wraith|boss|mob|monster|"
+    r"wood|stone|sapling|iron|coal|diamond|sapphire|ruby|mine|craft|explore|search|"
+    r"sword|pickaxe|table|furnace|torch|chest|armour|armor|bow|arrow|enchant|"
+    r"spell|fireball|iceball|book|mana)\b",
     re.IGNORECASE,
 )
 
