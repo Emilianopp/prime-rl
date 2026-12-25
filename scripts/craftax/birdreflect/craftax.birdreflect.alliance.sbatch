@@ -220,8 +220,18 @@ CODE=${CODE_REPO:-$REPO}
 if [ "$CODE" != "$REPO" ]; then
   echo "code from $CODE ($(git -C "$CODE" log --oneline -1); $(git -C "$CODE" status --short | grep -c '^ M') modified files), venv from $REPO"
   DEPS_DIR=$CODE/deps
-  [ -d "$DEPS_DIR/verifiers/verifiers" ] || DEPS_DIR=$AGENT_RL/wt-perturn/deps
-  export PYTHONPATH=$CODE/src:$CODE/packages/prime-rl-configs/src:$CODE/environments/craftax_env:$CODE/environments/crafter_env:$DEPS_DIR/verifiers:$DEPS_DIR/renderers${PYTHONPATH:+:$PYTHONPATH}
+  if [ ! -f "$DEPS_DIR/verifiers/verifiers/v1/memory.py" ]; then
+    DEPS_DIR=""
+    for _cand in "$AGENT_RL"/wt-perturn/deps "$AGENT_RL"/wt-roots-*/deps "$AGENT_RL"/prime-rl-cx/deps "$AGENT_RL"/prime-rl/deps; do
+      if [ -f "$_cand/verifiers/verifiers/v1/memory.py" ]; then DEPS_DIR=$_cand; break; fi
+    done
+  fi
+  if [ -n "$DEPS_DIR" ]; then
+    export PYTHONPATH=$CODE/src:$CODE/packages/prime-rl-configs/src:$CODE/environments/craftax_env:$CODE/environments/crafter_env:$DEPS_DIR/verifiers:$DEPS_DIR/renderers${PYTHONPATH:+:$PYTHONPATH}
+  else
+    export PYTHONPATH=$CODE/src:$CODE/packages/prime-rl-configs/src:$CODE/environments/craftax_env:$CODE/environments/crafter_env${PYTHONPATH:+:$PYTHONPATH}
+  fi
+  "$VENV/bin/python" -c "import verifiers.v1.memory, craftax_env" || { echo "FATAL: craftax_env or verifiers.v1.memory failed to import under PYTHONPATH=$PYTHONPATH"; exit 3; }
 fi
 cd "$CODE"
 CONFIG=${CONFIG:-configs/craftax/rl.toml}

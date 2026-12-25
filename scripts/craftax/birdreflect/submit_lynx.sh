@@ -24,16 +24,18 @@ CKPT=$SCRATCH/factory/craftax-ckpt/birdreflect-$SCOPE-lynx
 RUNS=$SCRATCH/factory/runs/craftax-kve-summary
 mkdir -p "$DIR/logs" "$CKPT"
 
-# Populate deps/verifiers in the worktree if absent (from an existing worktree or prime-rl/deps)
-if [ ! -d "$CODE/deps/verifiers/verifiers" ]; then
-  REF=$(ls -d "$A"/wt-roots-*/deps/verifiers/verifiers "$A"/wt-perturn/deps/verifiers/verifiers "$A"/prime-rl/deps/verifiers/verifiers "$A"/prime-rl-cx/deps/verifiers/verifiers 2>/dev/null | head -n 1 || true)
+# Populate deps/verifiers + renderers ONLY from a source that has verifiers/v1/memory.py (never stale prime-rl/deps or prime-envs/.git)
+if [ ! -f "$CODE/deps/verifiers/verifiers/v1/memory.py" ]; then
+  REF=$(ls "$A"/wt-perturn/deps/verifiers/verifiers/v1/memory.py "$A"/wt-roots-*/deps/verifiers/verifiers/v1/memory.py "$A"/prime-rl-cx/deps/verifiers/verifiers/v1/memory.py "$A"/prime-rl/deps/verifiers/verifiers/v1/memory.py 2>/dev/null | head -n 1 || true)
   if [ -n "$REF" ]; then
-    DEPS_SRC=$(dirname "$(dirname "$REF")")
+    DEPS_SRC=$(dirname "$(dirname "$(dirname "$(dirname "$REF")")")")
     rm -rf "$CODE/deps"
-    cp -a "$DEPS_SRC" "$CODE/deps"
-    echo "[birdreflect-lynx] copied deps from $DEPS_SRC -> $CODE/deps"
+    mkdir -p "$CODE/deps"
+    cp -a "$DEPS_SRC/verifiers" "$CODE/deps/"
+    [ -d "$DEPS_SRC/renderers" ] && cp -a "$DEPS_SRC/renderers" "$CODE/deps/"
+    echo "[birdreflect-lynx] copied verifiers+renderers (with v1/memory.py) from $DEPS_SRC -> $CODE/deps"
   else
-    echo "[birdreflect-lynx] WARNING: could not find deps/verifiers; ensure verifiers/renderers are installed in venv" >&2
+    echo "[birdreflect-lynx] no external deps with v1/memory.py found; relying on prime-rl/.venv" >&2
   fi
 fi
 

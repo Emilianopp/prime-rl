@@ -173,3 +173,153 @@ def test_disguised_coords_and_category_smuggling_and_paraphrase_dedup():
         "Place torches only on grass, sand, or path tiles.",
         "Placing a torch illuminates 64 surrounding cells on dark dungeon floors.",
     )
+
+
+def test_e2e_play_segment_and_finalize_strategy_reflect(tmp_path, monkeypatch):
+    """Full end-to-end 2-branch play_segment() + finalize() with production birdreflect config.
+
+    Exercises _reflect_rendezvous().meet(), shared Contrastive Digest generation, policy <memory>
+    reflection turn, _trajectory_rendezvous(), CraftaxBirdTrajectoryJudge, _check_strategy_writes(),
+    CraftaxMemoryWriter (BIRD Reflection Judge), strategy commit, and per-term write routing.
+    """
+    import json
+    from contextlib import asynccontextmanager
+
+    from test_segments import ACTIONS, FakeTrace, NOTES, make
+    from craftax_env.taskset import child_task
+    from craftax_env.trajectory import CraftaxBirdTrajectoryJudge, CraftaxMemoryWriter
+
+    class ReflectPlayer:
+        def __init__(self, trace_id: str, memory_reply: str, terminate_on_turn: int | None = None):
+            self.trace_id = trace_id
+            self.memory_reply = memory_reply
+            self.terminate_on_turn = terminate_on_turn
+            self.prompts: list[str] = []
+
+        @asynccontextmanager
+        async def interaction(self, task, **_kwargs):
+            trace = FakeTrace(self.trace_id)
+            trace.nodes = []
+            player = self
+
+            class Interaction:
+                def __init__(self):
+                    self.trace = trace
+                    self.n = 0
+
+                async def turn(self, message=None):
+                    player.prompts.append(message or "")
+                    self.n += 1
+                    trace.nodes.append(SimpleNamespace(sampled=True))
+                    if player.terminate_on_turn is not None and self.n >= player.terminate_on_turn:
+                        return SimpleNamespace(last_reply="", terminated=True)
+                    if (message or "").startswith("END OF SEGMENT"):
+                        reply = NOTES
+                    elif "STRATEGY GUIDE REFLECTION" in (message or ""):
+                        reply = player.memory_reply
+                    else:
+                        reply = ACTIONS[(self.n - 1) % len(ACTIONS)]
+                    return SimpleNamespace(last_reply=reply, terminated=False)
+
+            yield Interaction()
+
+    async def fake_bird_traj(self, messages, parse=None, **_kwargs):
+        payload = json.dumps({
+            "verdicts": [
+                {"branch": "A", "worked_on": "progressed", "progress": 0.75, "tactical": 0.80, "prospect": 0.75, "notes": 2, "mem_use": 0.60},
+                {"branch": "B", "worked_on": "slower", "progress": 0.45, "tactical": 0.55, "prospect": 0.50, "notes": 1, "mem_use": 0.40},
+            ]
+        })
+        resp = SimpleNamespace(text=payload, usage=None)
+        resp.parsed = parse(resp) if parse else None
+        return resp
+
+    async def fake_reflect_judge(self, messages, parse=None, **_kwargs):
+        payload = json.dumps({
+            "nothing_new_in_digest": False,
+            "items": [
+                {"id": "C1", "accuracy": 2, "novel": True, "category_ok": True, "value": 0.92, "duplicate_of": None, "why": "verified"},
+                {"id": "C2", "accuracy": 1, "novel": True, "category_ok": True, "value": 0.60, "duplicate_of": None, "why": "partial"},
+            ],
+        })
+        resp = SimpleNamespace(text=payload, usage=None)
+        resp.parsed = parse(resp) if parse else None
+        return resp
+
+    monkeypatch.setattr(CraftaxBirdTrajectoryJudge, "complete", fake_bird_traj)
+    monkeypatch.setattr(CraftaxMemoryWriter, "complete", fake_reflect_judge)
+
+    task, env = make(
+        tmp_path,
+        segment_turns=2,
+        tree_depth=0,
+        judge_group_size=2,
+        judge_group_timeout_s=15.0,
+        judge=CrafterJudgeConfig(model="stub"),
+        world_brief=True,
+        world_brief_mode="board",
+        world_board_code_ml=True,
+        world_board_judge=True,
+        memory_writer="policy",
+        strategy_reflect=True,
+        strategy_scope="global",
+        write_weight=0.4,
+        trajectory_weight=1.0,
+        trajectory_bird=True,
+        trajectory_bird_mem_use=True,
+        bird_code_weight=1.0,
+        bird_mem_use_weight=0.5,
+        code_facts=True,
+        notes_state=True,
+        plan_places=True,
+        plan_next=True,
+        trajectory_notes_grade=True,
+        train_on_notes=True,
+    )
+    # Give both siblings the same parent node so group_key(node) matches
+    shared_task = child_task(task, {"id": "root-grp-1", "parent": None, "depth": 0, "state_path": None, "summary": None})
+
+    p1 = ReflectPlayer("branch-1", "<memory>\nCATEGORY: PROGRESSION\nTIP: Craft a wood pickaxe before mining stone.\n</memory>")
+    p2 = ReflectPlayer("branch-2", "<memory>\nCATEGORY: SURVIVAL\nTIP: Drink from water tiles before thirst drops low.\n</memory>")
+
+    async def run_two():
+        out1, out2 = await asyncio.gather(
+            env.play_segment(shared_task, p1),
+            env.play_segment(shared_task, p2),
+        )
+        await asyncio.gather(
+            env.finalize(shared_task, SimpleNamespace(traces=[out1["trace"]])),
+            env.finalize(shared_task, SimpleNamespace(traces=[out2["trace"]])),
+        )
+        return out1, out2
+
+    out1, out2 = asyncio.run(run_two())
+
+    # Both siblings must have received a shared Contrastive Digest prompt and recorded write/trajectory/bird_code/notes rewards
+    for p, out in ((p1, out1), (p2, out2)):
+        assert any("STRATEGY GUIDE REFLECTION" in pr for pr in p.prompts), "missing strategy reflection prompt"
+        tr = out["trace"]
+        assert "write" in tr.rewards and tr.rewards["write"] > 0.0, f"missing/zero write reward: {tr.rewards}"
+        assert "trajectory" in tr.rewards, f"missing trajectory reward: {tr.rewards}"
+        assert "bird_code" in tr.rewards, f"missing bird_code reward: {tr.rewards}"
+        assert "notes" in tr.rewards, f"missing notes reward: {tr.rewards}"
+        assert tr.info.get("term_routing", {}).get("write"), f"missing write term_routing: {tr.info.get('term_routing')}"
+
+    # Winning tip must be persisted to world_strategy/global.json
+    g = strategy.strategy_of(strategy.open_strategy(str(tmp_path / "state"), 999, scope="global").read())
+    assert any("wood pickaxe" in t.lower() for t in g["PROGRESSION"]), f"strategy not persisted: {g}"
+
+    # Also verify mark_gone path: 1 sibling terminates on turn 1, surviving sibling does NOT hang!
+    gone_task = child_task(task, {"id": "root-grp-2", "parent": None, "depth": 0, "state_path": None, "summary": None})
+    p_dead = ReflectPlayer("branch-dead", "", terminate_on_turn=1)
+    p_alive = ReflectPlayer("branch-alive", "<memory>\nCATEGORY: NONE\nTIP: none\n</memory>")
+
+    async def run_with_gone():
+        return await asyncio.wait_for(
+            asyncio.gather(env.play_segment(gone_task, p_dead), env.play_segment(gone_task, p_alive)),
+            timeout=10.0,
+        )
+
+    out_dead, out_alive = asyncio.run(run_with_gone())
+    assert not any("STRATEGY GUIDE REFLECTION" in pr for pr in p_dead.prompts)
+    assert any("STRATEGY GUIDE REFLECTION" in pr for pr in p_alive.prompts)

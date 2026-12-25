@@ -2449,7 +2449,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         notes_rows: list[dict[str, Any]] = []  # turn_log: the notes request(s) and reply(ies)
         start_hash = turn_log.state_hash(game) if logging_turns else None
         reflect_met = False
+        reflect_id = ""
         async with agent.interaction(task, **({"memory": memory} if memory is not None else {})) as interaction:
+            reflect_id = getattr(interaction.trace, "id", None) or uuid.uuid4().hex
             segment = await interaction.turn(opening)
             # segment_tokens_play: what the first prompt took (the first call's input) is not play
             prompt_tokens = interaction.trace.num_input_tokens if cfg.segment_tokens_play else 0
@@ -2783,15 +2785,18 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                     # Coordinated Contrastive Reflection: siblings meet to build ONE shared zero-leak Contrastive Digest,
                     # then each sibling samples one Style A `<memory>CATEGORY/TIP</memory>` reflection for K-way GRPO!
                     gkey_r = group_key(node)
+                    depth_r = int(node.get("depth", 0)) + 1
                     end_rec_r = game_record(
-                        game, stations=stations, record_stations=cfg.record_stations, depth=depth + 1,
+                        game, stations=stations, record_stations=cfg.record_stations, depth=depth_r,
                         first_turn=first_turn, deaths=deaths, death_inventory=cfg.death_inventory,
                         previous=False,
                     )
                     kills_end_r = world.ladder_kills(game)
-                    kills_delta_r = max(0, int(kills_end_r.get(floor_start, 0)) - int(kills_start.get(floor_start, 0)))
+                    k_end_val = int(kills_end_r[floor_start]) if 0 <= floor_start < len(kills_end_r) else 0
+                    k_start_val = int(kills_start[floor_start]) if 0 <= floor_start < len(kills_start) else 0
+                    kills_delta_r = max(0, k_end_val - k_start_val)
                     digest_item = strategy.branch_digest_item(
-                        node_id=trace_id,
+                        node_id=reflect_id,
                         start_floor=floor_start,
                         end_floor=game.floor,
                         max_floor=max_floor,
@@ -2800,7 +2805,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                         kills=kills_delta_r,
                         died=bool(deaths) or (end == "died"),
                         turns_lost_total=int(wasted.total) if wasted is not None else 0,
-                        turns_lost=dict(wasted.lost_by_kind) if wasted is not None else {},
+                        turns_lost=wasted.as_dict() if wasted is not None else {},
                         events=timeline.lines(),
                         record_before=record_before or "",
                         record_end=end_rec_r,
@@ -2818,7 +2823,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             return [payload for _ in items_list], time.monotonic() - t_d, None, None
 
                         reflect_met = True
-                        met_payload, _ = await self._reflect_rendezvous().meet(gkey_r, trace_id, digest_item, _build_group_digest)
+                        met_payload, _ = await self._reflect_rendezvous().meet(gkey_r, reflect_id, digest_item, _build_group_digest)
                         if isinstance(met_payload, dict) and met_payload.get("digest"):
                             shared_digest = str(met_payload["digest"])
                             cur_strat_r = met_payload.get("strategy") or cur_strat_r
@@ -2986,7 +2991,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         if cfg.strategy_reflect and not reflect_met and cfg.state_dir and cfg.tree_depth == 0 and cfg.judge_group_size > 1:
             gkey_miss = group_key(node)
             if gkey_miss:
-                self._reflect_rendezvous().mark_gone(gkey_miss, trace_id)
+                self._reflect_rendezvous().mark_gone(gkey_miss, reflect_id or getattr(trace, "id", None) or uuid.uuid4().hex)
         rules_done = rule_tracker.finish() if rule_tracker is not None else None
         if rules_done is not None and rules_done["tally"] and not cfg.rule_book_frozen:  # this segment's counts, and any rule they settle
             await asyncio.to_thread(self._rule_book().update,
@@ -3019,7 +3024,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
         else:
             valid_action_rewarded = request_node_bonuses(trace, played_replies, cfg.valid_action_bonus) if played_replies else 0
             valid_action_total = valid_action_rewarded * cfg.valid_action_bonus
-        trace_id = getattr(trace, "id", None) or uuid.uuid4().hex
+        trace_id = reflect_id or getattr(trace, "id", None) or uuid.uuid4().hex
         depth = int(node.get("depth", 0)) + 1 if segmented else 0
         record = summary = state_path = state_sha = None
         state_bytes = 0
