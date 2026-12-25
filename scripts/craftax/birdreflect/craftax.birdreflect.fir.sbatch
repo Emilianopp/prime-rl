@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=bref-fir
 #SBATCH --nodes=1
-#SBATCH --gpus-per-node=h100:4
+#SBATCH --gres=gpu:h100:4
 #SBATCH --cpus-per-task=48
 #SBATCH --mem=480G
 #SBATCH --time=23:59:00
