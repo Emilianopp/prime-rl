@@ -1513,7 +1513,7 @@ async def judge_trajectory_group(
 
     payload = {k: info.get(k) for k in ("node_id", "trajectory", "record_before", "turns", "events", "turns_lost",
                                         "turns_lost_total", "turns_lost_of", "adherence_digest", "depth", "attempt",
-                                        "lesson_before", "write")}
+                                        "lesson_before", "write", "code_board_obs")}
     verdict, timing = await rendezvous.meet(key, member, payload, call)
     cost = timing.pop("_cost", None) or usage_cost(None, judge.config.model)
     if verdict is None:

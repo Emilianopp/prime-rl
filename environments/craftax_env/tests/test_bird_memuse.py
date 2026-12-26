@@ -278,3 +278,79 @@ def test_f2_plus_floor_range_tags_and_diamond_kit_score():
     assert bird_kit_score(4, 4, 2, 1, 5, 4, floor=5) > bird_kit_score(3, 3, 2, 1, 5, 4, floor=5)
     # Tiers 0-3 remain unchanged on F0-F3
     assert abs(bird_kit_score(3, 3, 1, 1, 1, 4, floor=1) - 1.0) < 1e-6
+
+
+def test_judge_trajectory_group_preserves_code_board_obs(tmp_path, monkeypatch):
+    """Regression: judge_trajectory_group must include `code_board_obs` in the GroupRendezvous payload
+    so `world_board_code_ml=True` writes MILESTONE/LANDMARKS during live RL (`trajectory_weight > 0`)."""
+    import asyncio
+    from craftax_env.judge import GroupRendezvous
+    from craftax_env.trajectory import judge_trajectory_group
+
+    seen_obs = []
+
+    async def _fake_verdicts(judge, infos, *, gate=None, price=None, costs=None, repeats=1):
+        return (
+            [
+                {"branch": chr(65 + i), "worked_on": "ok", "progress": 0.6, "tactical": 0.6, "prospect": 0.6, "bird_mode": True}
+                for i in range(len(infos))
+            ],
+            0.01,
+            None,
+        )
+
+    monkeypatch.setattr("craftax_env.trajectory.group_trajectory_verdicts", _fake_verdicts)
+
+    class _StubJudge:
+        config = SimpleNamespace(model="stub")
+
+    async def _written(infos, *, gate=None, price=None, costs=None):
+        seen_obs.extend(i.get("code_board_obs") for i in infos)
+        return [{"mode": "board", "slots": {}, "score": 0.0} for _ in infos]
+
+    def _make_trace(nid: str, obs: dict):
+        class _Trace:
+            ok = True
+            def __init__(self):
+                self.rewards, self.weights, self.metrics = {}, {}, {}
+                self.info = {
+                    "craftax": {
+                        "group_key": "gk1",
+                        "node_id": nid,
+                        "parent": "p0",
+                        "depth": 1,
+                        "seed": 42,
+                        "record_before": "F0 (24,24)",
+                        "turns": 40,
+                        "events": [],
+                        "turns_lost": {},
+                        "turns_lost_total": 0,
+                        "turns_lost_of": 40,
+                        "trajectory": {
+                            "plan": "1. collect_wood",
+                            "survival": "",
+                            "places": "",
+                            "turn_log": "t1 F0 (24,24) HP9 | DO",
+                            "record_end": "F0 (24,24)",
+                            "bird_mode": True,
+                        },
+                        "code_board_obs": obs,
+                    }
+                }
+            def record_reward(self, name, value, weight=1.0):
+                self.rewards[name] = value
+                self.weights[name] = weight
+            def record_metrics(self, m):
+                self.metrics.update(m)
+        return _Trace()
+
+    obs1 = {"landmarks": [[0, "iron", 10, 12]], "explored_b64": {}}
+    obs2 = {"landmarks": [[0, "coal", 14, 18]], "explored_b64": {}}
+    rv = GroupRendezvous(str(tmp_path / "rv"), size=2, timeout_s=5.0)
+    async def _run():
+        await asyncio.gather(
+            judge_trajectory_group(rv, _StubJudge(), _make_trace("n1", obs1), weight=1.0, gate=None, episode_log=None, written=_written),
+            judge_trajectory_group(rv, _StubJudge(), _make_trace("n2", obs2), weight=1.0, gate=None, episode_log=None, written=_written),
+        )
+    asyncio.run(_run())
+    assert len(seen_obs) == 2 and obs1 in seen_obs and obs2 in seen_obs
