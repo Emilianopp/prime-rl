@@ -352,7 +352,8 @@ async def run_world(
                 s_store = strategy.open_strategy(env.config.state_dir, seed, scope=s_scope)
                 cur_s = strategy.strategy_of(await asyncio.to_thread(s_store.read))
                 a_digest = strategy.build_attempt_digest(attempt_digest_items)
-                r_prompt = strategy.strategy_reflect_prompt(cur_s, a_digest)
+                reflect_floor = int(attempt_digest_items[-1].get("max_floor", 0))
+                r_prompt = strategy.strategy_reflect_prompt(cur_s, a_digest, floor=reflect_floor)
                 try:
                     resp = await player.client.post(
                         player.url,
@@ -367,8 +368,8 @@ async def run_world(
                     )
                     if resp.status_code == 200:
                         raw_r = (((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                        parsed_r = strategy.parse_strategy_reply(raw_r)
-                        ok_r, _, _ = strategy.code_only_strategy_check(parsed_r, cur_s)
+                        parsed_r = strategy.parse_strategy_reply(raw_r, floor=reflect_floor)
+                        ok_r, _, _ = strategy.code_only_strategy_check(parsed_r, cur_s, floor=reflect_floor)
                         if ok_r:
                             _, cur_s = await asyncio.to_thread(
                                 strategy.apply_strategy_tip,
@@ -376,6 +377,7 @@ async def run_world(
                                 category=str(parsed_r["category"]),
                                 tip=str(parsed_r["tip"]),
                                 node=f"s{seed}-a{attempt}",
+                                floor=reflect_floor,
                             )
                 except Exception as exc:
                     print(f"[eval_linear] strategy reflect failed for s{seed}-a{attempt}: {exc}", file=sys.stderr, flush=True)
@@ -495,11 +497,15 @@ async def main_async(args: argparse.Namespace) -> None:
             seeded_s = strategy.strategy_of(json.load(f))
         s_scope = str(getattr(args, "strategy_scope", "world"))
         targets = [int(tasks[0].data.info["seed"])] if s_scope == "global" else [int(t.data.info["seed"]) for t in tasks]
+        seed_limits = strategy.StrategyLimits(
+            max_general=max(6, len(seeded_s.get("GENERAL") or [])),
+            max_per_floor=max(8, max((len(seeded_s.get(fk) or []) for fk in strategy.FLOOR_BUCKETS), default=8)),
+        )
         for sd in targets:
             st = strategy.open_strategy(env.config.state_dir, sd, scope=s_scope)
             for bk, items in seeded_s.items():
                 for tip in items:
-                    strategy.apply_strategy_tip(st, category=bk, tip=tip, node="seed_strategy")
+                    strategy.apply_strategy_tip(st, category=bk, tip=tip, limits=seed_limits, node="seed_strategy")
         print(f"[eval_linear] pre-seeded strategy ({sum(len(v) for v in seeded_s.values())} rules, scope={s_scope}) from {args.seed_strategy_file}", flush=True)
     attempts_log = os.path.join(args.out_dir, "attempts.jsonl")
     sem = asyncio.Semaphore(args.concurrency)

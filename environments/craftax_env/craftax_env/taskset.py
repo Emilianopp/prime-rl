@@ -1663,6 +1663,9 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
 
         judge = CraftaxMemoryWriter(self._board_judge_config()) if (cfg.world_board_judge and cfg.judge is not None) else None
         effort = cfg.judge_write_effort or None
+        floor_r = next((w.get("floor") for w in writes if isinstance(w, dict) and w.get("floor") is not None), None)
+        if floor_r is None and infos and infos[0].get("start_floor") is not None:
+            floor_r = int(infos[0]["start_floor"])
 
         scored: list[dict[str, Any]] | None = None
         winner_local: int | None = None
@@ -1678,13 +1681,14 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 costs=costs,
                 effort=effort,
                 commit_threshold=cfg.strategy_commit_threshold,
+                floor=floor_r,
             )
             if graded is not None:
                 scored, winner_local = graded
         else:
             scored = []
             for idx_c, c in enumerate(candidates):
-                ok_c, sc_c, why_c = strategy.code_only_strategy_check(c["parsed"], cur_strategy)
+                ok_c, sc_c, why_c = strategy.code_only_strategy_check(c["parsed"], cur_strategy, floor=floor_r)
                 p = c["parsed"]
                 scored.append({
                     "id": f"C{idx_c + 1}",
@@ -1714,6 +1718,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                 category=str(w_row.get("category") or ""),
                 tip=str(w_row.get("tip") or ""),
                 node=node,
+                floor=floor_r,
             )
             total_rules = sum(len(v) for v in updated_board.values())
 
@@ -2302,8 +2307,8 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if cfg.strategy_reflect:
                 strategy_doc = await asyncio.to_thread(strategy.open_strategy(cfg.state_dir, seed, scope=cfg.strategy_scope).read)
                 strategy_start = strategy.strategy_of(strategy_doc)
-                strategy_start_rules = [x for xs in strategy_start.values() for x in xs]
-                sec = strategy.strategy_prompt_section(strategy_start)
+                strategy_start_rules = strategy.visible_rules_for_floor(strategy_start, floor=game.floor)
+                sec = strategy.strategy_prompt_section(strategy_start, floor=game.floor)
                 if sec:
                     task = task.with_data(system_prompt=f"{task.data.system_prompt}\n\n{sec}")
 
@@ -2387,7 +2392,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
             if brief_start is not None:
                 b_txt = brief_start["text"]
                 if strategy_start is not None:
-                    sec = strategy.strategy_prompt_section(strategy_start)
+                    sec = strategy.strategy_prompt_section(strategy_start, floor=game.floor)
                     if sec:
                         b_txt = f"{b_txt}\n\n{sec}" if b_txt else sec
                 traj_start["brief"] = {"text": b_txt, "version": int(brief_start["version"]),
@@ -2829,7 +2834,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             cur_strat_r = met_payload.get("strategy") or cur_strat_r
                     if not shared_digest:
                         shared_digest = strategy.build_contrastive_digest([digest_item])
-                    request = strategy.strategy_reflect_prompt(cur_strat_r, shared_digest)
+                    request = strategy.strategy_reflect_prompt(cur_strat_r, shared_digest, floor=floor_start)
                     limit = cfg.player.max_total_tokens
                     room = None if limit is None else limit - interaction.trace.num_total_tokens - len(request) // 3 - 256
                     if room is None or room >= 128:
@@ -2843,9 +2848,10 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             content, thinking, _ = reply_parts(reply, interaction.trace)
                             if logging_turns:
                                 notes_rows.append({"obs": request, "reasoning": thinking, "content": content})
-                            parsed_r = strategy.parse_strategy_reply(content, thinking)
+                            parsed_r = strategy.parse_strategy_reply(content, thinking, floor=floor_start)
                             write_info = {
                                 "mode": "strategy_reflect",
+                                "floor": floor_start,
                                 "raw": (content or "")[:1000],
                                 "parsed": parsed_r,
                                 "digest": shared_digest,
@@ -2854,7 +2860,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                             limit = cfg.player.max_total_tokens
                             room = None if limit is None else limit - interaction.trace.num_total_tokens - 256
                             if cfg.write_retry and not parsed_r.get("ok") and (room is None or room >= 128):
-                                again = strategy.STRATEGY_REFLECT_RETRY.format(why=parsed_r.get("why", "unreadable"))
+                                again = strategy.strategy_reflect_retry(parsed_r.get("why", "unreadable"), floor=floor_start)
                                 async with _turn_sampling(interaction, max(64, min(256, room) if room is not None else 256)):
                                     reply = await interaction.turn(again)
                                 if reply.terminated:
@@ -2863,7 +2869,7 @@ class CraftaxEnv(vf.Env[CraftaxEnvConfig]):
                                     content, thinking, _ = reply_parts(reply, interaction.trace)
                                     if logging_turns:
                                         notes_rows.append({"obs": again, "reasoning": thinking, "content": content})
-                                    parsed_again = strategy.parse_strategy_reply(content, thinking)
+                                    parsed_again = strategy.parse_strategy_reply(content, thinking, floor=floor_start)
                                     write_info = {
                                         **write_info,
                                         "raw": (content or "")[:1000],
