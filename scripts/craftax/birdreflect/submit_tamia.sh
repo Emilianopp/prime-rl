@@ -3,6 +3,9 @@
 # Usage:
 #   ACCOUNT=<slurm_account> bash <worktree>/scripts/craftax/birdreflect/submit_tamia.sh [SCOPE=global|world] [BLOCKS=2] [STEPS=200] [TIME=11:59:00]
 # Optional env overrides (none hardcoded):
+#   FRESH_SHARE=0.25 (default from knobs-birdreflect.sh; set 0.0 for zero-fresh ablation)
+#   MAX_ACTIONS=1    (default 1; set 4 for multi-action ablation)
+#   RUN_TAG=<tag>    (appended to job name, job dir, and ckpt dir so parallel variants never collide)
 #   CLAUDE_JUDGE_TOKEN_FILE=~/.claude_judge_token   CLAUDE_JUDGE_CONFIG_DIR=~/.claude-judge
 #   SCRATCH=/scratch/<initial>/$USER                REPO=$SCRATCH/factory/agent-rl/prime-rl
 set -eu
@@ -19,8 +22,9 @@ CODE=$(cd "$BDIR/../../.." && pwd)
 SHA=$(git -C "$CODE" rev-parse --short=9 HEAD 2>/dev/null || basename "$CODE")
 export SCRATCH=${SCRATCH:-/scratch/${USER:0:1}/$USER}
 A=$SCRATCH/factory/agent-rl
-DIR=$A/jobs/birdreflect-tamia-$SCOPE
-CKPT=$SCRATCH/factory/craftax-ckpt/birdreflect-$SCOPE-tamia
+TAG_SUFFIX=${RUN_TAG:+-$RUN_TAG}
+DIR=$A/jobs/birdreflect-tamia-${SCOPE}${TAG_SUFFIX}
+CKPT=$SCRATCH/factory/craftax-ckpt/birdreflect-${SCOPE}${TAG_SUFFIX}-tamia
 RUNS=$SCRATCH/factory/runs/craftax-kve-summary
 mkdir -p "$DIR/logs" "$CKPT"
 
@@ -53,10 +57,12 @@ fi
 TOKEN_FILE=${CLAUDE_JUDGE_TOKEN_FILE:-$HOME/.claude_judge_token}
 CONFIG_DIR=${CLAUDE_JUDGE_CONFIG_DIR:-$HOME/.claude-judge}
 
-KNOBS_FILE=$DIR/knobs-$SCOPE.sh
+KNOBS_FILE=$DIR/knobs-${SCOPE}${TAG_SUFFIX}.sh
 cat > "$KNOBS_FILE" <<EOF
 source "$BDIR/knobs-birdreflect.sh"
 export STRATEGY_SCOPE="$SCOPE"
+${FRESH_SHARE:+export FRESH_SHARE="$FRESH_SHARE"}
+${MAX_ACTIONS:+export MAX_ACTIONS="$MAX_ACTIONS"}
 export CODE_REPO="$CODE"
 export REPO="$REPO"
 export CKPT_DIR="$CKPT"
@@ -79,12 +85,12 @@ for i in $(seq 1 "$BLOCKS"); do
   id=$(sbatch --parsable "${DEP[@]}" \
     --account="$ACCOUNT" \
     --time="$WALLTIME" \
-    --job-name="bref-${SCOPE}-tm${i}" \
+    --job-name="bref-${SCOPE}${TAG_SUFFIX}-tm${i}" \
     --output="$DIR/logs/%x-%j.out" \
     --error="$DIR/logs/%x-%j.err" \
     "$BDIR/craftax.birdreflect.tamia.sbatch" kve-summary "$STEPS" 64 64 \
     BIRDREFLECT_DIR="$BDIR" KNOBS="$KNOBS_FILE" "${RES[@]}")
   id=${id%%;*}
-  echo "$(date +'%Y-%m-%d %H:%M') tamia train $id bref-${SCOPE}-tm${i} scope=$SCOPE steps=$STEPS sha=$SHA prev=${PREV:-none}" | tee -a "$DIR/jobs.txt"
+  echo "$(date +'%Y-%m-%d %H:%M') tamia train $id bref-${SCOPE}${TAG_SUFFIX}-tm${i} scope=$SCOPE fresh=${FRESH_SHARE:-0.25} max_act=${MAX_ACTIONS:-1} steps=$STEPS sha=$SHA prev=${PREV:-none}" | tee -a "$DIR/jobs.txt"
   PREV=$id
 done

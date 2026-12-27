@@ -4,6 +4,7 @@
 #   ACCOUNT=<slurm_account> bash <worktree>/scripts/craftax/birdreflect/submit_fir.sh [SCOPE=global|world] [BLOCKS=2] [STEPS=200] [TIME=23:59:00]
 # Optional env overrides (none hardcoded):
 #   FRESH_SHARE=0.25 (default from knobs-birdreflect.sh; set 0.0 for zero-fresh ablation)
+#   MAX_ACTIONS=1    (default 1; set 4 for multi-action ablation)
 #   RUN_TAG=<tag>    (appended to job name, job dir, and ckpt dir so parallel variants never collide)
 #   CLAUDE_JUDGE_TOKEN_FILE=~/.claude_judge_token   CLAUDE_JUDGE_CONFIG_DIR=~/.claude-judge
 #   JUDGE_TUNNEL=<ssh_host>                         REPO=$SCRATCH/factory/agent-rl/prime-rl
@@ -64,6 +65,7 @@ cat > "$KNOBS_FILE" <<EOF
 source "$BDIR/knobs-birdreflect.sh"
 export STRATEGY_SCOPE="$SCOPE"
 ${FRESH_SHARE:+export FRESH_SHARE="$FRESH_SHARE"}
+${MAX_ACTIONS:+export MAX_ACTIONS="$MAX_ACTIONS"}
 export CODE_REPO="$CODE"
 export REPO="$REPO"
 export CKPT_DIR="$CKPT"
